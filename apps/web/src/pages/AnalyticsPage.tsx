@@ -44,6 +44,10 @@ type AnalyticsSubTab = 'usage' | 'cache_ttl' | 'quota_calc' | 'models';
 type MetricKey = 'nonCachedAndOutput' | 'estimatedUsd' | 'outputTokens' | 'totalTokens' | 'turns';
 
 const WINDOW_STORAGE_KEY = 'agy-analytics-window';
+const METRIC_STORAGE_KEY = 'agy-analytics-metric';
+
+const VALID_METRICS: MetricKey[] = ['nonCachedAndOutput', 'estimatedUsd', 'outputTokens', 'totalTokens', 'turns'];
+const SECONDARY_METRICS: MetricKey[] = ['outputTokens', 'totalTokens', 'turns'];
 
 const METRIC_LABELS: Record<MetricKey, string> = {
   nonCachedAndOutput: 'Non-Cached + Output',
@@ -63,6 +67,60 @@ function readInitialWindow(): AnalyticsWindow {
   return '24h';
 }
 
+function readInitialMetric(): MetricKey {
+  try {
+    const saved = localStorage.getItem(METRIC_STORAGE_KEY) as MetricKey | null;
+    if (saved && VALID_METRICS.includes(saved)) return saved;
+  } catch {
+    // ignore
+  }
+  return 'nonCachedAndOutput';
+}
+
+function MetricQuickToggle({
+  metric,
+  onChange,
+}: {
+  metric: MetricKey;
+  onChange: (next: MetricKey) => void;
+}) {
+  return (
+    <div
+      role="group"
+      aria-label="Quick switch tokens or Est. USD"
+      className="inline-flex p-0.5 rounded-md border shrink-0"
+      style={{ background: 'var(--agy-bg)', borderColor: 'var(--agy-border)' }}
+    >
+      <button
+        type="button"
+        aria-pressed={metric === 'nonCachedAndOutput'}
+        onClick={() => onChange('nonCachedAndOutput')}
+        title="Non-Cached + Output tokens"
+        className="px-2 py-0.5 rounded text-[11px] font-medium cursor-pointer"
+        style={{
+          background: metric === 'nonCachedAndOutput' ? 'var(--agy-primary-soft)' : 'transparent',
+          color: metric === 'nonCachedAndOutput' ? 'var(--agy-primary)' : 'var(--agy-fg-muted)',
+        }}
+      >
+        Tokens
+      </button>
+      <button
+        type="button"
+        aria-pressed={metric === 'estimatedUsd'}
+        onClick={() => onChange('estimatedUsd')}
+        title="API-equivalent price-weighted USD"
+        className="px-2 py-0.5 rounded text-[11px] font-medium cursor-pointer"
+        style={{
+          background: metric === 'estimatedUsd' ? 'var(--agy-primary-soft)' : 'transparent',
+          color: metric === 'estimatedUsd' ? 'var(--agy-primary)' : 'var(--agy-fg-muted)',
+        }}
+      >
+        $
+      </button>
+    </div>
+  );
+}
+
 function valueOf(item: UsageBreakdownItem, metric: MetricKey): number {
   return item[metric];
 }
@@ -78,7 +136,7 @@ export function AnalyticsPage({ streamVersion }: AnalyticsPageProps) {
   const { version: catalogVersion } = useModelCatalog();
   const [subTab, setSubTab] = useState<AnalyticsSubTab>('usage');
   const [windowKey, setWindowKey] = useState<AnalyticsWindow>(readInitialWindow);
-  const [metric, setMetric] = useState<MetricKey>('nonCachedAndOutput');
+  const [metric, setMetric] = useState<MetricKey>(readInitialMetric);
   const [hoveredModelKey, setHoveredModelKey] = useState<string | null>(null);
   const [hoveredFamilyKey, setHoveredFamilyKey] = useState<string | null>(null);
 
@@ -109,10 +167,46 @@ export function AnalyticsPage({ streamVersion }: AnalyticsPageProps) {
     }
   };
 
-  const modelTotal = useMemo(() => {
-    if (!data) return 0;
-    return data.byModel.reduce((acc, m) => acc + valueOf(m, metric), 0);
+  const changeMetric = (next: MetricKey) => {
+    setMetric(next);
+    try {
+      localStorage.setItem(METRIC_STORAGE_KEY, next);
+    } catch {
+      // ignore
+    }
+  };
+
+  const sortedModels = useMemo(() => {
+    if (!data) return [];
+    return [...data.byModel].sort(
+      (a, b) =>
+        valueOf(b, metric) - valueOf(a, metric) ||
+        b.estimatedUsd - a.estimatedUsd ||
+        b.nonCachedAndOutput - a.nonCachedAndOutput,
+    );
   }, [data, metric]);
+
+  const sortedProjects = useMemo(() => {
+    if (!data) return [];
+    return [...data.byProject].sort(
+      (a, b) =>
+        valueOf(b, metric) - valueOf(a, metric) ||
+        b.estimatedUsd - a.estimatedUsd ||
+        b.nonCachedAndOutput - a.nonCachedAndOutput,
+    );
+  }, [data, metric]);
+
+  const modelTotal = useMemo(() => {
+    return sortedModels.reduce((acc, m) => acc + valueOf(m, metric), 0);
+  }, [sortedModels, metric]);
+
+  const projectTotal = useMemo(() => {
+    return sortedProjects.reduce((acc, p) => acc + valueOf(p, metric), 0);
+  }, [sortedProjects, metric]);
+
+  const maxProjectVal = useMemo(() => {
+    return sortedProjects.reduce((mx, p) => Math.max(mx, valueOf(p, metric)), 0);
+  }, [sortedProjects, metric]);
 
   const hourly = windowKey === '5h' || windowKey === '24h';
 
@@ -183,16 +277,60 @@ export function AnalyticsPage({ streamVersion }: AnalyticsPageProps) {
             </div>
 
             {subTab === 'usage' && (
-              <select
-                value={metric}
-                onChange={(e) => setMetric(e.target.value as MetricKey)}
-                className="px-2.5 py-1.5 rounded-lg border text-[12px]"
-                style={{ background: 'var(--agy-card)', borderColor: 'var(--agy-border)', color: 'var(--agy-fg)' }}
-              >
-                {(Object.keys(METRIC_LABELS) as MetricKey[]).map((k) => (
-                  <option key={k} value={k}>{METRIC_LABELS[k]}</option>
-                ))}
-              </select>
+              <div className="flex items-center gap-1.5">
+                <div
+                  role="group"
+                  aria-label="Chart metric"
+                  className="inline-flex p-0.5 rounded-lg border"
+                  style={{ background: 'var(--agy-card)', borderColor: 'var(--agy-border)' }}
+                >
+                  <button
+                    type="button"
+                    aria-pressed={metric === 'nonCachedAndOutput'}
+                    onClick={() => changeMetric('nonCachedAndOutput')}
+                    title="Non-Cached + Output tokens"
+                    className="px-2.5 py-1 rounded-md text-[12px] font-medium cursor-pointer whitespace-nowrap"
+                    style={{
+                      background: metric === 'nonCachedAndOutput' ? 'var(--agy-primary-soft)' : 'transparent',
+                      color: metric === 'nonCachedAndOutput' ? 'var(--agy-primary)' : 'var(--agy-fg-muted)',
+                    }}
+                  >
+                    Tokens
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={metric === 'estimatedUsd'}
+                    onClick={() => changeMetric('estimatedUsd')}
+                    title="API-equivalent price-weighted USD (better proxy for quota weight)"
+                    className="px-2.5 py-1 rounded-md text-[12px] font-medium cursor-pointer whitespace-nowrap"
+                    style={{
+                      background: metric === 'estimatedUsd' ? 'var(--agy-primary-soft)' : 'transparent',
+                      color: metric === 'estimatedUsd' ? 'var(--agy-primary)' : 'var(--agy-fg-muted)',
+                    }}
+                  >
+                    Est. USD
+                  </button>
+                </div>
+
+                <select
+                  aria-label="Additional metrics"
+                  value={SECONDARY_METRICS.includes(metric) ? metric : ''}
+                  onChange={(e) => {
+                    if (e.target.value) changeMetric(e.target.value as MetricKey);
+                  }}
+                  className="px-2 py-1 rounded-lg border text-[12px]"
+                  style={{
+                    background: 'var(--agy-card)',
+                    borderColor: SECONDARY_METRICS.includes(metric) ? 'var(--agy-primary)' : 'var(--agy-border)',
+                    color: SECONDARY_METRICS.includes(metric) ? 'var(--agy-primary)' : 'var(--agy-fg-muted)',
+                  }}
+                >
+                  <option value="">More</option>
+                  {SECONDARY_METRICS.map((k) => (
+                    <option key={k} value={k}>{METRIC_LABELS[k]}</option>
+                  ))}
+                </select>
+              </div>
             )}
           </div>
         )}
@@ -399,7 +537,7 @@ export function AnalyticsPage({ streamVersion }: AnalyticsPageProps) {
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
             <section className="p-4 rounded-xl border space-y-3" style={{ background: 'var(--agy-card)' }}>
               <h2 className="text-[14px] font-semibold">By Model &amp; Effort Tier</h2>
-              {data.byModel.length === 0 ? (
+              {sortedModels.length === 0 ? (
                 <div className="py-12 text-center text-[13px]" style={{ color: 'var(--agy-fg-faint)' }}>No usage in this window.</div>
               ) : (
                 <div className="grid grid-cols-1 sm:grid-cols-12 gap-4 items-center">
@@ -407,17 +545,17 @@ export function AnalyticsPage({ streamVersion }: AnalyticsPageProps) {
                     <ResponsiveContainer width="100%" height="100%">
                       <PieChart>
                         <Pie
-                          data={data.byModel.map((m) => ({ ...m, val: valueOf(m, metric) }))}
+                          data={sortedModels.map((m) => ({ ...m, val: valueOf(m, metric) }))}
                           dataKey="val"
                           nameKey="label"
                           innerRadius={48}
                           outerRadius={76}
                           paddingAngle={2}
                           isAnimationActive={false}
-                          onMouseEnter={(_entry, idx) => setHoveredModelKey(data.byModel[idx]?.key ?? null)}
+                          onMouseEnter={(_entry, idx) => setHoveredModelKey(sortedModels[idx]?.key ?? null)}
                           onMouseLeave={() => setHoveredModelKey(null)}
                         >
-                          {data.byModel.map((m) => (
+                          {sortedModels.map((m) => (
                             <Cell
                               key={m.key}
                               fill={m.color}
@@ -433,6 +571,7 @@ export function AnalyticsPage({ streamVersion }: AnalyticsPageProps) {
                             const entry = payload[0]?.payload as (UsageBreakdownItem & { val: number }) | undefined;
                             if (!entry) return null;
                             const share = modelTotal > 0 ? (entry.val / modelTotal) * 100 : 0;
+                            const poolLabel = entry.quotaPool === '3p' ? '3P pool' : 'Gemini pool';
                             return (
                               <div style={{ ...CHART_TOOLTIP_CONTENT_STYLE, padding: '8px 10px', maxWidth: 260 }}>
                                 <div className="flex items-center gap-2 font-semibold mb-1" style={{ color: 'var(--agy-fg)' }}>
@@ -444,6 +583,13 @@ export function AnalyticsPage({ streamVersion }: AnalyticsPageProps) {
                                     {METRIC_LABELS[metric]}:{' '}
                                     <strong style={{ color: 'var(--agy-fg)' }}>{formatMetric(entry.val, metric)}</strong>{' '}
                                     <span style={{ color: 'var(--agy-fg-muted)' }}>({share.toFixed(1)}%)</span>
+                                  </div>
+                                  <div style={{ color: 'var(--agy-fg-muted)' }}>
+                                    {metric === 'estimatedUsd'
+                                      ? `Non-Cached + Out: ${formatTokens(entry.nonCachedAndOutput)}`
+                                      : `Est. USD: ${formatUsd(entry.estimatedUsd)}`}
+                                    {' · '}
+                                    {poolLabel}
                                   </div>
                                   <div style={{ color: 'var(--agy-fg-muted)' }}>
                                     {entry.turns.toLocaleString()} turns ·{' '}
@@ -460,7 +606,7 @@ export function AnalyticsPage({ streamVersion }: AnalyticsPageProps) {
                     </ResponsiveContainer>
                   </div>
                   <div className="sm:col-span-7 space-y-1.5 max-h-60 overflow-y-auto pr-1">
-                    {data.byModel.map((m) => {
+                    {sortedModels.map((m) => {
                       const val = valueOf(m, metric);
                       const pct = modelTotal > 0 ? (val / modelTotal) * 100 : 0;
                       const isHovered = hoveredModelKey === m.key;
@@ -505,30 +651,54 @@ export function AnalyticsPage({ streamVersion }: AnalyticsPageProps) {
             </section>
 
             <section className="p-4 rounded-xl border space-y-3" style={{ background: 'var(--agy-card)' }}>
-              <h2 className="text-[14px] font-semibold">By Project</h2>
-              {data.byProject.length === 0 ? (
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-[14px] font-semibold">By Project</h2>
+                <MetricQuickToggle metric={metric} onChange={changeMetric} />
+              </div>
+              {sortedProjects.length === 0 ? (
                 <div className="py-12 text-center text-[13px]" style={{ color: 'var(--agy-fg-faint)' }}>No project usage in this window.</div>
               ) : (
                 <div className="space-y-2.5">
-                  {(() => {
-                    const maxP = Math.max(1, ...data.byProject.map((p) => valueOf(p, metric)));
-                    return data.byProject.map((p) => {
-                      const v = valueOf(p, metric);
-                      return (
-                        <div key={p.key} className="space-y-1">
-                          <div className="flex items-center justify-between text-[12.5px]">
-                            <span className="font-medium truncate">{p.label}</span>
-                            <span className="tabular-nums" style={{ color: 'var(--agy-fg-muted)' }}>
-                              {formatMetric(v, metric)} · {p.turns.toLocaleString()} turns
-                            </span>
+                  {sortedProjects.map((p) => {
+                    const v = valueOf(p, metric);
+                    const pct = projectTotal > 0 ? (v / projectTotal) * 100 : 0;
+                    const widthPct = maxProjectVal > 0 ? (v / maxProjectVal) * 100 : 0;
+                    const companion =
+                      metric === 'estimatedUsd'
+                        ? `${formatTokens(p.nonCachedAndOutput)} tok`
+                        : formatUsd(p.estimatedUsd);
+                    return (
+                      <div
+                        key={p.key}
+                        className="space-y-1"
+                        title={`Gemini ${formatUsd(p.estimatedUsdGemini)} · 3P ${formatUsd(p.estimatedUsd3p)} · ${p.cacheHitPct.toFixed(1)}% cache hit`}
+                      >
+                        <div className="flex items-baseline justify-between gap-2 text-[12.5px]">
+                          <div className="min-w-0">
+                            <div className="font-medium truncate">{p.label}</div>
+                            {p.estimatedUsd3p > 0 && (
+                              <div className="text-[10.5px] tabular-nums" style={{ color: 'var(--agy-fg-faint)' }}>
+                                Gemini {formatUsd(p.estimatedUsdGemini)} · 3P {formatUsd(p.estimatedUsd3p)}
+                              </div>
+                            )}
                           </div>
-                          <div className="h-2 rounded-full overflow-hidden" style={{ background: 'var(--agy-elevated)' }}>
-                            <div className="h-full rounded-full" style={{ width: `${(v / maxP) * 100}%`, background: p.color }} />
-                          </div>
+                          <span className="tabular-nums shrink-0 text-[11.5px]" style={{ color: 'var(--agy-fg-muted)' }}>
+                            <strong className="font-medium" style={{ color: 'var(--agy-fg)' }}>
+                              {formatMetric(v, metric)}
+                            </strong>{' '}
+                            <span style={{ color: 'var(--agy-fg-faint)' }}>({pct.toFixed(0)}%)</span>
+                            {' · '}
+                            {companion}
+                            {' · '}
+                            {p.turns.toLocaleString()}t
+                          </span>
                         </div>
-                      );
-                    });
-                  })()}
+                        <div className="h-2 rounded-full overflow-hidden" style={{ background: 'var(--agy-elevated)' }}>
+                          <div className="h-full rounded-full" style={{ width: `${widthPct}%`, background: p.color }} />
+                        </div>
+                      </div>
+                    );
+                  })}
                 </div>
               )}
             </section>
@@ -537,9 +707,12 @@ export function AnalyticsPage({ streamVersion }: AnalyticsPageProps) {
           {/* Burn Timeline (Bug #7 tooltip + cursor, Bug #10 local timezone) */}
           <section className="p-4 rounded-xl border space-y-3" style={{ background: 'var(--agy-card)' }}>
             <div className="flex items-center justify-between gap-2 flex-wrap">
-              <h2 className="text-[14px] font-semibold">
-                Burn Over Time ({hourly ? 'Hourly · Local' : 'Daily · Local'})
-              </h2>
+              <div className="flex items-center gap-3 flex-wrap">
+                <h2 className="text-[14px] font-semibold">
+                  Burn Over Time ({hourly ? 'Hourly · Local' : 'Daily · Local'})
+                </h2>
+                <MetricQuickToggle metric={metric} onChange={changeMetric} />
+              </div>
               {quotaMarkerLabels.length > 0 && (
                 <span className="inline-flex items-center gap-1 text-[11.5px]" style={{ color: 'var(--agy-error)' }}>
                   <AlertTriangle className="w-3.5 h-3.5" /> Red lines mark 429 / quota hits
@@ -736,9 +909,16 @@ export function AnalyticsPage({ streamVersion }: AnalyticsPageProps) {
                         </td>
                         <td className="py-2 px-2" data-label="Project">{s.projectName}</td>
                         <td className="py-2 px-2 text-right tabular-nums" data-label="Turns">{s.turns.toLocaleString()}</td>
-                        <td className="py-2 px-2 text-right tabular-nums" data-label="Non-Cached+Out">{formatTokens(s.nonCachedAndOutput)}</td>
                         <td
-                          className="py-2 px-2 text-right tabular-nums font-medium"
+                          className={`py-2 px-2 text-right tabular-nums ${metric === 'nonCachedAndOutput' ? 'font-semibold' : ''}`}
+                          style={{ color: metric === 'nonCachedAndOutput' ? 'var(--agy-fg)' : 'var(--agy-fg-2)' }}
+                          data-label="Non-Cached+Out"
+                        >
+                          {formatTokens(s.nonCachedAndOutput)}
+                        </td>
+                        <td
+                          className={`py-2 px-2 text-right tabular-nums ${metric === 'estimatedUsd' ? 'font-semibold' : ''}`}
+                          style={{ color: metric === 'estimatedUsd' ? 'var(--agy-fg)' : 'var(--agy-fg-2)' }}
                           data-label="Est. USD"
                           title={`Gemini ${formatUsd(s.estimatedUsdGemini)} · 3P ${formatUsd(s.estimatedUsd3p)}`}
                         >

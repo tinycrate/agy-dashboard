@@ -63,6 +63,8 @@ interface MutableAgg {
   nonCachedAndOutput: number;
   totalTokens: number;
   estimatedUsd: number;
+  estimatedUsdGemini: number;
+  estimatedUsd3p: number;
   hitInput: number;
   hitCacheRead: number;
 }
@@ -84,6 +86,8 @@ function finalizeBreakdown(map: Map<string, MutableAgg>, denom: number): UsageBr
         nonCachedAndOutput: item.nonCachedAndOutput,
         totalTokens: item.totalTokens,
         estimatedUsd: item.estimatedUsd,
+        estimatedUsdGemini: item.estimatedUsdGemini,
+        estimatedUsd3p: item.estimatedUsd3p,
         cacheHitPct: prompt > 0 ? Math.round((item.hitCacheRead / prompt) * 1000) / 10 : 0,
         sharePct: denom > 0 ? Math.round((item.nonCachedAndOutput / denom) * 1000) / 10 : 0,
       };
@@ -673,6 +677,8 @@ export function computeUsageAnalytics(
           nonCachedAndOutput: 0,
           totalTokens: 0,
           estimatedUsd: 0,
+          estimatedUsdGemini: 0,
+          estimatedUsd3p: 0,
           hitInput: 0,
           hitCacheRead: 0,
         };
@@ -689,6 +695,8 @@ export function computeUsageAnalytics(
       mAgg.nonCachedAndOutput += nco;
       mAgg.totalTokens += tot;
       mAgg.estimatedUsd += usd;
+      if (mInfo.quotaPool === '3p') mAgg.estimatedUsd3p += usd;
+      else mAgg.estimatedUsdGemini += usd;
 
       // By Project
       const pKey = conv.projectId || 'unassigned';
@@ -705,6 +713,8 @@ export function computeUsageAnalytics(
           nonCachedAndOutput: 0,
           totalTokens: 0,
           estimatedUsd: 0,
+          estimatedUsdGemini: 0,
+          estimatedUsd3p: 0,
           hitInput: 0,
           hitCacheRead: 0,
         };
@@ -721,6 +731,8 @@ export function computeUsageAnalytics(
       pAgg.nonCachedAndOutput += nco;
       pAgg.totalTokens += tot;
       pAgg.estimatedUsd += usd;
+      if (mInfo.quotaPool === '3p') pAgg.estimatedUsd3p += usd;
+      else pAgg.estimatedUsdGemini += usd;
 
       // By Origin
       const oKey = conv.relation;
@@ -738,6 +750,8 @@ export function computeUsageAnalytics(
           nonCachedAndOutput: 0,
           totalTokens: 0,
           estimatedUsd: 0,
+          estimatedUsdGemini: 0,
+          estimatedUsd3p: 0,
           hitInput: 0,
           hitCacheRead: 0,
         };
@@ -754,6 +768,8 @@ export function computeUsageAnalytics(
       oAgg.nonCachedAndOutput += nco;
       oAgg.totalTokens += tot;
       oAgg.estimatedUsd += usd;
+      if (mInfo.quotaPool === '3p') oAgg.estimatedUsd3p += usd;
+      else oAgg.estimatedUsdGemini += usd;
 
       // Timeline bucket (local timezone)
       const bk = bucketStartMs(entry.tsMs, hourly, tzOffsetMin);

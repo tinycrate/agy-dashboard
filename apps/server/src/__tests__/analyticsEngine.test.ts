@@ -105,11 +105,32 @@ describe('computeUsageAnalytics, Cache TTL, Velocity & Quota Attribution', () =>
     expect(w5.kpis.usdByPool['3p']).toBe(0);
     const neonRow = w5.byModel.find((m) => m.key === 'gemini-4-neon-high')!;
     expect(neonRow.cacheHitPct).toBeCloseTo(90.0, 1);
+    expect(neonRow.estimatedUsdGemini).toBeCloseTo(neonRow.estimatedUsd, 6);
+    expect(neonRow.estimatedUsd3p).toBe(0);
+    const w5SumModelGem = w5.byModel.reduce((s, m) => s + m.estimatedUsdGemini, 0);
+    const w5SumModel3p = w5.byModel.reduce((s, m) => s + m.estimatedUsd3p, 0);
+    expect(w5SumModelGem).toBeCloseTo(w5.kpis.usdByPool.gemini, 6);
+    expect(w5SumModel3p).toBeCloseTo(w5.kpis.usdByPool['3p'], 6);
+    const w5SumProjGem = w5.byProject.reduce((s, p) => s + p.estimatedUsdGemini, 0);
+    const w5SumProj3p = w5.byProject.reduce((s, p) => s + p.estimatedUsd3p, 0);
+    expect(w5SumProjGem).toBeCloseTo(w5.kpis.usdByPool.gemini, 6);
+    expect(w5SumProj3p).toBeCloseTo(w5.kpis.usdByPool['3p'], 6);
 
     const w24 = computeUsageAnalytics(convs, tr, '24h', now);
     expect(w24.kpis.turns).toBe(2);
     expect(w24.kpis.usdByPool['3p']).toBeGreaterThan(0);
     expect(w24.kpis.quotaHits).toBe(1);
+    const w24SumProjGem = w24.byProject.reduce((s, p) => s + p.estimatedUsdGemini, 0);
+    const w24SumProj3p = w24.byProject.reduce((s, p) => s + p.estimatedUsd3p, 0);
+    expect(w24SumProjGem).toBeCloseTo(w24.kpis.usdByPool.gemini, 6);
+    expect(w24SumProj3p).toBeCloseTo(w24.kpis.usdByPool['3p'], 6);
+    const w24SumModelGem = w24.byModel.reduce((s, m) => s + m.estimatedUsdGemini, 0);
+    const w24SumModel3p = w24.byModel.reduce((s, m) => s + m.estimatedUsd3p, 0);
+    expect(w24SumModelGem).toBeCloseTo(w24.kpis.usdByPool.gemini, 6);
+    expect(w24SumModel3p).toBeCloseTo(w24.kpis.usdByPool['3p'], 6);
+    const claudeRow = w24.byModel.find((m) => m.key === 'claude-sonnet-5-5-medium')!;
+    expect(claudeRow.estimatedUsdGemini).toBe(0);
+    expect(claudeRow.estimatedUsd3p).toBeCloseTo(claudeRow.estimatedUsd, 6);
   });
 
   it('classifies Cache TTL events accurately while excluding turn 1, switches, and post-checkpoint turns', () => {

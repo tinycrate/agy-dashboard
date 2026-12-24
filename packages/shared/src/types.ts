@@ -348,6 +348,8 @@ export interface UsageBreakdownItem {
   sharePct: number;
   cacheHitPct: number;
   estimatedUsd: number;
+  estimatedUsdGemini: number;
+  estimatedUsd3p: number;
   quotaPool?: QuotaPool;
 }
 
