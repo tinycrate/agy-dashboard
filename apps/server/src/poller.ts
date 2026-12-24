@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { existsSync, accessSync, constants, readdirSync } from 'node:fs';
+import { accessSync, constants, existsSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import type {
   AnalyticsWindow,
@@ -7,10 +7,14 @@ import type {
   ConversationRelation,
   ConversationSummary,
   HealthzResponse,
+  ModelsCatalogResponse,
   ProjectInfo,
   PulseAlert,
+  PulseRange,
   PulseResponse,
+  QuotaAttributionResponse,
   QuotaHitEvent,
+  QuotaPool,
   SearchHit,
   SearchResponse,
   SwarmBoardMessage,
@@ -18,16 +22,36 @@ import type {
   SwarmSummary,
   SystemHealthResponse,
   TokenTotals,
+  UsageAnalyticsKpis,
   UsageAnalyticsResponse,
 } from '@agy-dashboard/shared';
+import { estimateTokenCostUsd, getModelInfo, normalizeUtcIso } from '@agy-dashboard/shared';
 import type { AppConfig } from './config.js';
-import { computeUsageAnalytics } from './readers/analyticsEngine.js';
+import { CONV_UUID_RE } from './config.js';
+import {
+  compute5hVelocityAndRollOff,
+  computeQuotaAttribution,
+  computeUsageAnalytics,
+} from './readers/analyticsEngine.js';
 import { HealthReader } from './readers/healthReader.js';
 import { InspectorReader } from './readers/inspectorReader.js';
+import { ModelCatalogManager } from './readers/modelCatalog.js';
 import { readAllAnnotations, readAllProjects, readAllSubagentMetas } from './readers/subagentReader.js';
 import { SwarmReader } from './readers/swarmReader.js';
 import { TranscriptIndexer } from './readers/transcriptIndex.js';
 import { WalSnapshotReader } from './readers/walSnapshot.js';
+
+const PULSE_RANGE_MS: Record<PulseRange, number | null> = {
+  '24h': 24 * 60 * 60 * 1000,
+  '3d': 3 * 24 * 60 * 60 * 1000,
+  '7d': 7 * 24 * 60 * 60 * 1000,
+  '30d': 30 * 24 * 60 * 60 * 1000,
+  all: null,
+};
+
+const STALL_THRESHOLD_MS = 4 * 60 * 1000;
+const RUNAWAY_BURN_10M = 1_500_000;
+const RUNAWAY_TURNS_10M = 15;
 
 function emptyTokens(): TokenTotals {
   return { inputTokens: 0, cacheReadTokens: 0, outputTokens: 0, nonCachedAndOutput: 0, turns: 0 };
@@ -43,6 +67,7 @@ function addTokens(dst: TokenTotals, src: TokenTotals): void {
 
 export class DashboardState {
   public readonly config: AppConfig;
+  public readonly modelCatalog: ModelCatalogManager;
   public readonly walReader: WalSnapshotReader;
   public readonly transcriptIndexer: TranscriptIndexer;
   public readonly swarmReader: SwarmReader;
@@ -67,6 +92,7 @@ export class DashboardState {
 
   constructor(config: AppConfig) {
     this.config = config;
+    this.modelCatalog = new ModelCatalogManager(config.modelCatalogOverridePath);
     this.walReader = new WalSnapshotReader(config.appDataDir, config.snapTmpDir);
     this.transcriptIndexer = new TranscriptIndexer(config.appDataDir, config.compactionSoftLimit);
     this.swarmReader = new SwarmReader(config.appDataDir);
@@ -83,8 +109,20 @@ export class DashboardState {
     }
   }
 
+  notifyStateChange(): void {
+    this.stateVersion += 1;
+    for (const listener of this.sseListeners) {
+      try {
+        listener(this.stateVersion);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
   refresh(): boolean {
-    const nowIso = new Date().toISOString();
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
     this.lastPollAt = nowIso;
 
     const rawRows = this.walReader.listSummaries();
@@ -92,17 +130,24 @@ export class DashboardState {
     const subagentMetas = readAllSubagentMetas(this.config.appDataDir);
     const projectsMap = readAllProjects(this.config.configDir);
 
-    // Collect union of conversation IDs across SQLite, subagents, and brain/
+    // Collect union of conversation IDs across SQLite, subagents, and UUID-only brain/ dirs
     const rowById = new Map<string, (typeof rawRows)[number]>();
-    for (const r of rawRows) rowById.set(r.conversation_id, r);
+    for (const r of rawRows) {
+      if (CONV_UUID_RE.test(r.conversation_id)) {
+        rowById.set(r.conversation_id, r);
+      }
+    }
 
     const allIds = new Set<string>(rowById.keys());
-    for (const cid of subagentMetas.keys()) allIds.add(cid);
+    for (const cid of subagentMetas.keys()) {
+      if (CONV_UUID_RE.test(cid)) allIds.add(cid);
+    }
     const brainDir = join(this.config.appDataDir, 'brain');
     if (existsSync(brainDir)) {
       try {
         for (const e of readdirSync(brainDir, { withFileTypes: true })) {
-          if (e.isDirectory() && !e.name.startsWith('.') && e.name.length >= 8) {
+          // Strict UUID filter skips tempmediaStorage and any other internal directories (Bug #4)
+          if (e.isDirectory() && CONV_UUID_RE.test(e.name)) {
             allIds.add(e.name);
           }
         }
@@ -133,6 +178,7 @@ export class DashboardState {
     // First pass: construct ConversationSummary objects
     const convById = new Map<string, ConversationSummary>();
     const projectCounts = new Map<string, number>();
+    const tenMinCutoff = nowMs - 10 * 60_000;
 
     for (const cid of allIds) {
       const row = rowById.get(cid);
@@ -165,14 +211,40 @@ export class DashboardState {
         projectCounts.set(projectId, (projectCounts.get(projectId) ?? 0) + 1);
       }
 
+      const killed = Boolean(row?.killed || sub?.state === 'SUBAGENT_STATE_KILLED');
+      const activeBackgroundTask = killed ? null : tStats.activeBackgroundTask;
+
       const status: ConversationSummary['status'] =
-        row?.status === 'CASCADE_RUN_STATUS_RUNNING'
-          ? 'RUNNING'
-          : row?.status === 'CASCADE_RUN_STATUS_IDLE'
-            ? 'IDLE'
-            : Boolean(tStats.activeBackgroundTask) && !row?.killed
-              ? 'RUNNING'
-              : 'IDLE';
+        killed
+          ? 'IDLE'
+          : row?.status === 'CASCADE_RUN_STATUS_RUNNING'
+            ? 'RUNNING'
+            : row?.status === 'CASCADE_RUN_STATUS_IDLE'
+              ? 'IDLE'
+              : Boolean(activeBackgroundTask)
+                ? 'RUNNING'
+                : 'IDLE';
+
+      const stalledAgeMs =
+        status === 'RUNNING' && !activeBackgroundTask && tStats.lastStepMs > 0
+          ? nowMs - tStats.lastStepMs
+          : 0;
+      const stalled = status === 'RUNNING' && !activeBackgroundTask && stalledAgeMs >= STALL_THRESHOLD_MS;
+      const stalledForSec = stalled ? Math.floor(stalledAgeMs / 1000) : null;
+
+      let burn10m = 0;
+      if (status === 'RUNNING' || nowMs - tStats.lastStepMs <= 15 * 60_000) {
+        for (let i = tStats.turnLedger.length - 1; i >= 0; i--) {
+          const entry = tStats.turnLedger[i]!;
+          if (entry.tsMs < tenMinCutoff) break;
+          burn10m += entry.inputTokens + entry.outputTokens;
+        }
+      }
+
+      const isMultiModel =
+        tStats.modelsUsed.length > 1 ||
+        tStats.modelsUsed.some((m) => /orchestrator|worker/i.test(m)) ||
+        Boolean(ann?.planExecute);
 
       const title =
         ann?.title ||
@@ -197,7 +269,7 @@ export class DashboardState {
         workspaceUris: row?.workspace_uris.length ? row.workspace_uris : sub?.workspaceUris ?? [],
         status,
         notFullyIdle: Boolean(row?.not_fully_idle),
-        killed: Boolean(row?.killed || sub?.state === 'SUBAGENT_STATE_KILLED'),
+        killed,
         parentConversationId: parentId,
         rootConversationId: cid, // resolved in second pass
         relation,
@@ -208,14 +280,22 @@ export class DashboardState {
         spawnStepIndex: sub?.spawnStepIndex ?? null,
         nestingDepth: row?.nesting_depth ?? (parentId ? 1 : 0),
         stepCount: Math.max(row?.step_count ?? 0, tStats.stepCount),
+        firstStepAt: tStats.firstStepAt,
+        lastStepAt: tStats.lastStepAt,
         lastModifiedTime,
         lastUserInputTime: row?.last_user_input_time ?? null,
         markedAsUnread: Boolean(ann?.markedAsUnread),
         planExecute: Boolean(ann?.planExecute),
+        isMultiModel,
         latestModel: tStats.latestModel,
         modelsUsed: [...tStats.modelsUsed],
-        latestActivity: tStats.activeBackgroundTask || tStats.latestActivity,
-        activeBackgroundTask: tStats.activeBackgroundTask,
+        cacheHitByModel: tStats.cacheHitByModel.map((x) => ({ ...x })),
+        latestActivity: killed ? null : activeBackgroundTask || tStats.latestActivity,
+        activeBackgroundTask,
+        stalled,
+        stalledForSec,
+        consecutiveErrorCount: tStats.consecutiveErrorCount,
+        burn10mNonCachedAndOutput: burn10m,
         contextMetrics: { ...tStats.contextMetrics },
         cumulativeTokens: { ...tStats.cumulativeTokens },
         rolledUpTokens: { ...tStats.cumulativeTokens },
@@ -286,14 +366,19 @@ export class DashboardState {
       }))
       .sort((a, b) => b.conversationCount - a.conversationCount || a.name.localeCompare(b.name));
 
-    // Refresh remote control log tail
-    const rc = this.healthReader.getRemoteControlSnapshot();
+    // Refresh remote control log tail using daemon info
+    const daemon = this.healthReader.readDaemon();
+    const rc = this.healthReader.getRemoteControlSnapshot(daemon);
 
     // Hash state fingerprint for SSE change detection
     const h = createHash('sha1');
-    h.update(`${this.conversations.length}|${this.swarmSummaries.length}|${rc.transport}|${rc.activeMeshSessions}|${rc.quotaErrors.length}`);
+    h.update(
+      `${this.conversations.length}|${this.swarmSummaries.length}|${rc.transport}|${rc.activeMeshSessions}|${rc.quotaErrors.length}|${rc.streamTimeouts.length}`,
+    );
     for (const c of this.conversations.slice(0, 30)) {
-      h.update(`|${c.id}:${c.status}:${c.stepCount}:${c.contextMetrics.currentContextTokens}:${c.latestModel}:${c.errorCount}`);
+      h.update(
+        `|${c.id}:${c.status}:${c.stepCount}:${c.contextMetrics.currentContextTokens}:${c.contextMetrics.justCompacted ? 1 : 0}:${c.latestModel}:${c.errorCount}:${c.stalled ? 1 : 0}`,
+      );
     }
     for (const s of this.swarmSummaries) {
       h.update(`|sw:${s.id}:${s.headSeq}:${s.activeCount}:${s.stuckCount}:${s.errorCount}:${s.totalUnread}`);
@@ -301,14 +386,7 @@ export class DashboardState {
     const digest = h.digest('hex');
     if (digest !== this.lastHash) {
       this.lastHash = digest;
-      this.stateVersion += 1;
-      for (const listener of this.sseListeners) {
-        try {
-          listener(this.stateVersion);
-        } catch {
-          // ignore
-        }
-      }
+      this.notifyStateChange();
       return true;
     }
     return false;
@@ -398,6 +476,7 @@ export class DashboardState {
       ...summary,
       contextCurve: tStats.contextCurve,
       touchedFiles: tStats.touchedFiles,
+      errors: [...tStats.errors].reverse(),
       quotaHits: tStats.quotaHits.map((q) => ({ ...q, conversationTitle: summary.title })),
       children,
       sideQuestions,
@@ -440,8 +519,9 @@ export class DashboardState {
     };
   }
 
-  getAnalytics(window: AnalyticsWindow): UsageAnalyticsResponse {
-    const rc = this.healthReader.getRemoteControlSnapshot();
+  getAnalytics(window: AnalyticsWindow, tzOffsetMin = 0): UsageAnalyticsResponse {
+    const daemon = this.healthReader.readDaemon();
+    const rc = this.healthReader.getRemoteControlSnapshot(daemon);
     const extraQuota: QuotaHitEvent[] = rc.quotaErrors.map((e, i) => ({
       conversationId: 'cli-log',
       conversationTitle: 'cli.log',
@@ -457,7 +537,33 @@ export class DashboardState {
       window,
       Date.now(),
       extraQuota,
+      tzOffsetMin,
     );
+  }
+
+  getQuotaAttribution(opts: {
+    pool: QuotaPool;
+    windowHours: number;
+    resetAtMs: number;
+    remainingPct: number;
+  }): QuotaAttributionResponse {
+    return computeQuotaAttribution(this.conversations, this.transcriptIndexer.getAllStats(), {
+      ...opts,
+      nowMs: Date.now(),
+    });
+  }
+
+  getModelsCatalog(): ModelsCatalogResponse {
+    const observed = new Map<string, number>();
+    for (const stats of this.transcriptIndexer.getAllStats().values()) {
+      for (const m of stats.cacheHitByModel) {
+        observed.set(m.model, (observed.get(m.model) ?? 0) + m.turns);
+      }
+      for (const m of stats.modelsUsed) {
+        if (!observed.has(m)) observed.set(m, 0);
+      }
+    }
+    return this.modelCatalog.getResponse(observed);
   }
 
   search(query: string): SearchResponse {
@@ -523,12 +629,12 @@ export class DashboardState {
 
   getSystemHealth(): SystemHealthResponse {
     const daemon = this.healthReader.readDaemon();
-    const updater = this.healthReader.readUpdater();
-    const crashes = this.healthReader.readCrashes();
+    const updater = this.healthReader.readUpdater(daemon.startedAt);
+    const crashes = this.healthReader.readCrashes(daemon.pid);
     const presenceCount = this.healthReader.readPresenceCount();
-    const remoteControl = this.healthReader.getRemoteControlSnapshot();
+    const remoteControl = this.healthReader.getRemoteControlSnapshot(daemon);
     const settings = this.healthReader.readSettings();
-    const mcpServers = this.healthReader.readMcpServers();
+    const mcp = this.healthReader.readMcpServers(this.projects);
 
     return {
       daemon,
@@ -538,7 +644,10 @@ export class DashboardState {
       remoteControl,
       projects: this.projects,
       settings,
-      mcpServers,
+      mcpServers: mcp.servers,
+      mcpMeta: {
+        unmountedWorkspaces: mcp.unmountedWorkspaces,
+      },
       collector: {
         geminiDirReadable: this.isGeminiReadable(),
         conversationsIndexed: this.conversations.length,
@@ -552,23 +661,138 @@ export class DashboardState {
     };
   }
 
-  getPulse(): PulseResponse {
+  private computeRangeKpis(rangeCutoffMs: number | null, nowMs: number): UsageAnalyticsKpis {
+    let turns = 0;
+    let inputTokens = 0;
+    let cacheReadTokens = 0;
+    let outputTokens = 0;
+    let nonCachedAndOutput = 0;
+    let hitInp = 0;
+    let hitCr = 0;
+    let compactions = 0;
+    let quotaHits = 0;
+    let estimatedUsd = 0;
+    let usdGemini = 0;
+    let usd3p = 0;
+
+    for (const stats of this.transcriptIndexer.getAllStats().values()) {
+      for (const entry of stats.turnLedger) {
+        if (rangeCutoffMs !== null && entry.tsMs < rangeCutoffMs) continue;
+        if (entry.tsMs > nowMs) continue;
+        if (entry.isQuotaError) quotaHits += 1;
+        if (entry.isCheckpoint) compactions += 1;
+        if (!entry.isCheckpoint && (entry.inputTokens > 0 || entry.cacheReadTokens > 0 || entry.outputTokens > 0)) {
+          turns += 1;
+          hitInp += entry.inputTokens;
+          hitCr += entry.cacheReadTokens;
+        }
+        inputTokens += entry.inputTokens;
+        cacheReadTokens += entry.cacheReadTokens;
+        outputTokens += entry.outputTokens;
+        nonCachedAndOutput += entry.inputTokens + entry.outputTokens;
+        const usd = estimateTokenCostUsd(entry.model, entry.inputTokens, entry.cacheReadTokens, entry.outputTokens);
+        estimatedUsd += usd;
+        if (getModelInfo(entry.model).quotaPool === '3p') usd3p += usd;
+        else usdGemini += usd;
+      }
+    }
+
+    const totalPrompt = hitInp + hitCr;
+    return {
+      turns,
+      inputTokens,
+      cacheReadTokens,
+      outputTokens,
+      nonCachedAndOutput,
+      totalTokens: inputTokens + cacheReadTokens + outputTokens,
+      cacheHitPct: totalPrompt > 0 ? Math.round((hitCr / totalPrompt) * 1000) / 10 : 0,
+      compactions,
+      quotaHits,
+      estimatedUsd,
+      usdByPool: { gemini: usdGemini, '3p': usd3p },
+    };
+  }
+
+  getPulse(range: PulseRange = '7d'): PulseResponse {
+    const nowMs = Date.now();
+    const span = PULSE_RANGE_MS[range];
+    const cutoffMs = span !== null ? nowMs - span : null;
+
     const health = this.getSystemHealth();
-    const w5 = this.getAnalytics('5h');
-    const w24 = this.getAnalytics('24h');
+    const w5Kpis = this.computeRangeKpis(nowMs - 5 * 3600_000, nowMs);
+    const w24Kpis = this.computeRangeKpis(nowMs - 24 * 3600_000, nowMs);
+    const wRangeKpis = range === '24h' ? w24Kpis : this.computeRangeKpis(cutoffMs, nowMs);
+    const velocity5h = compute5hVelocityAndRollOff(this.transcriptIndexer.getAllStats(), nowMs);
+
+    const convsInRange = this.conversations.filter((c) => {
+      if (c.status === 'RUNNING') return true;
+      if (cutoffMs === null) return true;
+      const ms = Date.parse(c.lastModifiedTime);
+      return Number.isFinite(ms) && ms >= cutoffMs;
+    });
+
+    const swarmsInRange = this.swarmSummaries.filter((s) => {
+      if (s.activeCount > 0) return true;
+      if (cutoffMs === null) return true;
+      const ts = normalizeUtcIso(s.lastMessageAt) || normalizeUtcIso(s.createdAt);
+      if (!ts) return false;
+      const ms = Date.parse(ts);
+      return Number.isFinite(ms) && ms >= cutoffMs;
+    });
 
     const alerts: PulseAlert[] = [];
-    if (w24.kpis.quotaHits > 0 || health.remoteControl.quotaErrors.length > 0) {
+    if (w24Kpis.quotaHits > 0 || health.remoteControl.quotaErrors.length > 0) {
       alerts.push({
         id: 'quota-alert',
         kind: 'quota',
         severity: 'high',
         title: `Quota / 429 activity detected`,
-        detail: `${w24.kpis.quotaHits} transcript event(s) in 24h · ${health.remoteControl.quotaErrors.length} log line(s)`,
+        detail: `${w24Kpis.quotaHits} transcript event(s) in 24h · ${health.remoteControl.quotaErrors.length} log line(s)`,
         href: '/analytics',
       });
     }
-    for (const sw of this.swarmSummaries) {
+
+    // FR #6: Stalled agent / stream timeout detector
+    for (const c of convsInRange) {
+      if (c.status === 'RUNNING' && c.stalled) {
+        const mins = Math.max(1, Math.round((c.stalledForSec ?? 0) / 60));
+        alerts.push({
+          id: `stalled-${c.id}`,
+          kind: 'stalled',
+          severity: 'med',
+          title: `Stalled / possible stream timeout: ${c.title}`,
+          detail: `RUNNING with no transcript activity for ${mins}m.`,
+          href: `/sessions/${c.id}`,
+        });
+      }
+    }
+
+    // FR #7: Runaway error loop / burn spike detector
+    const tenMinCutoff = nowMs - 10 * 60_000;
+    for (const c of convsInRange) {
+      if (c.status !== 'RUNNING') continue;
+      const stats = this.transcriptIndexer.getStats(c.id);
+      let turns10m = 0;
+      for (let i = stats.turnLedger.length - 1; i >= 0; i--) {
+        if (stats.turnLedger[i]!.tsMs < tenMinCutoff) break;
+        if (!stats.turnLedger[i]!.isCheckpoint) turns10m += 1;
+      }
+      if (c.consecutiveErrorCount >= 3 || (c.burn10mNonCachedAndOutput >= RUNAWAY_BURN_10M && turns10m >= RUNAWAY_TURNS_10M)) {
+        alerts.push({
+          id: `loop-${c.id}`,
+          kind: 'loop',
+          severity: 'high',
+          title: `Runaway loop / burn spike: ${c.title}`,
+          detail:
+            c.consecutiveErrorCount >= 3
+              ? `${c.consecutiveErrorCount} consecutive errors recorded.`
+              : `${Math.round(c.burn10mNonCachedAndOutput / 1000)}K non-cached+out across ${turns10m} turns in 10m.`,
+          href: `/sessions/${c.id}`,
+        });
+      }
+    }
+
+    for (const sw of swarmsInRange) {
       if (sw.stuckCount > 0 || sw.errorCount > 0) {
         alerts.push({
           id: `sw-alert-${sw.id}`,
@@ -580,28 +804,29 @@ export class DashboardState {
         });
       }
     }
-    if (health.remoteControl.transport === 'webchannel') {
-      alerts.push({
-        id: 'webchannel-fallback',
-        kind: 'webchannel',
-        severity: 'low',
-        title: 'Remote control on Boq WebChannel fallback',
-        detail: 'WebRTC DataChannel is currently detached or unavailable.',
-        href: '/system',
-      });
-    }
-    if (health.crashes.length > 0) {
-      const latest = health.crashes[0]!;
+
+    // Bug #2: Routine per-tab WebRTC disconnects no longer raise false-positive WebChannel alerts!
+
+    // Bug #3: Only alert on NON-EMPTY crash logs (ignore Go's 0-byte active crash sink)
+    const realCrashes = health.crashes.filter((c) => c.sizeBytes > 0);
+    if (realCrashes.length > 0) {
+      const latest = realCrashes[0]!;
       alerts.push({
         id: 'crash-alert',
         kind: 'crash',
         severity: 'med',
-        title: `${health.crashes.length} crash log(s) recorded`,
+        title: `${realCrashes.length} crash log(s) recorded`,
         detail: `Latest: ${latest.name}`,
         href: '/system',
       });
     }
-    if (health.updater.success === true && /restart/i.test(health.updater.message ?? '')) {
+
+    // Bug #1: Suppress stale "restart CLI" alert when daemon already restarted after update_status.json mtime
+    if (
+      health.updater.success === true &&
+      /restart/i.test(health.updater.message ?? '') &&
+      !health.updater.appliedByRestart
+    ) {
       alerts.push({
         id: 'update-restart',
         kind: 'update',
@@ -612,33 +837,42 @@ export class DashboardState {
       });
     }
 
-    const activeSessions = this.conversations.filter((c) => c.status === 'RUNNING');
-    const hotSessions = this.conversations
-      .filter((c) => c.contextMetrics.currentContextTokens > 0)
+    const activeSessions = convsInRange.filter((c) => c.status === 'RUNNING');
+    // Bugs #12 & #17: Exclude killed workers and freshly compacted sessions from hot context ranking
+    const hotSessions = convsInRange
+      .filter(
+        (c) =>
+          !c.killed &&
+          !c.contextMetrics.justCompacted &&
+          c.contextMetrics.currentContextTokens > 0,
+      )
       .sort((a, b) => b.contextMetrics.utilizationPct - a.contextMetrics.utilizationPct)
       .slice(0, 8);
 
-    const activeSwarms = this.swarmSummaries.filter((s) => s.activeCount > 0 || s.waitingCount > 0).length;
+    const activeSwarms = swarmsInRange.filter((s) => s.activeCount > 0 || s.waitingCount > 0).length;
 
     return {
-      generatedAt: new Date().toISOString(),
+      generatedAt: new Date(nowMs).toISOString(),
+      range,
       daemon: health.daemon,
       transport: health.remoteControl.transport,
       activeMeshSessions: health.remoteControl.activeMeshSessions,
       counts: {
-        totalConversations: this.conversations.length,
-        mainConversations: this.conversations.filter((c) => c.relation === 'main').length,
+        totalConversations: convsInRange.length,
+        mainConversations: convsInRange.filter((c) => c.relation === 'main').length,
         runningConversations: activeSessions.length,
-        subagents: this.conversations.filter((c) => c.relation === 'subagent' || c.relation === 'swarm_worker').length,
-        swarms: this.swarmSummaries.length,
+        subagents: convsInRange.filter((c) => c.relation === 'subagent' || c.relation === 'swarm_worker').length,
+        swarms: swarmsInRange.length,
         activeSwarms,
       },
-      window5h: w5.kpis,
-      window24h: w24.kpis,
+      window5h: w5Kpis,
+      velocity5h,
+      window24h: w24Kpis,
+      windowRange: wRangeKpis,
       alerts,
       activeSessions: activeSessions.slice(0, 12),
       hotSessions,
-      recentSwarms: this.swarmSummaries.slice(0, 6),
+      recentSwarms: swarmsInRange.slice(0, 6),
     };
   }
 }

@@ -3,12 +3,14 @@ import type {
   BrainArtifact,
   ConversationDetail,
   ConversationSummary,
+  StepMinimapItem,
   StepsResponse,
   TaskLogContentResponse,
   TaskLogSummary,
 } from '@agy-dashboard/shared';
 import {
   AlertTriangle,
+  ArrowDownUp,
   ArrowLeft,
   ChevronDown,
   ChevronRight,
@@ -21,96 +23,220 @@ import {
   Network,
   Terminal,
 } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
-import { Link, useNavigate, useParams } from 'react-router-dom';
-import {
-  Area,
-  AreaChart,
-  CartesianGrid,
-  ReferenceLine,
-  ResponsiveContainer,
-  Tooltip,
-  XAxis,
-  YAxis,
-} from 'recharts';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { CacheHitPopover } from '../components/CacheHitPopover';
 import { ContextGauge } from '../components/ContextGauge';
+import { ContextTrajectoryChart } from '../components/ContextTrajectoryChart';
 import { LightboxDialog } from '../components/LightboxDialog';
 import { MarkdownView } from '../components/MarkdownView';
 import { ModelBadge } from '../components/ModelBadge';
+import { SessionGanttChart } from '../components/SessionGanttChart';
 import { StatusDot } from '../components/StatusDot';
-import { apiFetch, apiUrl } from '../lib/api';
-import { formatBytes, formatRelativeTime, formatShortDateTime, formatTokens } from '../lib/format';
+import { StepSwimlaneMinimap } from '../components/StepSwimlaneMinimap';
+import { apiFetch, apiFetchSWR, getCached } from '../lib/api';
+import {
+  formatBytes,
+  formatRelativeTime,
+  formatShortDateTime,
+  formatTokens,
+  formatUsd,
+  hitRateColor,
+  hitRateSoftBg,
+} from '../lib/format';
 
 interface SessionsPageProps {
   streamVersion: number;
 }
 
 type InspectorTab = 'overview' | 'timeline' | 'tasks' | 'messages' | 'files' | 'artifacts';
+type TimelineOrder = 'desc' | 'asc';
+
+const TIMELINE_ORDER_KEY = 'agy-timeline-order';
+const TIMELINE_COMPACT_KEY = 'agy-timeline-compact';
+const STEP_PAGE_LIMIT = 80;
+
+function readSavedOrder(): TimelineOrder {
+  try {
+    return localStorage.getItem(TIMELINE_ORDER_KEY) === 'asc' ? 'asc' : 'desc';
+  } catch {
+    return 'desc';
+  }
+}
+
+function readSavedCompact(): boolean {
+  try {
+    return localStorage.getItem(TIMELINE_COMPACT_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+function formatCompactArgs(args: Record<string, unknown> | undefined): string {
+  if (!args) return '';
+  const summary = args.toolSummary ?? args.Path ?? args.CommandLine ?? args.query;
+  if (typeof summary === 'string') return summary.replace(/^"|"$/g, '').slice(0, 60);
+  const first = Object.entries(args)[0];
+  return first ? `${first[0]}=${String(first[1]).slice(0, 40)}` : '';
+}
 
 export function SessionsPage({ streamVersion }: SessionsPageProps) {
   const { id: selectedId } = useParams();
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
 
-  const [list, setList] = useState<ConversationSummary[]>([]);
+  const listEndpoint = '/api/conversations?includeSubagents=true';
+  const [list, setList] = useState<ConversationSummary[]>(
+    () => getCached<{ conversations: ConversationSummary[] }>(listEndpoint)?.conversations ?? [],
+  );
+  const [listLoaded, setListLoaded] = useState(() => Boolean(getCached(listEndpoint)));
   const [projectFilter, setProjectFilter] = useState('all');
   const [statusFilter, setStatusFilter] = useState<'all' | 'RUNNING' | 'SWARM'>('all');
   const [searchText, setSearchText] = useState('');
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
 
-  const [detail, setDetail] = useState<ConversationDetail | null>(null);
-  const [tab, setTab] = useState<InspectorTab>('overview');
+  const detailEndpoint = selectedId ? `/api/conversations/${selectedId}` : null;
+  const [detail, setDetail] = useState<ConversationDetail | null>(() =>
+    detailEndpoint ? getCached<ConversationDetail>(detailEndpoint) : null,
+  );
+  const [detailLoaded, setDetailLoaded] = useState(() => Boolean(detailEndpoint && getCached(detailEndpoint)));
 
-  // Lazy inspector data (fetched only when tab active)
+  const initialTabParam = searchParams.get('tab') as InspectorTab | null;
+  const [tab, setTab] = useState<InspectorTab>(() =>
+    initialTabParam && ['overview', 'timeline', 'tasks', 'messages', 'files', 'artifacts'].includes(initialTabParam)
+      ? initialTabParam
+      : 'overview',
+  );
+
+  // Lazy inspector states (Timeline pagination, errorsOnly, search, order, compact, minimap)
   const [stepsData, setStepsData] = useState<StepsResponse | null>(null);
+  const [minimap, setMinimap] = useState<StepMinimapItem[]>([]);
   const [stepTypeFilter, setStepTypeFilter] = useState('');
+  const [errorsOnly, setErrorsOnly] = useState(() => searchParams.get('errorsOnly') === '1' || searchParams.get('errorsOnly') === 'true');
+  const [stepSearch, setStepSearch] = useState('');
+  const [stepOrder, setStepOrder] = useState<TimelineOrder>(readSavedOrder);
+  const [stepOffset, setStepOffset] = useState<number | undefined>(undefined);
+  const [compactMode, setCompactMode] = useState<boolean>(readSavedCompact);
+  const [expandedCompactSteps, setExpandedCompactSteps] = useState<Set<number>>(() => new Set());
+  const [highlightedStep, setHighlightedStep] = useState<number | null>(() => {
+    const s = searchParams.get('step');
+    return s !== null && /^\d+$/.test(s) ? Number.parseInt(s, 10) : null;
+  });
   const [expandedStepFull, setExpandedStepFull] = useState<Record<number, string>>({});
+
   const [tasks, setTasks] = useState<TaskLogSummary[] | null>(null);
   const [selectedTask, setSelectedTask] = useState<TaskLogContentResponse | null>(null);
   const [messages, setMessages] = useState<AgentMessageItem[] | null>(null);
   const [artifacts, setArtifacts] = useState<BrainArtifact[] | null>(null);
   const [selectedMd, setSelectedMd] = useState<{ name: string; content: string } | null>(null);
   const [lightbox, setLightbox] = useState<{ src: string; caption: string } | null>(null);
+  const [errorsOpen, setErrorsOpen] = useState(false);
+
+  const pendingScrollStepRef = useRef<number | null>(highlightedStep);
 
   useEffect(() => {
-    const ctrl = new AbortController();
-    apiFetch<{ conversations: ConversationSummary[] }>('/api/conversations?includeSubagents=true', ctrl.signal)
-      .then((res) => setList(res.conversations))
-      .catch(() => {});
-    return () => ctrl.abort();
+    let active = true;
+    apiFetchSWR<{ conversations: ConversationSummary[] }>(listEndpoint, streamVersion)
+      .then((res) => {
+        if (!active) return;
+        setList(res.conversations);
+        setListLoaded(true);
+      })
+      .catch(() => {
+        if (active) setListLoaded(true);
+      });
+    return () => {
+      active = false;
+    };
   }, [streamVersion]);
 
   useEffect(() => {
-    if (!selectedId) {
+    if (!selectedId || !detailEndpoint) {
       setDetail(null);
+      setDetailLoaded(false);
       return;
     }
-    const ctrl = new AbortController();
-    apiFetch<ConversationDetail>(`/api/conversations/${selectedId}`, ctrl.signal)
-      .then(setDetail)
-      .catch(() => setDetail(null));
-    return () => ctrl.abort();
-  }, [selectedId, streamVersion]);
+    const cached = getCached<ConversationDetail>(detailEndpoint);
+    if (cached) {
+      setDetail(cached);
+      setDetailLoaded(true);
+    } else {
+      setDetailLoaded(false);
+    }
+    let active = true;
+    apiFetchSWR<ConversationDetail>(detailEndpoint, streamVersion)
+      .then((res) => {
+        if (!active) return;
+        setDetail(res);
+        setDetailLoaded(true);
+      })
+      .catch(() => {
+        if (!active) return;
+        setDetail(null);
+        setDetailLoaded(true);
+      });
+    return () => {
+      active = false;
+    };
+  }, [selectedId, detailEndpoint, streamVersion]);
 
-  // Reset lazy tab caches on conversation change
+  // Reset lazy tab caches on conversation change (preserving deep-link params if present)
+  const prevSelectedRef = useRef<string | undefined>(selectedId);
   useEffect(() => {
+    if (prevSelectedRef.current === selectedId) return;
+    prevSelectedRef.current = selectedId;
     setStepsData(null);
+    setMinimap([]);
     setExpandedStepFull({});
+    setExpandedCompactSteps(new Set());
+    setStepOffset(undefined);
     setTasks(null);
     setSelectedTask(null);
     setMessages(null);
     setArtifacts(null);
     setSelectedMd(null);
-    setTab('overview');
-  }, [selectedId]);
+    setErrorsOpen(false);
+    const paramTab = searchParams.get('tab') as InspectorTab | null;
+    if (paramTab && ['overview', 'timeline', 'tasks', 'messages', 'files', 'artifacts'].includes(paramTab)) {
+      setTab(paramTab);
+    } else {
+      setTab('overview');
+    }
+    const pStep = searchParams.get('step');
+    const stepNum = pStep !== null && /^\d+$/.test(pStep) ? Number.parseInt(pStep, 10) : null;
+    setHighlightedStep(stepNum);
+    pendingScrollStepRef.current = stepNum;
+    setErrorsOnly(searchParams.get('errorsOnly') === '1' || searchParams.get('errorsOnly') === 'true');
+  }, [selectedId, searchParams]);
 
-  // Lazy load active tab
+  // Lazy load active tab (keeps previous steps visible while toggling sort/filters to eliminate flicker)
   useEffect(() => {
     if (!selectedId) return;
     const ctrl = new AbortController();
     if (tab === 'timeline') {
-      const q = stepTypeFilter ? `&type=${encodeURIComponent(stepTypeFilter)}` : '';
-      apiFetch<StepsResponse>(`/api/conversations/${selectedId}/steps?limit=80${q}`, ctrl.signal)
-        .then(setStepsData)
+      const params = new URLSearchParams({
+        limit: String(STEP_PAGE_LIMIT),
+        order: stepOrder,
+        includeMinimap: minimap.length === 0 ? 'true' : 'false',
+      });
+      if (stepTypeFilter) params.set('type', stepTypeFilter);
+      if (errorsOnly) params.set('errorsOnly', 'true');
+      if (stepSearch.trim()) params.set('search', stepSearch.trim());
+      if (stepOffset !== undefined) params.set('offset', String(stepOffset));
+
+      apiFetch<StepsResponse>(`/api/conversations/${selectedId}/steps?${params.toString()}`, ctrl.signal)
+        .then((res) => {
+          setStepsData(res);
+          if (res.minimap && res.minimap.length > 0) setMinimap(res.minimap);
+          if (pendingScrollStepRef.current !== null) {
+            const target = pendingScrollStepRef.current;
+            pendingScrollStepRef.current = null;
+            window.setTimeout(() => {
+              const el = document.getElementById(`step-${target}`);
+              el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            }, 60);
+          }
+        })
         .catch(() => {});
     } else if (tab === 'tasks' && !tasks) {
       apiFetch<{ tasks: TaskLogSummary[] }>(`/api/conversations/${selectedId}/tasks`, ctrl.signal)
@@ -126,7 +252,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
         .catch(() => setArtifacts([]));
     }
     return () => ctrl.abort();
-  }, [selectedId, tab, stepTypeFilter, tasks, messages, artifacts]);
+  }, [selectedId, tab, stepTypeFilter, errorsOnly, stepSearch, stepOrder, stepOffset, tasks, messages, artifacts, minimap.length]);
 
   const byId = useMemo(() => {
     const m = new Map<string, ConversationSummary>();
@@ -171,6 +297,71 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
     });
   };
 
+  const toggleSortOrder = () => {
+    const next: TimelineOrder = stepOrder === 'desc' ? 'asc' : 'desc';
+    setStepOrder(next);
+    setStepOffset(undefined);
+    try {
+      localStorage.setItem(TIMELINE_ORDER_KEY, next);
+    } catch {
+      // ignore
+    }
+  };
+
+  const toggleCompact = () => {
+    setCompactMode((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(TIMELINE_COMPACT_KEY, String(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  };
+
+  const jumpToStep = (stepIndex: number, forceErrorsOnly = false) => {
+    setTab('timeline');
+    setStepTypeFilter('');
+    setStepSearch('');
+    setErrorsOnly(forceErrorsOnly);
+    setHighlightedStep(stepIndex);
+    pendingScrollStepRef.current = stepIndex;
+
+    const alreadyVisible = stepsData?.steps.some((s) => s.stepIndex === stepIndex) && !forceErrorsOnly;
+    if (alreadyVisible) {
+      window.setTimeout(() => {
+        document.getElementById(`step-${stepIndex}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }, 40);
+      return;
+    }
+
+    // Compute exact offset page containing target stepIndex in current sort order
+    if (minimap.length > 0 && !forceErrorsOnly) {
+      const idxAsc = minimap.findIndex((m) => m.stepIndex === stepIndex);
+      if (idxAsc >= 0) {
+        const posInOrder = stepOrder === 'desc' ? minimap.length - 1 - idxAsc : idxAsc;
+        setStepOffset(Math.floor(posInOrder / STEP_PAGE_LIMIT) * STEP_PAGE_LIMIT);
+      } else {
+        setStepOffset(0);
+      }
+    } else {
+      setStepOffset(0);
+    }
+  };
+
+  const jumpToErrors = () => {
+    setTab('timeline');
+    setStepTypeFilter('');
+    setStepSearch('');
+    setErrorsOnly(true);
+    setStepOffset(0);
+    const next = new URLSearchParams(searchParams);
+    next.set('tab', 'timeline');
+    next.set('errorsOnly', '1');
+    setSearchParams(next, { replace: true });
+  };
+
   const openTaskLog = async (name: string) => {
     if (!selectedId) return;
     const res = await apiFetch<TaskLogContentResponse>(
@@ -198,6 +389,10 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
   };
 
   const showListOnMobile = !selectedId;
+  const totalPages = stepsData ? Math.max(1, Math.ceil(stepsData.totalSteps / stepsData.limit)) : 1;
+  const currentOffset = stepsData?.offset ?? 0;
+  const hasPrevPage = currentOffset > 0;
+  const hasNextPage = stepsData ? currentOffset + stepsData.steps.length < stepsData.totalSteps : false;
 
   return (
     <div className="flex flex-col md:flex-row h-full md:h-dvh">
@@ -247,6 +442,12 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
         </div>
 
         <div className="flex-1 overflow-y-auto divide-y" style={{ borderColor: 'var(--agy-border)' }}>
+          {!listLoaded && (
+            <div className="p-4 space-y-2">
+              <div className="h-12 rounded-lg animate-pulse" style={{ background: 'var(--agy-bg)' }} />
+              <div className="h-12 rounded-lg animate-pulse" style={{ background: 'var(--agy-bg)' }} />
+            </div>
+          )}
           {topLevel.map((c) => {
             const kids = [...c.childIds, ...c.sideQuestionIds]
               .map((cid) => byId.get(cid))
@@ -280,7 +481,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                   <div className="flex-1 min-w-0">
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-1.5 min-w-0">
-                        <StatusDot status={c.status === 'RUNNING' ? 'running' : 'idle'} />
+                        <StatusDot status={c.stalled ? 'stuck' : c.status === 'RUNNING' ? 'running' : 'idle'} />
                         <span className="text-[13px] font-medium truncate">{c.title}</span>
                       </div>
                       <span className="text-[10.5px] tabular-nums shrink-0" style={{ color: 'var(--agy-fg-faint)' }}>
@@ -289,18 +490,38 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                     </div>
                     <div className="flex items-center gap-1.5 flex-wrap mt-1">
                       <ModelBadge model={c.latestModel} />
+                      {c.isMultiModel && (
+                        <span className="text-[10px] px-1 py-0.5 rounded font-medium" style={{ background: 'rgba(34, 211, 238, 0.14)', color: '#22d3ee' }}>
+                          {c.modelsUsed.some((m) => /orchestrator|worker/i.test(m)) ? 'orch' : 'multi'}
+                        </span>
+                      )}
                       {c.hasSwarm && (
                         <span className="text-[10px] px-1.5 py-0.5 rounded font-medium" style={{ background: 'var(--agy-primary-soft)', color: 'var(--agy-primary)' }}>
                           swarm
                         </span>
                       )}
-                      {kids.length > 0 && (
-                        <span className="text-[10.5px] tabular-nums" style={{ color: 'var(--agy-fg-muted)' }}>
-                          {kids.length} child{kids.length > 1 ? 'ren' : ''}
+                      {c.stalled && (
+                        <span className="text-[10px] px-1 py-0.5 rounded font-medium" style={{ background: 'var(--agy-warning-soft)', color: 'var(--agy-warning)' }}>
+                          stalled
                         </span>
                       )}
-                      <span className="text-[10.5px] tabular-nums ml-auto" style={{ color: 'var(--agy-fg-faint)' }}>
-                        {c.contextMetrics.utilizationPct.toFixed(0)}% ctx
+                      {kids.length > 0 && (
+                        <span className="text-[10.5px] tabular-nums" style={{ color: 'var(--agy-fg-muted)' }}>
+                          +{kids.length}
+                        </span>
+                      )}
+                      <span className="text-[10.5px] tabular-nums ml-auto inline-flex items-center gap-1" style={{ color: 'var(--agy-fg-faint)' }}>
+                        <span>{c.contextMetrics.justCompacted ? 'Compacted' : `${c.contextMetrics.utilizationPct.toFixed(0)}% ctx`}</span>
+                        {c.cumulativeTokens.turns > 0 && (
+                          <>
+                            <span>·</span>
+                            <CacheHitPopover items={c.cacheHitByModel}>
+                              <span style={{ color: hitRateColor(c.contextMetrics.cacheHitPct) }}>
+                                {c.contextMetrics.cacheHitPct.toFixed(0)}% hit
+                              </span>
+                            </CacheHitPopover>
+                          </>
+                        )}
                       </span>
                     </div>
                   </div>
@@ -311,10 +532,14 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                     {kids.map((k) => {
                       const kSel = k.id === selectedId;
                       return (
-                        <button
+                        <div
                           key={k.id}
-                          type="button"
+                          role="button"
+                          tabIndex={0}
                           onClick={() => navigate(`/sessions/${k.id}`)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') navigate(`/sessions/${k.id}`);
+                          }}
                           className="w-full text-left px-2 py-1.5 rounded-md transition-colors cursor-pointer"
                           style={{ background: kSel ? 'var(--agy-primary-soft)' : 'var(--agy-bg)' }}
                         >
@@ -323,8 +548,15 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                               <StatusDot status={k.status === 'RUNNING' ? 'running' : k.killed ? 'killed' : 'idle'} />
                               <span className="truncate font-medium">{k.title}</span>
                             </span>
-                            <span className="text-[10px] tabular-nums shrink-0" style={{ color: 'var(--agy-fg-faint)' }}>
-                              {k.contextMetrics.utilizationPct.toFixed(0)}%
+                            <span className="text-[10px] tabular-nums shrink-0 inline-flex items-center gap-1" style={{ color: 'var(--agy-fg-faint)' }}>
+                              <span>{k.contextMetrics.justCompacted ? 'cmp' : `${k.contextMetrics.utilizationPct.toFixed(0)}%`}</span>
+                              {k.cumulativeTokens.turns > 0 && (
+                                <CacheHitPopover items={k.cacheHitByModel}>
+                                  <span style={{ color: hitRateColor(k.contextMetrics.cacheHitPct) }}>
+                                    {k.contextMetrics.cacheHitPct.toFixed(0)}%
+                                  </span>
+                                </CacheHitPopover>
+                              )}
                             </span>
                           </div>
                           <div className="flex items-center gap-1.5 mt-0.5">
@@ -333,7 +565,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                               {k.relation === 'side_question' ? 'side' : k.relation === 'swarm_worker' ? 'swarm' : k.subagentTypeName || 'sub'}
                             </span>
                           </div>
-                        </button>
+                        </div>
                       );
                     })}
                   </div>
@@ -346,7 +578,12 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
 
       {/* Right Detail & Inspector Pane */}
       <div className={`${showListOnMobile ? 'hidden md:flex' : 'flex'} flex-1 flex-col min-w-0 md:h-dvh md:overflow-y-auto`}>
-        {!detail ? (
+        {selectedId && !detailLoaded ? (
+          <div className="p-6 max-w-5xl w-full mx-auto space-y-4">
+            <div className="h-24 rounded-xl animate-pulse" style={{ background: 'var(--agy-card)' }} />
+            <div className="h-64 rounded-xl animate-pulse" style={{ background: 'var(--agy-card)' }} />
+          </div>
+        ) : !detail ? (
           <div className="flex-1 flex items-center justify-center p-8 text-center">
             <div className="space-y-2 max-w-sm">
               <Layers className="w-8 h-8 mx-auto" style={{ color: 'var(--agy-fg-faint)' }} />
@@ -372,9 +609,25 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
             <div className="space-y-2">
               <div className="flex flex-wrap items-start justify-between gap-2">
                 <div className="min-w-0">
-                  <div className="flex items-center gap-2">
-                    <StatusDot status={detail.status === 'RUNNING' ? 'running' : detail.killed ? 'killed' : 'idle'} />
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <StatusDot status={detail.stalled ? 'stuck' : detail.status === 'RUNNING' ? 'running' : detail.killed ? 'killed' : 'idle'} />
                     <h2 className="text-[18px] font-semibold tracking-tight break-words">{detail.title}</h2>
+                    {detail.isMultiModel && (
+                      <span
+                        className="text-[10.5px] px-1.5 py-0.5 rounded font-medium"
+                        style={{ background: 'rgba(34, 211, 238, 0.14)', color: '#22d3ee' }}
+                      >
+                        {detail.modelsUsed.some((m) => /orchestrator|worker/i.test(m)) ? 'Orchestrator' : 'Multi-model'}
+                      </span>
+                    )}
+                    {detail.stalled && (
+                      <span
+                        className="text-[10.5px] px-1.5 py-0.5 rounded font-medium"
+                        style={{ background: 'var(--agy-warning-soft)', color: 'var(--agy-warning)' }}
+                      >
+                        Stalled {Math.max(1, Math.round((detail.stalledForSec ?? 0) / 60))}m
+                      </span>
+                    )}
                   </div>
                   <div className="flex items-center gap-2 flex-wrap mt-1 text-[12px]" style={{ color: 'var(--agy-fg-muted)' }}>
                     <span>{detail.projectName}</span>
@@ -404,7 +657,11 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
               </div>
 
               <div className="p-3.5 rounded-xl border" style={{ background: 'var(--agy-card)' }}>
-                <ContextGauge metrics={detail.contextMetrics} showCompactionBadge />
+                <ContextGauge
+                  metrics={detail.contextMetrics}
+                  showCompactionBadge
+                  cacheHitByModel={detail.cacheHitByModel}
+                />
               </div>
             </div>
 
@@ -424,16 +681,23 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                 </div>
                 <div className="text-[17px] font-semibold tabular-nums mt-0.5">{formatTokens(detail.rolledUpTokens.nonCachedAndOutput)}</div>
               </div>
-              <div className="p-3 rounded-xl border" style={{ background: 'var(--agy-card)' }}>
+              <button
+                type="button"
+                onClick={() => (detail.errorCount > 0 || detail.quotaHitCount > 0 ? jumpToErrors() : undefined)}
+                className={`p-3 rounded-xl border text-left ${detail.errorCount > 0 || detail.quotaHitCount > 0 ? 'cursor-pointer hover:opacity-90' : 'cursor-default'}`}
+                style={{ background: 'var(--agy-card)' }}
+                title={detail.errorCount > 0 ? 'Click to filter Timeline to errors' : undefined}
+              >
                 <div className="text-[11px]" style={{ color: 'var(--agy-fg-muted)' }}>Errors / 429s</div>
-                <div className="text-[17px] font-semibold tabular-nums mt-0.5" style={{ color: detail.quotaHitCount > 0 ? 'var(--agy-error)' : 'var(--agy-fg)' }}>
+                <div className="text-[17px] font-semibold tabular-nums mt-0.5" style={{ color: detail.quotaHitCount > 0 ? 'var(--agy-error)' : detail.errorCount > 0 ? 'var(--agy-warning)' : 'var(--agy-fg)' }}>
                   {detail.errorCount} / {detail.quotaHitCount}
+                  {detail.errorCount > 0 && <span className="ml-1.5 text-[10.5px] font-normal underline" style={{ color: 'var(--agy-primary)' }}>view</span>}
                 </div>
-              </div>
+              </button>
             </div>
 
             {/* Tabs */}
-            <div className="flex items-center gap-1 overflow-x-auto border-b pb-1" style={{ borderColor: 'var(--agy-border)' }}>
+            <div role="tablist" aria-label="Session inspector sections" className="border-b pb-0.5" style={{ borderColor: 'var(--agy-border)' }}>
               {([
                 ['overview', 'Overview', Layers],
                 ['timeline', 'Timeline', FileText],
@@ -447,10 +711,11 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                   <button
                     key={key}
                     type="button"
+                    role="tab"
+                    aria-selected={active}
                     onClick={() => setTab(key)}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12.5px] font-medium whitespace-nowrap cursor-pointer"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-t-lg text-[12.5px] font-medium whitespace-nowrap cursor-pointer"
                     style={{
-                      background: active ? 'var(--agy-primary-soft)' : 'transparent',
                       color: active ? 'var(--agy-primary)' : 'var(--agy-fg-muted)',
                     }}
                   >
@@ -464,103 +729,70 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
             {/* Tab: Overview */}
             {tab === 'overview' && (
               <div className="space-y-4">
-                <section className="p-4 rounded-xl border" style={{ background: 'var(--agy-card)' }}>
-                  <div className="flex items-center justify-between mb-3">
+                <section className="p-4 rounded-xl border space-y-3" style={{ background: 'var(--agy-card)' }}>
+                  <div className="flex items-center justify-between flex-wrap gap-2">
                     <h3 className="text-[13.5px] font-semibold">Context Window Trajectory</h3>
                     <span className="text-[11px] tabular-nums" style={{ color: 'var(--agy-fg-faint)' }}>
-                      {detail.contextCurve.length} points · dashed line = soft compaction (~{formatTokens(detail.contextMetrics.softCompactionLimit)})
+                      {detail.contextCurve.length} points
                     </span>
                   </div>
-                  {detail.contextCurve.length === 0 ? (
-                    <div className="py-12 text-center text-[13px]" style={{ color: 'var(--agy-fg-faint)' }}>
-                      No planner token points recorded yet.
-                    </div>
-                  ) : (
-                    <div className="h-64 w-full">
-                      <ResponsiveContainer width="100%" height="100%">
-                        <AreaChart data={detail.contextCurve} margin={{ top: 10, right: 12, left: 0, bottom: 0 }}>
-                          <CartesianGrid stroke="var(--agy-border)" strokeDasharray="3 3" />
-                          <XAxis
-                            dataKey="stepIndex"
-                            tick={{ fill: 'var(--agy-fg-faint)', fontSize: 11 }}
-                            tickLine={false}
-                            axisLine={{ stroke: 'var(--agy-border)' }}
-                          />
-                          <YAxis
-                            tickFormatter={(v) => formatTokens(v)}
-                            tick={{ fill: 'var(--agy-fg-faint)', fontSize: 11 }}
-                            tickLine={false}
-                            axisLine={false}
-                            width={52}
-                          />
-                          <Tooltip
-                            contentStyle={{
-                              background: 'var(--agy-elevated)',
-                              border: '1px solid var(--agy-border-strong)',
-                              borderRadius: 8,
-                              fontSize: 12,
-                              color: 'var(--agy-fg)',
-                            }}
-                            formatter={(val: number, name: string) => [formatTokens(val), name]}
-                            labelFormatter={(idx) => `Step #${idx}`}
-                          />
-                          <ReferenceLine
-                            y={detail.contextMetrics.softCompactionLimit}
-                            stroke="var(--agy-warning)"
-                            strokeDasharray="4 4"
-                            label={{ value: 'Compaction', fill: 'var(--agy-warning)', fontSize: 10, position: 'insideTopRight' }}
-                          />
-                          {detail.contextCurve
-                            .filter((p) => p.isCheckpoint)
-                            .map((cp) => (
-                              <ReferenceLine
-                                key={cp.stepIndex}
-                                x={cp.stepIndex}
-                                stroke="var(--agy-error)"
-                                strokeDasharray="3 3"
-                                label={{ value: 'Compact', fill: 'var(--agy-error)', fontSize: 10, position: 'top' }}
-                              />
-                            ))}
-                          <Area
-                            type="monotone"
-                            dataKey="cacheReadTokens"
-                            stackId="1"
-                            stroke="#60a5fa"
-                            fill="#60a5fa"
-                            fillOpacity={0.22}
-                            name="Cached"
-                            isAnimationActive={false}
-                          />
-                          <Area
-                            type="monotone"
-                            dataKey="inputTokens"
-                            stackId="1"
-                            stroke="#3b82f6"
-                            fill="#3b82f6"
-                            fillOpacity={0.5}
-                            name="Fresh Input"
-                            isAnimationActive={false}
-                          />
-                        </AreaChart>
-                      </ResponsiveContainer>
-                    </div>
-                  )}
+                  <ContextTrajectoryChart
+                    curve={detail.contextCurve}
+                    softCompactionLimit={detail.contextMetrics.softCompactionLimit}
+                    cacheHitByModel={detail.cacheHitByModel}
+                  />
                 </section>
 
-                {detail.modelsUsed.length > 0 && (
-                  <section className="p-4 rounded-xl border" style={{ background: 'var(--agy-card)' }}>
-                    <h3 className="text-[13.5px] font-semibold mb-2">Models Used</h3>
-                    <div className="flex flex-wrap gap-2">
-                      {detail.modelsUsed.map((m) => <ModelBadge key={m} model={m} short={false} />)}
+                {/* FR #2 & #11: Per-model / Planner vs Worker breakdown */}
+                {detail.cacheHitByModel.length > 0 && (
+                  <section className="p-4 rounded-xl border space-y-2.5" style={{ background: 'var(--agy-card)' }}>
+                    <h3 className="text-[13.5px] font-semibold">Models Used &amp; Cache Breakdown</h3>
+                    <div className="table-wrapper responsive-table">
+                      <table>
+                        <thead>
+                          <tr className="text-left text-[11.5px]" style={{ color: 'var(--agy-fg-muted)' }}>
+                            <th className="py-2 px-2">Model</th>
+                            <th className="py-2 px-2 text-right">Turns</th>
+                            <th className="py-2 px-2 text-right">Non-Cached+Out</th>
+                            <th className="py-2 px-2 text-right">Est. USD</th>
+                            <th className="py-2 px-2 text-right">Cache Hit %</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y" style={{ borderColor: 'var(--agy-border)' }}>
+                          {detail.cacheHitByModel.map((m) => (
+                            <tr key={m.model} className="text-[12.5px]">
+                              <td className="py-2 px-2"><ModelBadge model={m.model} short={false} /></td>
+                              <td className="py-2 px-2 text-right tabular-nums" data-label="Turns">{m.turns}</td>
+                              <td className="py-2 px-2 text-right tabular-nums" data-label="Non-Cached+Out">{formatTokens(m.nonCachedAndOutput)}</td>
+                              <td className="py-2 px-2 text-right tabular-nums" data-label="Est. USD">{formatUsd(m.estimatedUsd)}</td>
+                              <td className="py-2 px-2 text-right tabular-nums" data-label="Cache Hit %">
+                                <span
+                                  className="px-1.5 py-0.5 rounded font-semibold text-[11.5px]"
+                                  style={{ background: hitRateSoftBg(m.cacheHitPct), color: hitRateColor(m.cacheHitPct) }}
+                                >
+                                  {m.cacheHitPct.toFixed(1)}%
+                                </span>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
                     </div>
                   </section>
                 )}
 
+                {/* FR #8: Subagent / Swarm Execution Gantt + Table */}
                 {(detail.children.length > 0 || detail.sideQuestions.length > 0) && (
-                  <section className="p-4 rounded-xl border space-y-2.5" style={{ background: 'var(--agy-card)' }}>
+                  <section className="p-4 rounded-xl border space-y-4" style={{ background: 'var(--agy-card)' }}>
                     <h3 className="text-[13.5px] font-semibold">
-                      Subagents & Side Questions ({detail.children.length + detail.sideQuestions.length})
+                      Subagents &amp; Side Questions ({detail.children.length + detail.sideQuestions.length})
                     </h3>
+
+                    <SessionGanttChart
+                      parent={detail}
+                      childrenList={[...detail.children, ...detail.sideQuestions]}
+                    />
+
                     <div className="table-wrapper responsive-table">
                       <table>
                         <thead>
@@ -599,6 +831,55 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                   </section>
                 )}
 
+                {/* Bug #13: Expandable General Errors section */}
+                {detail.errors.length > 0 && (
+                  <section className="p-4 rounded-xl border space-y-2" style={{ background: 'var(--agy-card)' }}>
+                    <div className="flex items-center justify-between">
+                      <button
+                        type="button"
+                        onClick={() => setErrorsOpen((v) => !v)}
+                        className="flex items-center gap-2 text-[13.5px] font-semibold cursor-pointer"
+                        style={{ color: 'var(--agy-warning)' }}
+                      >
+                        {errorsOpen ? <ChevronDown className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
+                        <AlertTriangle className="w-4 h-4" />
+                        Errors ({detail.errors.length})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={jumpToErrors}
+                        className="text-[11.5px] hover:underline cursor-pointer"
+                        style={{ color: 'var(--agy-primary)' }}
+                      >
+                        Filter in Timeline →
+                      </button>
+                    </div>
+                    {(errorsOpen || detail.errors.length <= 3) && (
+                      <div className="space-y-1.5 pt-1">
+                        {detail.errors.slice(0, 20).map((err, i) => (
+                          <button
+                            key={`${err.stepIndex}-${i}`}
+                            type="button"
+                            onClick={() => jumpToStep(err.stepIndex, false)}
+                            className="w-full text-left p-2 rounded-lg border text-[12px] hover:opacity-90 cursor-pointer flex items-start justify-between gap-2"
+                            style={{ background: err.isQuota ? 'var(--agy-error-soft)' : 'var(--agy-bg)', borderColor: 'var(--agy-border)' }}
+                          >
+                            <div className="min-w-0">
+                              <span className="font-mono font-semibold mr-2">#{err.stepIndex}</span>
+                              <span className="font-mono break-words" style={{ color: err.isQuota ? 'var(--agy-error)' : 'var(--agy-fg-2)' }}>
+                                {err.snippet}
+                              </span>
+                            </div>
+                            <span className="text-[11px] shrink-0 tabular-nums" style={{ color: 'var(--agy-fg-faint)' }}>
+                              {formatShortDateTime(err.timestamp)}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </section>
+                )}
+
                 {detail.quotaHits.length > 0 && (
                   <section className="p-4 rounded-xl border space-y-2" style={{ background: 'var(--agy-error-soft)', borderColor: 'var(--agy-error)' }}>
                     <h3 className="text-[13.5px] font-semibold flex items-center gap-1.5" style={{ color: 'var(--agy-error)' }}>
@@ -614,109 +895,295 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
               </div>
             )}
 
-            {/* Tab: On-demand Timeline */}
+            {/* Tab: On-demand Timeline (Bug #13 + FR #10) */}
             {tab === 'timeline' && (
               <div className="space-y-3">
+                {/* 3/4-track Swimlane Minimap */}
+                {minimap.length > 0 && (
+                  <StepSwimlaneMinimap
+                    minimap={minimap}
+                    childrenList={[...detail.children, ...detail.sideQuestions]}
+                    onJumpToStep={(idx) => jumpToStep(idx, false)}
+                    activeStepIndex={highlightedStep}
+                  />
+                )}
+
+                {/* Toolbar */}
                 <div className="flex items-center justify-between gap-2 flex-wrap">
                   <div className="flex items-center gap-1.5 flex-wrap">
                     {['', 'USER_INPUT', 'PLANNER_RESPONSE', 'GENERIC', 'SYSTEM_MESSAGE', 'CHECKPOINT'].map((t) => (
                       <button
                         key={t || 'all'}
                         type="button"
-                        onClick={() => setStepTypeFilter(t)}
-                        className="px-2.5 py-1 rounded-md text-[11.5px] border cursor-pointer"
+                        onClick={() => {
+                          setStepTypeFilter(t);
+                          setStepOffset(undefined);
+                        }}
+                        className="px-2 py-1 rounded-md text-[11px] border cursor-pointer"
                         style={{
-                          background: stepTypeFilter === t ? 'var(--agy-primary-soft)' : 'var(--agy-card)',
-                          borderColor: stepTypeFilter === t ? 'var(--agy-primary)' : 'var(--agy-border)',
-                          color: stepTypeFilter === t ? 'var(--agy-primary)' : 'var(--agy-fg-muted)',
+                          background: stepTypeFilter === t && !errorsOnly ? 'var(--agy-primary-soft)' : 'var(--agy-card)',
+                          borderColor: stepTypeFilter === t && !errorsOnly ? 'var(--agy-primary)' : 'var(--agy-border)',
+                          color: stepTypeFilter === t && !errorsOnly ? 'var(--agy-primary)' : 'var(--agy-fg-muted)',
                         }}
                       >
                         {t || 'All'}
                       </button>
                     ))}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setErrorsOnly((v) => !v);
+                        setStepOffset(0);
+                      }}
+                      className="px-2 py-1 rounded-md text-[11px] border cursor-pointer font-medium"
+                      style={{
+                        background: errorsOnly ? 'var(--agy-error-soft)' : 'var(--agy-card)',
+                        borderColor: errorsOnly ? 'var(--agy-error)' : 'var(--agy-border)',
+                        color: errorsOnly ? 'var(--agy-error)' : 'var(--agy-fg-muted)',
+                      }}
+                    >
+                      Errors ({detail.errorCount})
+                    </button>
                   </div>
-                  {stepsData && (
-                    <span className="text-[11.5px] tabular-nums" style={{ color: 'var(--agy-fg-faint)' }}>
-                      Showing {stepsData.steps.length} of {stepsData.totalSteps} steps (lazy-loaded)
-                    </span>
-                  )}
+
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <input
+                      type="search"
+                      value={stepSearch}
+                      onChange={(e) => {
+                        setStepSearch(e.target.value);
+                        setStepOffset(undefined);
+                      }}
+                      placeholder="Search steps…"
+                      className="px-2 py-1 rounded-md text-[11.5px] border w-36"
+                      style={{ background: 'var(--agy-card)', borderColor: 'var(--agy-border)', color: 'var(--agy-fg)' }}
+                    />
+                    <button
+                      type="button"
+                      onClick={toggleSortOrder}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] border cursor-pointer"
+                      style={{ background: 'var(--agy-card)', borderColor: 'var(--agy-border)', color: 'var(--agy-fg-2)' }}
+                    >
+                      <ArrowDownUp className="w-3 h-3" />
+                      {stepOrder === 'desc' ? 'Newest first' : 'Oldest first'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={toggleCompact}
+                      className="px-2 py-1 rounded-md text-[11px] border cursor-pointer"
+                      style={{
+                        background: compactMode ? 'var(--agy-primary-soft)' : 'var(--agy-card)',
+                        borderColor: compactMode ? 'var(--agy-primary)' : 'var(--agy-border)',
+                        color: compactMode ? 'var(--agy-primary)' : 'var(--agy-fg-2)',
+                      }}
+                    >
+                      {compactMode ? 'Compact' : 'Expanded'}
+                    </button>
+                  </div>
                 </div>
+
+                {/* Pagination bar */}
+                {stepsData && (
+                  <div className="flex items-center justify-between gap-2 text-[11.5px] tabular-nums" style={{ color: 'var(--agy-fg-faint)' }}>
+                    <span>
+                      Showing {stepsData.steps.length === 0 ? 0 : currentOffset + 1}–{currentOffset + stepsData.steps.length} of {stepsData.totalSteps} ({stepOrder === 'desc' ? 'newest first' : 'oldest first'})
+                      {totalPages > 1 ? ` · page ${Math.floor(currentOffset / stepsData.limit) + 1}/${totalPages}` : ''}
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={!hasPrevPage}
+                        onClick={() => setStepOffset(Math.max(0, currentOffset - STEP_PAGE_LIMIT))}
+                        className="px-2 py-0.5 rounded border cursor-pointer disabled:opacity-40 disabled:cursor-default"
+                        style={{ background: 'var(--agy-card)', borderColor: 'var(--agy-border)', color: 'var(--agy-fg-2)' }}
+                      >
+                        {stepOrder === 'desc' ? '← Newer' : '← Older'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!hasNextPage}
+                        onClick={() => setStepOffset(currentOffset + STEP_PAGE_LIMIT)}
+                        className="px-2 py-0.5 rounded border cursor-pointer disabled:opacity-40 disabled:cursor-default"
+                        style={{ background: 'var(--agy-card)', borderColor: 'var(--agy-border)', color: 'var(--agy-fg-2)' }}
+                      >
+                        {stepOrder === 'desc' ? 'Older →' : 'Newer →'}
+                      </button>
+                    </div>
+                  </div>
+                )}
 
                 {!stepsData ? (
                   <div className="p-6 text-center text-[13px]" style={{ color: 'var(--agy-fg-muted)' }}>Loading steps…</div>
+                ) : stepsData.steps.length === 0 ? (
+                  <div className="p-8 rounded-xl border text-center text-[13px]" style={{ background: 'var(--agy-card)', color: 'var(--agy-fg-faint)' }}>
+                    No steps match the active filter.
+                  </div>
                 ) : (
-                  <div className="space-y-2">
-                    {stepsData.steps.map((s) => (
-                      <div key={s.stepIndex} className="step-item-cv p-3 rounded-xl border space-y-2" style={{ background: 'var(--agy-card)' }}>
-                        <div className="flex items-center justify-between gap-2 flex-wrap">
-                          <div className="flex items-center gap-2 text-[12px]">
-                            <span className="font-mono text-[11px] px-1.5 py-0.5 rounded" style={{ background: 'var(--agy-elevated)' }}>
+                  <div className={compactMode ? 'divide-y rounded-xl border overflow-hidden' : 'space-y-2'} style={compactMode ? { background: 'var(--agy-card)', borderColor: 'var(--agy-border)' } : undefined}>
+                    {stepsData.steps.map((s, idx) => {
+                      const prevStep = idx > 0 ? stepsData.steps[idx - 1]! : null;
+                      const isModelSwitch =
+                        prevStep && s.model && prevStep.model && s.model !== prevStep.model;
+                      const isHandoff = s.toolCalls.some((tc) => tc.name === 'exit_plan_mode' || tc.name === 'enter_plan_mode');
+                      const isHighlighted = highlightedStep === s.stepIndex;
+                      const isExpandedCompact = expandedCompactSteps.has(s.stepIndex);
+                      const hasErr = Boolean(s.error || s.status === 'ERROR' || (s.exitCode !== null && s.exitCode !== 0));
+
+                      if (compactMode && !isExpandedCompact) {
+                        const preview = s.pairedToolCall
+                          ? `${s.pairedToolCall.name} {${formatCompactArgs(s.pairedToolCall.args)}} → ${(s.error || s.content || '').replace(/\s+/g, ' ').slice(0, 90)}`
+                          : s.toolCalls.length > 0
+                            ? `${s.toolCalls.map((c) => c.name).join(', ')} ${(s.content || '').replace(/\s+/g, ' ').slice(0, 60)}`
+                            : (s.error || s.content || '').replace(/\s+/g, ' ').slice(0, 120);
+                        return (
+                          <button
+                            key={s.stepIndex}
+                            id={`step-${s.stepIndex}`}
+                            type="button"
+                            onClick={() =>
+                              setExpandedCompactSteps((prev) => {
+                                const next = new Set(prev);
+                                next.add(s.stepIndex);
+                                return next;
+                              })
+                            }
+                            className="w-full h-9 px-3 flex items-center gap-2 text-left text-[11.5px] hover:opacity-90 cursor-pointer"
+                            style={{
+                              background: isHighlighted ? 'var(--agy-primary-soft)' : hasErr ? 'var(--agy-error-soft)' : 'transparent',
+                            }}
+                          >
+                            <span className="font-mono text-[10.5px] w-10 shrink-0 tabular-nums" style={{ color: 'var(--agy-fg-faint)' }}>
                               #{s.stepIndex}
                             </span>
-                            <span className="font-semibold">{s.type}</span>
-                            {s.model && <ModelBadge model={s.model} />}
-                            {s.exitCode !== null && s.exitCode !== 0 && (
-                              <span className="text-[11px] px-1.5 py-0.5 rounded" style={{ background: 'var(--agy-error-soft)', color: 'var(--agy-error)' }}>
-                                exit {s.exitCode}
+                            <span
+                              className="px-1.5 py-0.5 rounded text-[10px] font-semibold uppercase shrink-0"
+                              style={{
+                                background: hasErr ? 'var(--agy-error-soft)' : 'var(--agy-elevated)',
+                                color: hasErr ? 'var(--agy-error)' : 'var(--agy-fg-2)',
+                              }}
+                            >
+                              {s.type === 'PLANNER_RESPONSE' ? 'PLAN' : s.type === 'USER_INPUT' ? 'USER' : s.type === 'SYSTEM_MESSAGE' ? 'SYS' : s.type === 'CHECKPOINT' ? 'CMP' : 'TOOL'}
+                            </span>
+                            {s.model && <span className="hidden sm:inline shrink-0"><ModelBadge model={s.model} /></span>}
+                            <span className="flex-1 min-w-0 truncate font-mono" style={{ color: 'var(--agy-fg-2)' }}>
+                              {preview || '(empty)'}
+                            </span>
+                            <span className="text-[10.5px] tabular-nums shrink-0 hidden md:inline" style={{ color: 'var(--agy-fg-faint)' }}>
+                              {formatShortDateTime(s.createdAt)}
+                            </span>
+                          </button>
+                        );
+                      }
+
+                      return (
+                        <div key={s.stepIndex}>
+                          {(isModelSwitch || isHandoff) && (
+                            <div className="my-1 px-3 py-1 text-[10.5px] font-medium flex items-center gap-2" style={{ color: '#22d3ee' }}>
+                              <span className="flex-1 border-t border-dashed" style={{ borderColor: 'rgba(34, 211, 238, 0.4)' }} />
+                              <span>{isHandoff ? 'Plan/Execute handoff' : `Model switch (${prevStep?.model} → ${s.model})`}</span>
+                              <span className="flex-1 border-t border-dashed" style={{ borderColor: 'rgba(34, 211, 238, 0.4)' }} />
+                            </div>
+                          )}
+                          <div
+                            id={`step-${s.stepIndex}`}
+                            className="step-item-cv p-3 rounded-xl border space-y-2"
+                            style={{
+                              background: 'var(--agy-card)',
+                              borderColor: isHighlighted ? 'var(--agy-primary)' : hasErr ? 'var(--agy-error)' : 'var(--agy-border)',
+                            }}
+                          >
+                            <div className="flex items-center justify-between gap-2 flex-wrap">
+                              <div className="flex items-center gap-2 text-[12px] flex-wrap">
+                                {compactMode && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setExpandedCompactSteps((prev) => {
+                                        const next = new Set(prev);
+                                        next.delete(s.stepIndex);
+                                        return next;
+                                      })
+                                    }
+                                    className="text-[10.5px] underline cursor-pointer"
+                                    style={{ color: 'var(--agy-primary)' }}
+                                  >
+                                    collapse
+                                  </button>
+                                )}
+                                <span className="font-mono text-[11px] px-1.5 py-0.5 rounded" style={{ background: 'var(--agy-elevated)' }}>
+                                  #{s.stepIndex}
+                                </span>
+                                <span className="font-semibold">{s.type}</span>
+                                {s.pairedToolCall && (
+                                  <span className="font-mono text-[11px] px-1.5 py-0.5 rounded" style={{ background: 'rgba(251, 146, 60, 0.14)', color: '#fb923c' }}>
+                                    {s.pairedToolCall.name}
+                                  </span>
+                                )}
+                                {s.model && <ModelBadge model={s.model} />}
+                                {s.exitCode !== null && s.exitCode !== 0 && (
+                                  <span className="text-[11px] px-1.5 py-0.5 rounded" style={{ background: 'var(--agy-error-soft)', color: 'var(--agy-error)' }}>
+                                    exit {s.exitCode}
+                                  </span>
+                                )}
+                              </div>
+                              <span className="text-[11px] tabular-nums" style={{ color: 'var(--agy-fg-faint)' }}>
+                                {s.inputTokens !== null ? `in ${formatTokens(s.inputTokens)} · cr ${formatTokens(s.cacheReadTokens)} · out ${formatTokens(s.outputTokens)} · ` : ''}
+                                {formatShortDateTime(s.createdAt)}
                               </span>
-                            )}
-                          </div>
-                          <span className="text-[11px] tabular-nums" style={{ color: 'var(--agy-fg-faint)' }}>
-                            {s.inputTokens !== null ? `in ${formatTokens(s.inputTokens)} · cr ${formatTokens(s.cacheReadTokens)} · out ${formatTokens(s.outputTokens)} · ` : ''}
-                            {formatShortDateTime(s.createdAt)}
-                          </span>
-                        </div>
+                            </div>
 
-                        {s.thinking && (
-                          <details className="text-[12px]">
-                            <summary className="cursor-pointer select-none" style={{ color: 'var(--agy-fg-muted)' }}>
-                              Thinking trace
-                            </summary>
-                            <pre className="mt-1.5 p-2.5 rounded-lg overflow-x-auto whitespace-pre-wrap text-[11.5px]" style={{ background: 'var(--agy-bg)', color: 'var(--agy-fg-2)' }}>
-                              {s.thinking}
-                            </pre>
-                          </details>
-                        )}
-
-                        {s.toolCalls.length > 0 && (
-                          <div className="flex flex-wrap gap-1.5">
-                            {s.toolCalls.map((tc, i) => (
-                              <details key={i} className="text-[11.5px]">
-                                <summary className="cursor-pointer px-2 py-0.5 rounded font-mono inline-block" style={{ background: 'var(--agy-elevated)', color: 'var(--agy-fg-2)' }}>
-                                  {tc.name}
+                            {s.thinking && (
+                              <details className="text-[12px]">
+                                <summary className="cursor-pointer select-none" style={{ color: 'var(--agy-fg-muted)' }}>
+                                  Thinking trace
                                 </summary>
-                                <pre className="mt-1 p-2 rounded max-w-full overflow-x-auto text-[11px]" style={{ background: 'var(--agy-bg)' }}>
-                                  {JSON.stringify(tc.args, null, 2)}
+                                <pre className="mt-1.5 p-2.5 rounded-lg overflow-x-auto whitespace-pre-wrap text-[11.5px]" style={{ background: 'var(--agy-bg)', color: 'var(--agy-fg-2)' }}>
+                                  {s.thinking}
                                 </pre>
                               </details>
-                            ))}
+                            )}
+
+                            {s.toolCalls.length > 0 && (
+                              <div className="flex flex-wrap gap-1.5">
+                                {s.toolCalls.map((tc, i) => (
+                                  <details key={i} className="text-[11.5px]">
+                                    <summary className="cursor-pointer px-2 py-0.5 rounded font-mono inline-block" style={{ background: 'var(--agy-elevated)', color: 'var(--agy-fg-2)' }}>
+                                      {tc.name}
+                                    </summary>
+                                    <pre className="mt-1 p-2 rounded max-w-full overflow-x-auto text-[11px]" style={{ background: 'var(--agy-bg)' }}>
+                                      {JSON.stringify(tc.args, null, 2)}
+                                    </pre>
+                                  </details>
+                                ))}
+                              </div>
+                            )}
+
+                            {s.error && (
+                              <div className="p-2 rounded-lg text-[12px] font-mono" style={{ background: 'var(--agy-error-soft)', color: 'var(--agy-error)' }}>
+                                {s.error}
+                              </div>
+                            )}
+
+                            {(expandedStepFull[s.stepIndex] ?? s.content) && (
+                              <pre className="p-2.5 rounded-lg text-[12px] whitespace-pre-wrap break-words max-h-80 overflow-y-auto" style={{ background: 'var(--agy-bg)', color: 'var(--agy-fg-2)' }}>
+                                {expandedStepFull[s.stepIndex] ?? s.content}
+                              </pre>
+                            )}
+
+                            {s.truncatedFields.includes('content') && !expandedStepFull[s.stepIndex] && (
+                              <button
+                                type="button"
+                                onClick={() => loadFullStep(s.stepIndex)}
+                                className="text-[11.5px] cursor-pointer hover:underline"
+                                style={{ color: 'var(--agy-primary)' }}
+                              >
+                                Load full untruncated content
+                              </button>
+                            )}
                           </div>
-                        )}
-
-                        {s.error && (
-                          <div className="p-2 rounded-lg text-[12px] font-mono" style={{ background: 'var(--agy-error-soft)', color: 'var(--agy-error)' }}>
-                            {s.error}
-                          </div>
-                        )}
-
-                        {(expandedStepFull[s.stepIndex] ?? s.content) && (
-                          <pre className="p-2.5 rounded-lg text-[12px] whitespace-pre-wrap break-words max-h-80 overflow-y-auto" style={{ background: 'var(--agy-bg)', color: 'var(--agy-fg-2)' }}>
-                            {expandedStepFull[s.stepIndex] ?? s.content}
-                          </pre>
-                        )}
-
-                        {s.truncatedFields.includes('content') && !expandedStepFull[s.stepIndex] && (
-                          <button
-                            type="button"
-                            onClick={() => loadFullStep(s.stepIndex)}
-                            className="text-[11.5px] cursor-pointer hover:underline"
-                            style={{ color: 'var(--agy-primary)' }}
-                          >
-                            Load full untruncated content
-                          </button>
-                        )}
-                      </div>
-                    ))}
+                        </div>
+                      );
+                    })}
                   </div>
                 )}
               </div>
@@ -820,13 +1287,13 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
               </div>
             )}
 
-            {/* Tab: Artifacts */}
+            {/* Tab: Artifacts (Bug #11 fix: pass img.url directly without double BASE_PATH prefixing) */}
             {tab === 'artifacts' && (
               <div className="space-y-4">
                 {!artifacts && <div className="p-4 text-[12.5px]" style={{ color: 'var(--agy-fg-muted)' }}>Loading…</div>}
                 {artifacts?.length === 0 && (
                   <div className="p-8 rounded-xl border text-center text-[13px]" style={{ background: 'var(--agy-card)', color: 'var(--agy-fg-faint)' }}>
-                    No Markdown or image artifacts in this conversation's brain directory.
+                    No Markdown or image artifacts in this conversation&apos;s brain directory.
                   </div>
                 )}
 
@@ -866,13 +1333,13 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
 
                 {artifacts && artifacts.some((a) => a.kind === 'image') && (
                   <div className="space-y-2">
-                    <h3 className="text-[13px] font-semibold">Images & Screenshots</h3>
+                    <h3 className="text-[13px] font-semibold">Images &amp; Screenshots</h3>
                     <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3">
                       {artifacts.filter((a) => a.kind === 'image').map((img) => (
                         <button
                           key={img.relPath}
                           type="button"
-                          onClick={() => setLightbox({ src: apiUrl(img.url.replace(/^\/api/, '/api')), caption: img.name })}
+                          onClick={() => setLightbox({ src: img.url, caption: img.name })}
                           className="group rounded-xl border overflow-hidden text-left cursor-pointer"
                           style={{ background: 'var(--agy-card)' }}
                         >

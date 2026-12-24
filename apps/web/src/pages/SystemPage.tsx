@@ -11,7 +11,7 @@ import {
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { StatusDot } from '../components/StatusDot';
-import { apiFetch } from '../lib/api';
+import { apiFetch, apiFetchSWR, getCached } from '../lib/api';
 import { formatBytes, formatRelativeTime, formatShortDateTime, formatUptime } from '../lib/format';
 
 interface SystemPageProps {
@@ -19,16 +19,21 @@ interface SystemPageProps {
 }
 
 export function SystemPage({ streamVersion }: SystemPageProps) {
-  const [data, setData] = useState<SystemHealthResponse | null>(null);
+  const endpoint = '/api/health';
+  const [data, setData] = useState<SystemHealthResponse | null>(() => getCached<SystemHealthResponse>(endpoint));
   const [crashView, setCrashView] = useState<{ name: string; content: string } | null>(null);
   const [showRawLog, setShowRawLog] = useState(false);
 
   useEffect(() => {
-    const ctrl = new AbortController();
-    apiFetch<SystemHealthResponse>('/api/health', ctrl.signal)
-      .then(setData)
+    let active = true;
+    apiFetchSWR<SystemHealthResponse>(endpoint, streamVersion)
+      .then((res) => {
+        if (active) setData(res);
+      })
       .catch(() => {});
-    return () => ctrl.abort();
+    return () => {
+      active = false;
+    };
   }, [streamVersion]);
 
   const openCrash = async (name: string) => {
@@ -44,10 +49,12 @@ export function SystemPage({ streamVersion }: SystemPageProps) {
     );
   }
 
+  const realCrashCount = data.crashes.filter((c) => !c.isEmptySink && c.sizeBytes > 0).length;
+
   return (
     <div className="p-4 md:p-6 max-w-6xl mx-auto space-y-5">
       <div>
-        <h1 className="text-[20px] font-semibold tracking-tight">System & Remote Control Health</h1>
+        <h1 className="text-[20px] font-semibold tracking-tight">System &amp; Remote Control Health</h1>
         <p className="text-[12.5px]" style={{ color: 'var(--agy-fg-muted)' }}>
           Daemon diagnostics, WebRTC / Boq WebChannel status, read-only collector metrics, projects, and MCP inventory.
         </p>
@@ -68,9 +75,39 @@ export function SystemPage({ streamVersion }: SystemPageProps) {
             <dt style={{ color: 'var(--agy-fg-muted)' }}>Uptime</dt><dd className="text-right tabular-nums">{formatUptime(data.daemon.uptimeSec)}</dd>
             <dt style={{ color: 'var(--agy-fg-muted)' }}>Presence locks</dt><dd className="text-right tabular-nums">{data.presenceCount}</dd>
           </dl>
+
+          {/* Bug #1: Show update_status.json timestamp & applied-since-restart status */}
           {data.updater.message && (
-            <div className="pt-2 border-t text-[11.5px]" style={{ borderColor: 'var(--agy-border)', color: 'var(--agy-fg-muted)' }}>
-              Updater: {data.updater.message}
+            <div className="pt-2 border-t text-[11.5px] space-y-0.5" style={{ borderColor: 'var(--agy-border)', color: 'var(--agy-fg-muted)' }}>
+              <div>
+                Updater: {data.updater.message}{' '}
+                {data.updater.appliedByRestart && (
+                  <span className="px-1.5 py-0.5 rounded text-[10px] font-medium" style={{ background: 'var(--agy-success-soft)', color: 'var(--agy-success)' }}>
+                    applied since restart
+                  </span>
+                )}
+              </div>
+              {data.updater.updatedAt && (
+                <div className="text-[10.5px] tabular-nums" style={{ color: 'var(--agy-fg-faint)' }}>
+                  Status file mtime: {formatShortDateTime(data.updater.updatedAt)}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* FR #9: Environment fallback warnings */}
+          {data.remoteControl.environmentWarnings.length > 0 && (
+            <div className="pt-2 border-t flex flex-wrap gap-1.5" style={{ borderColor: 'var(--agy-border)' }}>
+              {data.remoteControl.environmentWarnings.map((w) => (
+                <span
+                  key={w.kind}
+                  className="px-2 py-0.5 rounded-full text-[10.5px] font-medium"
+                  style={{ background: 'var(--agy-warning-soft)', color: 'var(--agy-warning)' }}
+                  title={`${w.detail} (${formatShortDateTime(w.timestamp)})`}
+                >
+                  {w.label}
+                </span>
+              ))}
             </div>
           )}
         </div>
@@ -84,8 +121,18 @@ export function SystemPage({ streamVersion }: SystemPageProps) {
             <span
               className="px-2 py-0.5 rounded-full text-[11px] font-medium"
               style={{
-                background: data.remoteControl.transport === 'webrtc' ? 'var(--agy-success-soft)' : 'var(--agy-warning-soft)',
-                color: data.remoteControl.transport === 'webrtc' ? 'var(--agy-success)' : 'var(--agy-warning)',
+                background:
+                  data.remoteControl.transport === 'webrtc'
+                    ? 'var(--agy-success-soft)'
+                    : data.remoteControl.transport === 'webchannel'
+                      ? 'var(--agy-warning-soft)'
+                      : 'var(--agy-elevated)',
+                color:
+                  data.remoteControl.transport === 'webrtc'
+                    ? 'var(--agy-success)'
+                    : data.remoteControl.transport === 'webchannel'
+                      ? 'var(--agy-warning)'
+                      : 'var(--agy-fg-muted)',
               }}
             >
               {data.remoteControl.transport}
@@ -97,6 +144,10 @@ export function SystemPage({ streamVersion }: SystemPageProps) {
             <dt style={{ color: 'var(--agy-fg-muted)' }}>Quota / 429 lines</dt>
             <dd className="text-right tabular-nums" style={{ color: data.remoteControl.quotaErrors.length > 0 ? 'var(--agy-error)' : 'inherit' }}>
               {data.remoteControl.quotaErrors.length}
+            </dd>
+            <dt style={{ color: 'var(--agy-fg-muted)' }}>Stream timeouts</dt>
+            <dd className="text-right tabular-nums" style={{ color: data.remoteControl.streamTimeouts.length > 0 ? 'var(--agy-warning)' : 'inherit' }}>
+              {data.remoteControl.streamTimeouts.length}
             </dd>
             <dt style={{ color: 'var(--agy-fg-muted)' }}>Last log event</dt>
             <dd className="text-right">{formatRelativeTime(data.remoteControl.lastEventAt)}</dd>
@@ -121,10 +172,17 @@ export function SystemPage({ streamVersion }: SystemPageProps) {
         </div>
       </div>
 
-      {/* Recent cli.log Events & Raw Tail */}
+      {/* Recent cli.log Events & Raw Tail (Bug #16: shows resolved activeLogFile) */}
       <section className="p-4 rounded-xl border space-y-3" style={{ background: 'var(--agy-card)' }}>
-        <div className="flex items-center justify-between gap-2">
-          <h2 className="text-[14px] font-semibold">Remote Control Events (cli.log tail)</h2>
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <div>
+            <h2 className="text-[14px] font-semibold">Remote Control Events (daemon log tail)</h2>
+            {data.remoteControl.activeLogFile && (
+              <div className="text-[11px] font-mono" style={{ color: 'var(--agy-fg-faint)' }}>
+                Source: log/{data.remoteControl.activeLogFile}
+              </div>
+            )}
+          </div>
           <button
             type="button"
             onClick={() => setShowRawLog((v) => !v)}
@@ -154,15 +212,19 @@ export function SystemPage({ streamVersion }: SystemPageProps) {
                     background:
                       ev.kind === 'quota' || ev.kind === 'error'
                         ? 'var(--agy-error-soft)'
-                        : ev.kind === 'webrtc'
-                          ? 'var(--agy-success-soft)'
-                          : 'var(--agy-elevated)',
+                        : ev.kind === 'timeout'
+                          ? 'var(--agy-warning-soft)'
+                          : ev.kind === 'webrtc'
+                            ? 'var(--agy-success-soft)'
+                            : 'var(--agy-elevated)',
                     color:
                       ev.kind === 'quota' || ev.kind === 'error'
                         ? 'var(--agy-error)'
-                        : ev.kind === 'webrtc'
-                          ? 'var(--agy-success)'
-                          : 'var(--agy-fg-muted)',
+                        : ev.kind === 'timeout'
+                          ? 'var(--agy-warning)'
+                          : ev.kind === 'webrtc'
+                            ? 'var(--agy-success)'
+                            : 'var(--agy-fg-muted)',
                   }}
                 >
                   {ev.kind}
@@ -199,7 +261,7 @@ export function SystemPage({ streamVersion }: SystemPageProps) {
         </section>
 
         <section className="p-4 rounded-xl border space-y-2.5" style={{ background: 'var(--agy-card)' }}>
-          <h2 className="text-[14px] font-semibold">CLI Settings & Plugins</h2>
+          <h2 className="text-[14px] font-semibold">CLI Settings &amp; Plugins</h2>
           <dl className="grid grid-cols-2 gap-y-1.5 text-[12.5px]">
             <dt style={{ color: 'var(--agy-fg-muted)' }}>Tool permission</dt><dd className="text-right font-mono">{data.settings.toolPermission ?? '—'}</dd>
             <dt style={{ color: 'var(--agy-fg-muted)' }}>Non-ws access</dt><dd className="text-right">{data.settings.allowNonWorkspaceAccess === null ? '—' : String(data.settings.allowNonWorkspaceAccess)}</dd>
@@ -219,36 +281,82 @@ export function SystemPage({ streamVersion }: SystemPageProps) {
               )}
             </div>
           </div>
+          {data.settings.configPaths.length > 0 && (
+            <div className="pt-2 border-t space-y-0.5" style={{ borderColor: 'var(--agy-border)' }}>
+              <div className="text-[10.5px]" style={{ color: 'var(--agy-fg-faint)' }}>Config sources read:</div>
+              {data.settings.configPaths.map((cp) => (
+                <div key={cp} className="text-[10.5px] font-mono truncate" style={{ color: 'var(--agy-fg-faint)' }} title={cp}>
+                  {cp}
+                </div>
+              ))}
+            </div>
+          )}
         </section>
 
+        {/* Bug #14: Active vs Cached-only MCP Servers with scope, transport & cache mtime */}
         <section className="p-4 rounded-xl border space-y-2.5" style={{ background: 'var(--agy-card)' }}>
           <h2 className="text-[14px] font-semibold flex items-center gap-1.5"><Plug className="w-4 h-4" /> MCP Servers ({data.mcpServers.length})</h2>
           <div className="space-y-2">
             {data.mcpServers.length === 0 && (
-              <div className="text-[12.5px]" style={{ color: 'var(--agy-fg-faint)' }}>No MCP tool schemas cached.</div>
+              <div className="text-[12.5px]" style={{ color: 'var(--agy-fg-faint)' }}>No MCP servers configured or cached.</div>
             )}
             {data.mcpServers.map((m) => (
               <details key={m.name} className="p-2.5 rounded-lg" style={{ background: 'var(--agy-bg)' }}>
-                <summary className="cursor-pointer flex items-center justify-between text-[12.5px] font-medium">
-                  <span className="truncate font-mono">{m.name}</span>
-                  <span className="text-[11px] tabular-nums shrink-0" style={{ color: 'var(--agy-fg-faint)' }}>{m.toolCount} tools</span>
+                <summary className="cursor-pointer space-y-1">
+                  <div className="flex items-center justify-between gap-2 text-[12.5px] font-medium">
+                    <span className="truncate font-mono">{m.name}</span>
+                    <span
+                      className="px-1.5 py-0.5 rounded text-[10px] font-medium shrink-0"
+                      style={{
+                        background: m.status === 'active' ? 'var(--agy-success-soft)' : 'var(--agy-elevated)',
+                        color: m.status === 'active' ? 'var(--agy-success)' : 'var(--agy-fg-faint)',
+                      }}
+                    >
+                      {m.status === 'active' ? 'Active' : 'Cached only'}
+                    </span>
+                  </div>
+                  <div className="text-[10.5px] flex items-center justify-between gap-2 flex-wrap" style={{ color: 'var(--agy-fg-faint)' }}>
+                    <span>
+                      scope: {m.scope}
+                      {m.transportSummary ? ` · ${m.transportSummary}` : ''}
+                    </span>
+                    <span className="tabular-nums">
+                      {m.toolCount} tools{m.cacheMtime ? ` · ${formatRelativeTime(m.cacheMtime)}` : ''}
+                    </span>
+                  </div>
                 </summary>
-                <div className="mt-2 flex flex-wrap gap-1">
-                  {m.tools.map((t) => (
-                    <span key={t} className="text-[10.5px] px-1.5 py-0.5 rounded font-mono" style={{ background: 'var(--agy-elevated)' }}>{t}</span>
-                  ))}
-                </div>
+                {m.sourcePath && (
+                  <div className="mt-1.5 text-[10.5px] font-mono truncate" style={{ color: 'var(--agy-fg-faint)' }}>
+                    {m.sourcePath}
+                  </div>
+                )}
+                {m.tools.length > 0 && (
+                  <div className="mt-2 flex flex-wrap gap-1">
+                    {m.tools.map((t) => (
+                      <span key={t} className="text-[10.5px] px-1.5 py-0.5 rounded font-mono" style={{ background: 'var(--agy-elevated)' }}>{t}</span>
+                    ))}
+                  </div>
+                )}
               </details>
             ))}
+            {data.mcpMeta.unmountedWorkspaces.length > 0 && (
+              <div className="text-[10.5px] pt-1" style={{ color: 'var(--agy-fg-faint)' }}>
+                Skipped {data.mcpMeta.unmountedWorkspaces.length} unmounted workspace(s) in read-only mode.
+              </div>
+            )}
           </div>
         </section>
       </div>
 
-      {/* Crashes */}
+      {/* Crashes (Bug #3: distinguish 0-byte active crash sink from real crashes) */}
       {data.crashes.length > 0 && (
         <section className="p-4 rounded-xl border space-y-2.5" style={{ background: 'var(--agy-card)' }}>
-          <h2 className="text-[14px] font-semibold flex items-center gap-1.5" style={{ color: 'var(--agy-warning)' }}>
-            <AlertTriangle className="w-4 h-4" /> Crash Logs ({data.crashes.length})
+          <h2
+            className="text-[14px] font-semibold flex items-center gap-1.5"
+            style={{ color: realCrashCount > 0 ? 'var(--agy-warning)' : 'var(--agy-fg-muted)' }}
+          >
+            {realCrashCount > 0 && <AlertTriangle className="w-4 h-4" />}
+            Crash Logs ({realCrashCount} recorded{data.crashes.length - realCrashCount > 0 ? `, ${data.crashes.length - realCrashCount} empty sink` : ''})
           </h2>
           <div className="flex flex-wrap gap-2">
             {data.crashes.map((c) => (
@@ -257,15 +365,19 @@ export function SystemPage({ streamVersion }: SystemPageProps) {
                 type="button"
                 onClick={() => openCrash(c.name)}
                 className="px-3 py-1.5 rounded-lg border text-[12px] font-mono cursor-pointer"
-                style={{ background: 'var(--agy-bg)', borderColor: 'var(--agy-border)' }}
+                style={{
+                  background: 'var(--agy-bg)',
+                  borderColor: c.isEmptySink ? 'var(--agy-border)' : 'var(--agy-warning)',
+                  color: c.isEmptySink ? 'var(--agy-fg-faint)' : 'var(--agy-fg)',
+                }}
               >
-                {c.name} ({formatBytes(c.sizeBytes)})
+                {c.isEmptySink ? `Active empty crash sink (${c.name} · 0 B)` : `${c.name} (${formatBytes(c.sizeBytes)})`}
               </button>
             ))}
           </div>
           {crashView && (
             <pre className="p-3 rounded-lg text-[11px] max-h-72 overflow-auto whitespace-pre-wrap" style={{ background: 'var(--agy-bg)' }}>
-              {crashView.content}
+              {crashView.content || '(empty crash sink — no crash recorded)'}
             </pre>
           )}
         </section>

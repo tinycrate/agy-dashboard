@@ -1,4 +1,12 @@
+import { normalizeUtcIso } from '@agy-dashboard/shared';
+
 const rtf = new Intl.RelativeTimeFormat(undefined, { numeric: 'auto' });
+
+export function parseTimestampMs(raw: string | null | undefined): number {
+  const iso = normalizeUtcIso(raw);
+  if (!iso) return NaN;
+  return Date.parse(iso);
+}
 
 export function formatTokens(n: number | null | undefined): string {
   const v = Number(n ?? 0) || 0;
@@ -6,6 +14,27 @@ export function formatTokens(n: number | null | undefined): string {
   if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(2)}M`;
   if (v >= 1_000) return `${(v / 1_000).toFixed(v >= 100_000 ? 0 : 1)}K`;
   return String(Math.round(v));
+}
+
+export function formatUsd(n: number | null | undefined): string {
+  const v = Number(n ?? 0) || 0;
+  if (v === 0) return '$0.00';
+  if (v < 0.01) return `<$0.01`;
+  if (v < 10) return `$${v.toFixed(2)}`;
+  if (v < 100) return `$${v.toFixed(1)}`;
+  return `$${Math.round(v).toLocaleString()}`;
+}
+
+export function formatDurationMs(ms: number | null | undefined): string {
+  if (ms === null || ms === undefined || !Number.isFinite(ms) || ms < 0) return '—';
+  const totalSec = Math.round(ms / 1000);
+  if (totalSec < 60) return `${totalSec}s`;
+  const m = Math.floor(totalSec / 60);
+  const s = totalSec % 60;
+  if (m < 60) return s > 0 ? `${m}m ${s}s` : `${m}m`;
+  const h = Math.floor(m / 60);
+  const rm = m % 60;
+  return rm > 0 ? `${h}h ${rm}m` : `${h}h`;
 }
 
 export function formatBytes(bytes: number): string {
@@ -26,8 +55,7 @@ export function formatUptime(sec: number | null | undefined): string {
 }
 
 export function formatRelativeTime(iso: string | null | undefined): string {
-  if (!iso) return '—';
-  const ms = Date.parse(iso);
+  const ms = parseTimestampMs(iso);
   if (!Number.isFinite(ms) || ms <= 0) return '—';
   const diffSec = Math.round((ms - Date.now()) / 1000);
   const abs = Math.abs(diffSec);
@@ -39,8 +67,7 @@ export function formatRelativeTime(iso: string | null | undefined): string {
 }
 
 export function formatShortDateTime(iso: string | null | undefined): string {
-  if (!iso) return '—';
-  const ms = Date.parse(iso);
+  const ms = parseTimestampMs(iso);
   if (!Number.isFinite(ms) || ms <= 0) return '—';
   return new Date(ms).toLocaleString(undefined, {
     month: 'short',
@@ -50,7 +77,29 @@ export function formatShortDateTime(iso: string | null | undefined): string {
   });
 }
 
+export function formatLocalBucketLabel(isoKey: string, hourly: boolean): string {
+  const ms = parseTimestampMs(isoKey);
+  if (!Number.isFinite(ms)) return isoKey;
+  const d = new Date(ms);
+  if (hourly) {
+    return `${String(d.getHours()).padStart(2, '0')}:00`;
+  }
+  return `${d.getMonth() + 1}/${d.getDate()}`;
+}
+
 export function formatPct(n: number | null | undefined): string {
   const v = Number(n ?? 0) || 0;
   return `${v.toFixed(v >= 10 || v === 0 ? 0 : 1)}%`;
+}
+
+export function hitRateColor(pct: number): string {
+  if (pct >= 85) return 'var(--agy-success)';
+  if (pct >= 60) return 'var(--agy-warning)';
+  return 'var(--agy-error)';
+}
+
+export function hitRateSoftBg(pct: number): string {
+  if (pct >= 85) return 'var(--agy-success-soft)';
+  if (pct >= 60) return 'var(--agy-warning-soft)';
+  return 'var(--agy-error-soft)';
 }

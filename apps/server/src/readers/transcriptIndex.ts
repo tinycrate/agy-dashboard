@@ -1,7 +1,18 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
-import type { ContextMetrics, ContextPoint, QuotaHitEvent, TokenTotals } from '@agy-dashboard/shared';
-import { getModelInfo } from '@agy-dashboard/shared';
+import type {
+  ContextMetrics,
+  ContextPoint,
+  ErrorEventItem,
+  ModelCacheHitStats,
+  QuotaHitEvent,
+  TokenTotals,
+} from '@agy-dashboard/shared';
+import {
+  estimateTokenCostUsd,
+  getModelCatalogVersion,
+  getModelInfo,
+} from '@agy-dashboard/shared';
 import { IncrementalFileTailer } from './tailer.js';
 
 export const QUOTA_RE = /RESOURCE_EXHAUSTED|exhausted your capacity|rate.?limit|\b429\b|too many requests|quota exceeded/i;
@@ -11,10 +22,12 @@ const FILE_TOUCH_TOOLS = new Set([
   'replace_file_content',
   'multi_replace_file_content',
 ]);
-const MAX_CURVE_POINTS = 500;
+const MAX_CURVE_POINTS = 600;
 const MAX_TOUCHED_FILES = 200;
+const MAX_ERRORS = 100;
 
 export interface TurnLedgerEntry {
+  stepIndex: number;
   tsMs: number;
   model: string;
   inputTokens: number;
@@ -24,9 +37,18 @@ export interface TurnLedgerEntry {
   isQuotaError: boolean;
 }
 
+interface ModelHitAgg {
+  turns: number;
+  inputTokens: number;
+  cacheReadTokens: number;
+  outputTokens: number;
+}
+
 export interface TranscriptStats {
   conversationId: string;
   stepCount: number;
+  firstStepAt: string | null;
+  firstStepMs: number;
   lastStepAt: string | null;
   lastStepMs: number;
   lastStepType: string | null;
@@ -35,6 +57,8 @@ export interface TranscriptStats {
   latestModel: string | null;
   modelsUsed: string[];
   modelsUsedSet: Set<string>;
+  modelHitAgg: Map<string, ModelHitAgg>;
+  cacheHitByModel: ModelCacheHitStats[];
   contextMetrics: ContextMetrics;
   cumulativeTokens: TokenTotals;
   contextCurve: ContextPoint[];
@@ -42,6 +66,8 @@ export interface TranscriptStats {
   touchedFiles: string[];
   touchedFilesSet: Set<string>;
   errorCount: number;
+  consecutiveErrorCount: number;
+  errors: ErrorEventItem[];
   quotaHitCount: number;
   quotaHits: QuotaHitEvent[];
   latestActivity: string | null;
@@ -49,12 +75,15 @@ export interface TranscriptStats {
   turnEndedCleanly: boolean;
   pendingBgTasks: Map<string, string>;
   hasTranscript: boolean;
+  lastCatalogVersion: number;
 }
 
 function emptyStats(conversationId: string, softCompactionLimit: number): TranscriptStats {
   return {
     conversationId,
     stepCount: 0,
+    firstStepAt: null,
+    firstStepMs: 0,
     lastStepAt: null,
     lastStepMs: 0,
     lastStepType: null,
@@ -63,16 +92,21 @@ function emptyStats(conversationId: string, softCompactionLimit: number): Transc
     latestModel: null,
     modelsUsed: [],
     modelsUsedSet: new Set(),
+    modelHitAgg: new Map(),
+    cacheHitByModel: [],
     contextMetrics: {
       currentContextTokens: 0,
       latestInputTokens: 0,
       latestCacheReadTokens: 0,
       latestOutputTokens: 0,
-      contextLimit: 1_000_000,
-      softCompactionLimit,
+      contextLimit: 512_000,
+      softCompactionLimit: Math.min(softCompactionLimit, 512_000),
       utilizationPct: 0,
       cacheHitPct: 0,
+      latestTurnCacheHitPct: 0,
       compactionCount: 0,
+      justCompacted: false,
+      lastCheckpointSummaryTokens: null,
     },
     cumulativeTokens: {
       inputTokens: 0,
@@ -86,6 +120,8 @@ function emptyStats(conversationId: string, softCompactionLimit: number): Transc
     touchedFiles: [],
     touchedFilesSet: new Set(),
     errorCount: 0,
+    consecutiveErrorCount: 0,
+    errors: [],
     quotaHitCount: 0,
     quotaHits: [],
     latestActivity: null,
@@ -93,6 +129,7 @@ function emptyStats(conversationId: string, softCompactionLimit: number): Transc
     turnEndedCleanly: true,
     pendingBgTasks: new Map(),
     hasTranscript: false,
+    lastCatalogVersion: 0,
   };
 }
 
@@ -129,13 +166,17 @@ interface RawStep {
   }>;
 }
 
-function downsampleCurve(points: ContextPoint[]): ContextPoint[] {
+export function downsampleCurve(points: ContextPoint[]): ContextPoint[] {
   if (points.length <= MAX_CURVE_POINTS) return points;
   const keep: ContextPoint[] = [];
-  const stride = Math.ceil(points.length / (MAX_CURVE_POINTS - 20));
+  const stride = Math.ceil(points.length / (MAX_CURVE_POINTS - 40));
   for (let i = 0; i < points.length; i++) {
     const p = points[i]!;
-    if (i === 0 || i === points.length - 1 || p.isCheckpoint || i % stride === 0) {
+    const prev = i > 0 ? points[i - 1]! : null;
+    const next = i < points.length - 1 ? points[i + 1]! : null;
+    const isSwitchBoundary =
+      (prev !== null && p.model !== prev.model) || (next !== null && p.model !== next.model);
+    if (i === 0 || i === points.length - 1 || p.isCheckpoint || isSwitchBoundary || i % stride === 0) {
       keep.push(p);
     }
   }
@@ -151,6 +192,49 @@ export class TranscriptIndexer {
   constructor(appDataDir: string, softCompactionLimit: number) {
     this.appDataDir = appDataDir;
     this.softCompactionLimit = softCompactionLimit;
+  }
+
+  private recomputeDerived(stats: TranscriptStats): void {
+    const modelInfo = getModelInfo(stats.latestModel, this.softCompactionLimit);
+    stats.contextMetrics.contextLimit = modelInfo.contextLimit;
+    stats.contextMetrics.softCompactionLimit = modelInfo.softCompactionLimit;
+    stats.contextMetrics.utilizationPct =
+      modelInfo.contextLimit > 0
+        ? Math.round((stats.contextMetrics.currentContextTokens / modelInfo.contextLimit) * 1000) / 10
+        : 0;
+
+    // Overall cumulative cache hit % (excludes CHECKPOINT compaction steps so uncached summaries don't distort hit %)
+    let hitInp = 0;
+    let hitCr = 0;
+    const byModel: ModelCacheHitStats[] = [];
+    for (const [model, agg] of stats.modelHitAgg.entries()) {
+      hitInp += agg.inputTokens;
+      hitCr += agg.cacheReadTokens;
+      const prompt = agg.inputTokens + agg.cacheReadTokens;
+      byModel.push({
+        model,
+        turns: agg.turns,
+        inputTokens: agg.inputTokens,
+        cacheReadTokens: agg.cacheReadTokens,
+        outputTokens: agg.outputTokens,
+        nonCachedAndOutput: agg.inputTokens + agg.outputTokens,
+        cacheHitPct: prompt > 0 ? Math.round((agg.cacheReadTokens / prompt) * 1000) / 10 : 0,
+        estimatedUsd: estimateTokenCostUsd(model, agg.inputTokens, agg.cacheReadTokens, agg.outputTokens),
+      });
+    }
+    byModel.sort((a, b) => b.turns - a.turns || b.nonCachedAndOutput - a.nonCachedAndOutput);
+    stats.cacheHitByModel = byModel;
+
+    const totalCtx = hitInp + hitCr;
+    stats.contextMetrics.cacheHitPct = totalCtx > 0 ? Math.round((hitCr / totalCtx) * 1000) / 10 : 0;
+
+    if (stats.pendingBgTasks.size > 0) {
+      const values = [...stats.pendingBgTasks.values()];
+      stats.activeBackgroundTask = values[values.length - 1] ?? null;
+    } else {
+      stats.activeBackgroundTask = null;
+    }
+    stats.lastCatalogVersion = getModelCatalogVersion();
   }
 
   getStats(conversationId: string): TranscriptStats {
@@ -171,9 +255,15 @@ export class TranscriptIndexer {
     }
 
     const delta = this.tailer.readDelta(path, { includeTrailing: true });
+    const catVer = getModelCatalogVersion();
     if (delta.mode === 'unchanged') {
       const existing = this.statsMap.get(conversationId);
-      if (existing) return existing;
+      if (existing) {
+        if (existing.lastCatalogVersion !== catVer) {
+          this.recomputeDerived(existing);
+        }
+        return existing;
+      }
     }
 
     let stats = this.statsMap.get(conversationId);
@@ -193,30 +283,11 @@ export class TranscriptIndexer {
       this.applyStep(stats, step);
     }
 
-    if (stats.contextCurve.length > MAX_CURVE_POINTS * 1.2) {
+    if (stats.contextCurve.length > MAX_CURVE_POINTS * 1.15) {
       stats.contextCurve = downsampleCurve(stats.contextCurve);
     }
 
-    // Recompute utilization % with current model info
-    const modelInfo = getModelInfo(stats.latestModel, this.softCompactionLimit);
-    stats.contextMetrics.contextLimit = modelInfo.contextLimit;
-    stats.contextMetrics.softCompactionLimit = modelInfo.softCompactionLimit;
-    stats.contextMetrics.utilizationPct =
-      modelInfo.contextLimit > 0
-        ? Math.round((stats.contextMetrics.currentContextTokens / modelInfo.contextLimit) * 1000) / 10
-        : 0;
-    const totalCtx = stats.cumulativeTokens.inputTokens + stats.cumulativeTokens.cacheReadTokens;
-    stats.contextMetrics.cacheHitPct =
-      totalCtx > 0 ? Math.round((stats.cumulativeTokens.cacheReadTokens / totalCtx) * 1000) / 10 : 0;
-
-    // Derive active background task
-    if (stats.pendingBgTasks.size > 0) {
-      const values = [...stats.pendingBgTasks.values()];
-      stats.activeBackgroundTask = values[values.length - 1] ?? null;
-    } else {
-      stats.activeBackgroundTask = null;
-    }
-
+    this.recomputeDerived(stats);
     return stats;
   }
 
@@ -231,12 +302,17 @@ export class TranscriptIndexer {
     if (createdAt) {
       const ms = Date.parse(createdAt);
       if (Number.isFinite(ms)) {
+        if (stats.firstStepAt === null || ms < stats.firstStepMs) {
+          stats.firstStepAt = createdAt;
+          stats.firstStepMs = ms;
+        }
         stats.lastStepAt = createdAt;
         stats.lastStepMs = ms;
       }
     }
     const type = typeof step.type === 'string' ? step.type : 'UNKNOWN';
     const status = typeof step.status === 'string' ? step.status : 'DONE';
+    const exitCode = typeof step.exit_code === 'number' ? step.exit_code : null;
     stats.lastStepType = type;
     stats.lastStepStatus = status;
 
@@ -262,7 +338,21 @@ export class TranscriptIndexer {
     const isQuotaErr = Boolean(errText && QUOTA_RE.test(errText));
     if (errText || status === 'ERROR') {
       stats.errorCount += 1;
+      stats.consecutiveErrorCount += 1;
+      const snippet = (errText || `Step #${idx} returned status ${status}`).replace(/\s+/g, ' ').slice(0, 200);
       stats.lastErrorText = errText.slice(0, 300);
+      stats.errors.push({
+        stepIndex: idx,
+        timestamp: createdAt ?? new Date(stats.lastStepMs || Date.now()).toISOString(),
+        model: model ?? stats.latestModel,
+        status,
+        exitCode,
+        snippet,
+        isQuota: isQuotaErr,
+      });
+      if (stats.errors.length > MAX_ERRORS) {
+        stats.errors.splice(0, stats.errors.length - MAX_ERRORS);
+      }
       if (isQuotaErr) {
         stats.quotaHitCount += 1;
         stats.quotaHits.push({
@@ -275,29 +365,57 @@ export class TranscriptIndexer {
           source: 'transcript',
         });
       }
-    } else if (type === 'PLANNER_RESPONSE') {
+    } else if (type === 'PLANNER_RESPONSE' || type === 'USER_INPUT') {
       stats.lastErrorText = null;
+      stats.consecutiveErrorCount = 0;
     }
 
     if (type === 'PLANNER_RESPONSE' || isCheckpoint) {
       const ctxTokens = inp + cr;
+      const effectiveModel = model ?? stats.latestModel ?? 'unknown';
+
       if (type === 'PLANNER_RESPONSE') {
         stats.cumulativeTokens.turns += 1;
+        let mAgg = stats.modelHitAgg.get(effectiveModel);
+        if (!mAgg) {
+          mAgg = { turns: 0, inputTokens: 0, cacheReadTokens: 0, outputTokens: 0 };
+          stats.modelHitAgg.set(effectiveModel, mAgg);
+        }
+        mAgg.turns += 1;
+        mAgg.inputTokens += inp;
+        mAgg.cacheReadTokens += cr;
+        mAgg.outputTokens += out;
       }
       stats.cumulativeTokens.inputTokens += inp;
       stats.cumulativeTokens.cacheReadTokens += cr;
       stats.cumulativeTokens.outputTokens += out;
       stats.cumulativeTokens.nonCachedAndOutput += inp + out;
 
-      if (ctxTokens > 0 || out > 0) {
+      if (isCheckpoint) {
+        stats.contextMetrics.compactionCount += 1;
+        stats.contextMetrics.justCompacted = true;
+        stats.contextMetrics.lastCheckpointSummaryTokens = out;
+        // Do NOT spike currentContextTokens to pre-compaction input+cache_read; show compact summary size until next turn
+        stats.contextMetrics.currentContextTokens = out;
+        stats.contextMetrics.latestInputTokens = 0;
+        stats.contextMetrics.latestCacheReadTokens = 0;
+        stats.contextMetrics.latestOutputTokens = out;
+        stats.contextMetrics.latestTurnCacheHitPct = 0;
+      } else if (ctxTokens > 0 || out > 0) {
+        stats.contextMetrics.justCompacted = false;
         stats.contextMetrics.currentContextTokens = ctxTokens;
         stats.contextMetrics.latestInputTokens = inp;
         stats.contextMetrics.latestCacheReadTokens = cr;
         stats.contextMetrics.latestOutputTokens = out;
+        stats.contextMetrics.latestTurnCacheHitPct =
+          ctxTokens > 0 ? Math.round((cr / ctxTokens) * 1000) / 10 : 0;
+      }
+
+      if (ctxTokens > 0 || out > 0) {
         stats.contextCurve.push({
           stepIndex: idx,
           timestamp: createdAt ?? new Date(stats.lastStepMs || Date.now()).toISOString(),
-          model: model ?? stats.latestModel ?? 'unknown',
+          model: effectiveModel,
           inputTokens: inp,
           cacheReadTokens: cr,
           outputTokens: out,
@@ -306,13 +424,10 @@ export class TranscriptIndexer {
         });
       }
 
-      if (isCheckpoint) {
-        stats.contextMetrics.compactionCount += 1;
-      }
-
       stats.turnLedger.push({
+        stepIndex: idx,
         tsMs: stats.lastStepMs || Date.now(),
-        model: model ?? stats.latestModel ?? 'unknown',
+        model: effectiveModel,
         inputTokens: inp,
         cacheReadTokens: cr,
         outputTokens: out,
@@ -321,6 +436,7 @@ export class TranscriptIndexer {
       });
     } else if (isQuotaErr) {
       stats.turnLedger.push({
+        stepIndex: idx,
         tsMs: stats.lastStepMs || Date.now(),
         model: model ?? stats.latestModel ?? 'unknown',
         inputTokens: 0,

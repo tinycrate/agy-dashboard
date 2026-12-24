@@ -11,6 +11,7 @@ import type {
   SwarmScreenshot,
   SwarmSummary,
 } from '@agy-dashboard/shared';
+import { normalizeUtcIso } from '@agy-dashboard/shared';
 import { IncrementalFileTailer } from './tailer.js';
 import type { TranscriptIndexer } from './transcriptIndex.js';
 import { QUOTA_RE } from './transcriptIndex.js';
@@ -83,7 +84,7 @@ function parseBoardLine(raw: string): SwarmBoardMessage | null {
       seq,
       agent,
       text,
-      time: obj.time || obj.timestamp || '',
+      time: normalizeUtcIso(obj.time || obj.timestamp || '') || '',
       channel,
       mentions,
     };
@@ -220,7 +221,8 @@ export class SwarmReader {
       }
 
       const headSeq = cached.messages.length > 0 ? cached.messages[cached.messages.length - 1]!.seq : 0;
-      const lastMessageAt = cached.messages.length > 0 ? cached.messages[cached.messages.length - 1]!.time || null : null;
+      const lastMessageAt =
+        cached.messages.length > 0 ? normalizeUtcIso(cached.messages[cached.messages.length - 1]!.time) : null;
       const title = rawMembers.title || plan?.goal.title || `Swarm ${swarmId.slice(0, 8)}`;
 
       const memberEntries = Object.entries(rawMembers.members ?? {});
@@ -347,7 +349,7 @@ export class SwarmReader {
             screenshots.push({
               seq: msg.seq,
               agent: msg.agent,
-              time: msg.time,
+              time: normalizeUtcIso(msg.time) || '',
               path: absPath,
               caption: (sm[2] || '').trim() || `Screenshot #${msg.seq}`,
               url: `${basePathPrefix}/api/media?path=${encodeURIComponent(absPath)}`,

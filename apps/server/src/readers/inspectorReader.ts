@@ -4,6 +4,7 @@ import type {
   AgentMessageItem,
   BrainArtifact,
   StepItem,
+  StepMinimapItem,
   StepsResponse,
   TaskLogContentResponse,
   TaskLogSummary,
@@ -15,6 +16,7 @@ const CONV_ID_RE = /^[A-Za-z0-9_-]{8,128}$/;
 const TASK_NAME_RE = /^task-[A-Za-z0-9_-]+\.log$/;
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif']);
 const MARKDOWN_EXTS = new Set(['.md', '.markdown', '.txt']);
+const MAX_PARSED_CACHE = 4;
 
 const MIME_BY_EXT: Record<string, string> = {
   '.png': 'image/png',
@@ -48,6 +50,7 @@ function sanitizeStep(raw: Record<string, unknown>): StepItem {
     type: typeof raw.type === 'string' ? raw.type : 'UNKNOWN',
     status: typeof raw.status === 'string' ? raw.status : 'DONE',
     createdAt: typeof raw.created_at === 'string' ? raw.created_at : null,
+    durationMs: null,
     model: typeof raw.model === 'string' ? raw.model : null,
     inputTokens: typeof raw.input_tokens === 'number' ? raw.input_tokens : null,
     cacheReadTokens: typeof raw.cache_read_tokens === 'number' ? raw.cache_read_tokens : null,
@@ -55,6 +58,7 @@ function sanitizeStep(raw: Record<string, unknown>): StepItem {
     content: typeof raw.content === 'string' ? raw.content : '',
     thinking: typeof raw.thinking === 'string' ? raw.thinking : null,
     toolCalls,
+    pairedToolCall: null,
     error: typeof raw.error === 'string' ? raw.error : null,
     exitCode: typeof raw.exit_code === 'number' ? raw.exit_code : null,
     mediaCount: media.length,
@@ -65,12 +69,112 @@ function sanitizeStep(raw: Record<string, unknown>): StepItem {
   };
 }
 
+function parseGenericDurationMs(content: string): number | null {
+  if (!content) return null;
+  const createdM = /Created At:\s*(\d{4}-\d{2}-\d{2}T[0-9:.]+Z)/i.exec(content);
+  const completedM = /Completed At:\s*(\d{4}-\d{2}-\d{2}T[0-9:.]+Z)/i.exec(content);
+  if (!createdM?.[1] || !completedM?.[1]) return null;
+  const a = Date.parse(createdM[1]);
+  const b = Date.parse(completedM[1]);
+  if (!Number.isFinite(a) || !Number.isFinite(b) || b < a) return null;
+  return Math.min(600_000, b - a);
+}
+
+function shortSummaryOf(step: StepItem): string {
+  if (step.pairedToolCall) {
+    return step.pairedToolCall.name;
+  }
+  if (step.toolCalls.length > 0) {
+    const names = step.toolCalls.map((c) => c.name).slice(0, 3).join(', ');
+    return step.toolCalls.length > 3 ? `${names} +${step.toolCalls.length - 3}` : names;
+  }
+  const text = (step.error || step.content || '').replace(/\s+/g, ' ').trim();
+  return text.slice(0, 80);
+}
+
+function isStepError(step: StepItem): boolean {
+  return Boolean(step.error || step.status === 'ERROR' || (step.exitCode !== null && step.exitCode !== 0));
+}
+
+function parseTranscriptAscending(rawText: string): { steps: StepItem[]; minimap: StepMinimapItem[] } {
+  const lines = rawText.split('\n');
+  const steps: StepItem[] = [];
+
+  // CRITICAL: Pair PLANNER_RESPONSE.tool_calls[] -> subsequent GENERIC steps in ascending order FIRST!
+  let pendingToolCalls: ToolCallItem[] = [];
+  let pendingIdx = 0;
+
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    let obj: Record<string, unknown>;
+    try {
+      obj = JSON.parse(line) as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+    const step = sanitizeStep(obj);
+    if (step.type === 'PLANNER_RESPONSE') {
+      pendingToolCalls = step.toolCalls;
+      pendingIdx = 0;
+    } else if (step.type === 'USER_INPUT') {
+      pendingToolCalls = [];
+      pendingIdx = 0;
+    } else if (step.type === 'GENERIC' && pendingIdx < pendingToolCalls.length) {
+      step.pairedToolCall = pendingToolCalls[pendingIdx] ?? null;
+      pendingIdx += 1;
+    }
+    steps.push(step);
+  }
+
+  // Compute durations (GENERIC Created/Completed preferred; else delta to next step)
+  const minimap: StepMinimapItem[] = [];
+  for (let i = 0; i < steps.length; i++) {
+    const s = steps[i]!;
+    let dur: number | null = s.type === 'GENERIC' ? parseGenericDurationMs(s.content) : null;
+    if (dur === null && i < steps.length - 1 && s.createdAt && steps[i + 1]!.createdAt) {
+      const a = Date.parse(s.createdAt);
+      const b = Date.parse(steps[i + 1]!.createdAt!);
+      if (Number.isFinite(a) && Number.isFinite(b) && b >= a) {
+        dur = Math.min(300_000, b - a);
+      }
+    }
+    s.durationMs = dur;
+
+    const isHandoff =
+      s.type === 'CHECKPOINT' ||
+      s.toolCalls.some((c) => c.name === 'exit_plan_mode' || c.name === 'enter_plan_mode') ||
+      (s.pairedToolCall?.name === 'exit_plan_mode' || s.pairedToolCall?.name === 'enter_plan_mode');
+
+    minimap.push({
+      stepIndex: s.stepIndex,
+      type: s.type,
+      model: s.model,
+      status: s.status,
+      exitCode: s.exitCode,
+      createdAt: s.createdAt,
+      durationMs: dur,
+      isError: isStepError(s),
+      isHandoff,
+      summary: shortSummaryOf(s),
+    });
+  }
+
+  return { steps, minimap };
+}
+
+interface ParsedTranscriptCacheEntry {
+  sig: string;
+  steps: StepItem[];
+  minimap: StepMinimapItem[];
+}
+
 /**
- * Strictly ON-DEMAND reader. Nothing here is cached in the background poller,
- * keeping 24/7 idle RAM bounded even when transcripts and task logs grow large.
+ * Strictly ON-DEMAND reader. Keeps only a tiny bounded LRU cache (4 transcripts)
+ * for instant pagination & sort-order toggles without blowing 24/7 idle RAM.
  */
 export class InspectorReader {
   private appDataDir: string;
+  private parsedCache = new Map<string, ParsedTranscriptCacheEntry>();
 
   constructor(appDataDir: string) {
     this.appDataDir = appDataDir;
@@ -87,6 +191,37 @@ export class InspectorReader {
     } catch {
       return null;
     }
+  }
+
+  private loadParsed(convId: string): { steps: StepItem[]; minimap: StepMinimapItem[] } {
+    const path = join(this.appDataDir, 'brain', convId, '.system_generated', 'logs', 'transcript.jsonl');
+    if (!existsSync(path)) {
+      return { steps: [], minimap: [] };
+    }
+    let sig = '';
+    try {
+      const st = statSync(path);
+      sig = `${convId}:${st.size}:${st.mtimeMs}`;
+    } catch {
+      return { steps: [], minimap: [] };
+    }
+
+    const cached = this.parsedCache.get(convId);
+    if (cached && cached.sig === sig) {
+      // Refresh LRU position
+      this.parsedCache.delete(convId);
+      this.parsedCache.set(convId, cached);
+      return cached;
+    }
+
+    const parsed = parseTranscriptAscending(readFileSync(path, 'utf-8'));
+    this.parsedCache.set(convId, { sig, ...parsed });
+    while (this.parsedCache.size > MAX_PARSED_CACHE) {
+      const oldestKey = this.parsedCache.keys().next().value;
+      if (oldestKey !== undefined) this.parsedCache.delete(oldestKey);
+      else break;
+    }
+    return parsed;
   }
 
   resolveSafeBrainFile(targetPath: string): { realPath: string; contentType: string } | null {
@@ -113,65 +248,98 @@ export class InspectorReader {
     }
   }
 
+  getMinimap(convId: string): StepMinimapItem[] | null {
+    if (!this.assertValidConvId(convId)) return null;
+    return this.loadParsed(convId).minimap;
+  }
+
   getSteps(
     convId: string,
-    opts: { offset?: number; limit?: number; type?: string; search?: string; stepIndex?: number; full?: boolean },
+    opts: {
+      offset?: number;
+      limit?: number;
+      type?: string;
+      search?: string;
+      errorsOnly?: boolean;
+      order?: 'asc' | 'desc';
+      includeMinimap?: boolean;
+      stepIndex?: number;
+      full?: boolean;
+    },
   ): StepsResponse | null {
     if (!this.assertValidConvId(convId)) return null;
     const useFull = Boolean(opts.full && typeof opts.stepIndex === 'number');
-    const fileName = useFull ? 'transcript_full.jsonl' : 'transcript.jsonl';
-    const path = join(this.appDataDir, 'brain', convId, '.system_generated', 'logs', fileName);
-    if (!existsSync(path)) {
-      return { conversationId: convId, totalSteps: 0, offset: 0, limit: 50, steps: [], isFull: useFull };
-    }
-
-    const rawText = readFileSync(path, 'utf-8');
-    const lines = rawText.split('\n');
-    const parsed: StepItem[] = [];
-    const typeFilter = opts.type?.trim().toUpperCase() || '';
-    const searchLower = opts.search?.trim().toLowerCase() || '';
-
-    for (const line of lines) {
-      if (!line.trim()) continue;
-      let obj: Record<string, unknown>;
-      try {
-        obj = JSON.parse(line) as Record<string, unknown>;
-      } catch {
-        continue;
+    if (useFull) {
+      const fullPath = join(this.appDataDir, 'brain', convId, '.system_generated', 'logs', 'transcript_full.jsonl');
+      if (!existsSync(fullPath)) {
+        return { conversationId: convId, totalSteps: 0, offset: 0, limit: 1, steps: [], isFull: true };
       }
-      if (typeof opts.stepIndex === 'number') {
-        if (obj.step_index === opts.stepIndex) {
-          return {
-            conversationId: convId,
-            totalSteps: 1,
-            offset: 0,
-            limit: 1,
-            steps: [sanitizeStep(obj)],
-            isFull: useFull,
-          };
+      const lines = readFileSync(fullPath, 'utf-8').split('\n');
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        try {
+          const obj = JSON.parse(line) as Record<string, unknown>;
+          if (obj.step_index === opts.stepIndex) {
+            return {
+              conversationId: convId,
+              totalSteps: 1,
+              offset: 0,
+              limit: 1,
+              steps: [sanitizeStep(obj)],
+              isFull: true,
+            };
+          }
+        } catch {
+          continue;
         }
-        continue;
       }
-      if (typeFilter && String(obj.type ?? '').toUpperCase() !== typeFilter) continue;
-      if (searchLower) {
-        const hay = `${obj.content ?? ''} ${obj.thinking ?? ''} ${JSON.stringify(obj.tool_calls ?? '')}`.toLowerCase();
-        if (!hay.includes(searchLower)) continue;
-      }
-      parsed.push(sanitizeStep(obj));
+      return { conversationId: convId, totalSteps: 0, offset: 0, limit: 1, steps: [], isFull: true };
     }
+
+    const { steps: allPaired, minimap } = this.loadParsed(convId);
 
     if (typeof opts.stepIndex === 'number') {
-      return { conversationId: convId, totalSteps: 0, offset: 0, limit: 1, steps: [], isFull: useFull };
+      const found = allPaired.find((s) => s.stepIndex === opts.stepIndex);
+      return {
+        conversationId: convId,
+        totalSteps: found ? 1 : 0,
+        offset: 0,
+        limit: 1,
+        steps: found ? [found] : [],
+        minimap: opts.includeMinimap ? minimap : undefined,
+        isFull: false,
+      };
     }
 
-    const limit = Math.max(1, Math.min(200, opts.limit ?? 50));
-    const offset = Math.max(0, opts.offset ?? Math.max(0, parsed.length - limit));
+    const typeFilter = opts.type?.trim().toUpperCase() || '';
+    const searchLower = opts.search?.trim().toLowerCase() || '';
+    const errorsOnly = Boolean(opts.errorsOnly);
+
+    const filtered = allPaired.filter((s) => {
+      if (typeFilter && s.type.toUpperCase() !== typeFilter) return false;
+      if (errorsOnly && !isStepError(s)) return false;
+      if (searchLower) {
+        const hay = `${s.content} ${s.thinking ?? ''} ${s.error ?? ''} ${JSON.stringify(s.toolCalls)} ${JSON.stringify(s.pairedToolCall ?? '')}`.toLowerCase();
+        if (!hay.includes(searchLower)) return false;
+      }
+      return true;
+    });
+
+    const order: 'asc' | 'desc' = opts.order === 'desc' ? 'desc' : 'asc';
+    const ordered = order === 'desc' ? [...filtered].reverse() : filtered;
+
+    const limit = Math.max(1, Math.min(200, opts.limit ?? 80));
+    const defaultOffset = order === 'desc' ? 0 : Math.max(0, ordered.length - limit);
+    const offset = Math.max(0, opts.offset !== undefined && Number.isFinite(opts.offset) ? opts.offset : defaultOffset);
+
     return {
       conversationId: convId,
-      totalSteps: parsed.length,
+      totalSteps: ordered.length,
       offset,
       limit,
-      steps: parsed.slice(offset, offset + limit),
+      order,
+      steps: ordered.slice(offset, offset + limit),
+      minimap: opts.includeMinimap ? minimap : undefined,
       isFull: false,
     };
   }

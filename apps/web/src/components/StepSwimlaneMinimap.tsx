@@ -1,0 +1,225 @@
+import type { ConversationSummary, StepMinimapItem } from '@agy-dashboard/shared';
+import { getModelInfo, getShortModelLabel } from '@agy-dashboard/shared';
+import { useMemo, useState } from 'react';
+import { formatDurationMs } from '../lib/format';
+import { useModelCatalog } from '../lib/modelCatalog';
+
+interface StepSwimlaneMinimapProps {
+  minimap: StepMinimapItem[];
+  childrenList: ConversationSummary[];
+  onJumpToStep: (stepIndex: number) => void;
+  activeStepIndex?: number | null;
+}
+
+export function StepSwimlaneMinimap({
+  minimap,
+  childrenList,
+  onJumpToStep,
+  activeStepIndex = null,
+}: StepSwimlaneMinimapProps) {
+  useModelCatalog();
+  const [widthMode, setWidthMode] = useState<'steps' | 'duration'>('steps');
+  const [hovered, setHovered] = useState<StepMinimapItem | null>(null);
+
+  const subcallByStep = useMemo(() => {
+    const m = new Map<number, ConversationSummary[]>();
+    for (const c of childrenList) {
+      if (c.spawnStepIndex === null || c.spawnStepIndex === undefined) continue;
+      const arr = m.get(c.spawnStepIndex) ?? [];
+      arr.push(c);
+      m.set(c.spawnStepIndex, arr);
+    }
+    return m;
+  }, [childrenList]);
+
+  const segments = useMemo(() => {
+    if (minimap.length === 0) return [];
+    const weights = minimap.map((s) =>
+      widthMode === 'duration' ? Math.max(400, s.durationMs ?? 800) : 1,
+    );
+    const total = weights.reduce((a, b) => a + b, 0) || 1;
+    let cursor = 0;
+    return minimap.map((s, i) => {
+      const w = (weights[i]! / total) * 100;
+      const left = cursor;
+      cursor += w;
+      return { item: s, left, width: Math.max(0.28, w) };
+    });
+  }, [minimap, widthMode]);
+
+  if (minimap.length === 0) return null;
+
+  const hasSubcalls = subcallByStep.size > 0;
+
+  return (
+    <div className="p-3 rounded-xl border space-y-2" style={{ background: 'var(--agy-card)' }}>
+      <div className="flex items-center justify-between gap-2 flex-wrap text-[11px]">
+        <span className="font-semibold" style={{ color: 'var(--agy-fg-2)' }}>
+          Step Swimlane Minimap <span className="font-normal" style={{ color: 'var(--agy-fg-faint)' }}>({minimap.length} steps · left = oldest)</span>
+        </span>
+        <div className="flex items-center gap-2">
+          {hovered ? (
+            <span className="font-mono text-[10.5px] truncate max-w-[260px]" style={{ color: 'var(--agy-fg-muted)' }}>
+              #{hovered.stepIndex} {hovered.type}
+              {hovered.model ? ` · ${getShortModelLabel(hovered.model)}` : ''}
+              {hovered.durationMs ? ` · ${formatDurationMs(hovered.durationMs)}` : ''}
+              {hovered.summary ? ` — ${hovered.summary}` : ''}
+            </span>
+          ) : (
+            <span className="hidden sm:inline" style={{ color: 'var(--agy-fg-faint)' }}>Click any block to jump</span>
+          )}
+          <div className="inline-flex rounded border overflow-hidden" style={{ borderColor: 'var(--agy-border)' }}>
+            <button
+              type="button"
+              onClick={() => setWidthMode('steps')}
+              className="px-2 py-0.5 cursor-pointer"
+              style={{
+                background: widthMode === 'steps' ? 'var(--agy-primary-soft)' : 'var(--agy-bg)',
+                color: widthMode === 'steps' ? 'var(--agy-primary)' : 'var(--agy-fg-muted)',
+              }}
+            >
+              Steps
+            </button>
+            <button
+              type="button"
+              onClick={() => setWidthMode('duration')}
+              className="px-2 py-0.5 cursor-pointer"
+              style={{
+                background: widthMode === 'duration' ? 'var(--agy-primary-soft)' : 'var(--agy-bg)',
+                color: widthMode === 'duration' ? 'var(--agy-primary)' : 'var(--agy-fg-muted)',
+              }}
+            >
+              Duration
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div className="space-y-1">
+        {/* Track 1: Input / System / Checkpoint */}
+        <div className="flex items-center gap-2">
+          <span className="w-14 text-[10px] font-mono shrink-0" style={{ color: 'var(--agy-fg-faint)' }}>Input</span>
+          <div className="flex-1 h-3 relative rounded overflow-hidden" style={{ background: 'var(--agy-bg)' }}>
+            {segments.map(({ item, left, width }) => {
+              if (item.type !== 'USER_INPUT' && item.type !== 'SYSTEM_MESSAGE' && item.type !== 'CHECKPOINT' && !item.isHandoff) {
+                return null;
+              }
+              const bg =
+                item.type === 'USER_INPUT'
+                  ? '#60a5fa'
+                  : item.type === 'CHECKPOINT'
+                    ? '#f59e0b'
+                    : '#34d399';
+              return (
+                <button
+                  key={`in-${item.stepIndex}`}
+                  type="button"
+                  aria-label={`Jump to step ${item.stepIndex}`}
+                  onClick={() => onJumpToStep(item.stepIndex)}
+                  onMouseEnter={() => setHovered(item)}
+                  onMouseLeave={() => setHovered(null)}
+                  className="absolute inset-y-0 cursor-pointer border-0 p-0"
+                  style={{
+                    left: `${left}%`,
+                    width: `${Math.max(0.45, width)}%`,
+                    background: bg,
+                    outline: activeStepIndex === item.stepIndex ? '1px solid var(--agy-fg)' : undefined,
+                  }}
+                />
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Track 2: Model responses (colored by which model ran) */}
+        <div className="flex items-center gap-2">
+          <span className="w-14 text-[10px] font-mono shrink-0" style={{ color: 'var(--agy-fg-faint)' }}>Model</span>
+          <div className="flex-1 h-3 relative rounded overflow-hidden" style={{ background: 'var(--agy-bg)' }}>
+            {segments.map(({ item, left, width }) => {
+              if (item.type !== 'PLANNER_RESPONSE') return null;
+              const color = getModelInfo(item.model).color;
+              return (
+                <button
+                  key={`md-${item.stepIndex}`}
+                  type="button"
+                  aria-label={`Jump to step ${item.stepIndex}`}
+                  onClick={() => onJumpToStep(item.stepIndex)}
+                  onMouseEnter={() => setHovered(item)}
+                  onMouseLeave={() => setHovered(null)}
+                  className="absolute inset-y-0 cursor-pointer border-0 p-0"
+                  style={{
+                    left: `${left}%`,
+                    width: `${width}%`,
+                    background: item.isError ? 'var(--agy-error)' : color,
+                    opacity: activeStepIndex === item.stepIndex ? 1 : 0.85,
+                  }}
+                />
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Track 3: Tools / Errors */}
+        <div className="flex items-center gap-2">
+          <span className="w-14 text-[10px] font-mono shrink-0" style={{ color: 'var(--agy-fg-faint)' }}>Tools</span>
+          <div className="flex-1 h-3 relative rounded overflow-hidden" style={{ background: 'var(--agy-bg)' }}>
+            {segments.map(({ item, left, width }) => {
+              if (item.type !== 'GENERIC' && !item.isError) return null;
+              const bg = item.isError
+                ? item.exitCode !== null && item.exitCode !== 0 && !item.status.includes('ERROR')
+                  ? '#f59e0b'
+                  : 'var(--agy-error)'
+                : '#fb923c';
+              return (
+                <button
+                  key={`tl-${item.stepIndex}`}
+                  type="button"
+                  aria-label={`Jump to step ${item.stepIndex}`}
+                  onClick={() => onJumpToStep(item.stepIndex)}
+                  onMouseEnter={() => setHovered(item)}
+                  onMouseLeave={() => setHovered(null)}
+                  className="absolute inset-y-0 cursor-pointer border-0 p-0"
+                  style={{
+                    left: `${left}%`,
+                    width: `${item.isError ? Math.max(0.55, width) : width}%`,
+                    background: bg,
+                    opacity: item.isError ? 1 : 0.72,
+                  }}
+                />
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Optional Track 4: Subcalls */}
+        {hasSubcalls && (
+          <div className="flex items-center gap-2">
+            <span className="w-14 text-[10px] font-mono shrink-0" style={{ color: 'var(--agy-fg-faint)' }}>Subcalls</span>
+            <div className="flex-1 h-3 relative rounded overflow-hidden" style={{ background: 'var(--agy-bg)' }}>
+              {segments.map(({ item, left, width }) => {
+                const kids = subcallByStep.get(item.stepIndex);
+                if (!kids) return null;
+                return (
+                  <button
+                    key={`sub-${item.stepIndex}`}
+                    type="button"
+                    aria-label={`Jump to subcall spawn step ${item.stepIndex}`}
+                    onClick={() => onJumpToStep(item.stepIndex)}
+                    onMouseEnter={() => setHovered({ ...item, summary: `Spawned ${kids.map((k) => k.title).join(', ')}` })}
+                    onMouseLeave={() => setHovered(null)}
+                    className="absolute inset-y-0 cursor-pointer border-0 p-0"
+                    style={{
+                      left: `${left}%`,
+                      width: `${Math.max(0.8, width)}%`,
+                      background: '#c084fc',
+                    }}
+                  />
+                );
+              })}
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

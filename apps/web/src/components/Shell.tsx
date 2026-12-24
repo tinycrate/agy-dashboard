@@ -8,8 +8,9 @@ import {
   Server,
   Sun,
 } from 'lucide-react';
-import { type ReactNode, useEffect, useState } from 'react';
+import { type ReactNode, useEffect, useRef, useState } from 'react';
 import { NavLink } from 'react-router-dom';
+import { prefetch } from '../lib/api';
 import type { StreamStatus } from '../lib/sse';
 import { useColorScheme } from '../lib/theme';
 import { CommandSearchDialog } from './CommandSearchDialog';
@@ -17,7 +18,26 @@ import { StatusDot } from './StatusDot';
 
 interface ShellProps {
   streamStatus: StreamStatus;
+  streamVersion: number;
   children: ReactNode;
+}
+
+function getPrefetchPath(to: string): string {
+  if (to === '/') {
+    const saved = (() => {
+      try { return localStorage.getItem('agy-pulse-range') || '7d'; } catch { return '7d'; }
+    })();
+    return `/api/pulse?range=${encodeURIComponent(saved)}`;
+  }
+  if (to === '/sessions') return '/api/conversations?includeSubagents=true';
+  if (to === '/swarms') return '/api/swarms';
+  if (to === '/analytics') {
+    const saved = (() => {
+      try { return localStorage.getItem('agy-analytics-window') || '24h'; } catch { return '24h'; }
+    })();
+    return `/api/analytics?window=${encodeURIComponent(saved)}&tzOffsetMin=${new Date().getTimezoneOffset()}`;
+  }
+  return '/api/health';
 }
 
 const NAV_ITEMS = [
@@ -28,9 +48,10 @@ const NAV_ITEMS = [
   { to: '/system', label: 'System', icon: Server, end: false },
 ];
 
-export function Shell({ streamStatus, children }: ShellProps) {
+export function Shell({ streamStatus, streamVersion, children }: ShellProps) {
   const { scheme, toggle } = useColorScheme();
   const [searchOpen, setSearchOpen] = useState(false);
+  const hoverTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -40,8 +61,26 @@ export function Shell({ streamStatus, children }: ShellProps) {
       }
     };
     window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      if (hoverTimerRef.current !== null) window.clearTimeout(hoverTimerRef.current);
+    };
   }, []);
+
+  // FR #4: Guarded hover/focus intent prefetch strictly for the 5 top-level nav links (~70ms delay)
+  const schedulePrefetch = (to: string) => {
+    if (hoverTimerRef.current !== null) window.clearTimeout(hoverTimerRef.current);
+    hoverTimerRef.current = window.setTimeout(() => {
+      prefetch(getPrefetchPath(to), streamVersion);
+    }, 70);
+  };
+
+  const cancelPrefetch = () => {
+    if (hoverTimerRef.current !== null) {
+      window.clearTimeout(hoverTimerRef.current);
+      hoverTimerRef.current = null;
+    }
+  };
 
   return (
     <div className="min-h-dvh flex flex-col md:flex-row" style={{ background: 'var(--agy-bg)', color: 'var(--agy-fg)' }}>
@@ -90,6 +129,10 @@ export function Shell({ streamStatus, children }: ShellProps) {
               key={to}
               to={to}
               end={end}
+              onPointerEnter={() => schedulePrefetch(to)}
+              onPointerLeave={cancelPrefetch}
+              onFocus={() => schedulePrefetch(to)}
+              onBlur={cancelPrefetch}
               className="flex items-center gap-2.5 px-3 py-2 rounded-lg text-[13px] font-medium transition-colors"
               style={({ isActive }) => ({
                 background: isActive ? 'var(--agy-primary-soft)' : 'transparent',
@@ -181,6 +224,10 @@ export function Shell({ streamStatus, children }: ShellProps) {
             key={to}
             to={to}
             end={end}
+            onPointerEnter={() => schedulePrefetch(to)}
+            onPointerLeave={cancelPrefetch}
+            onFocus={() => schedulePrefetch(to)}
+            onBlur={cancelPrefetch}
             className="flex flex-col items-center justify-center gap-0.5 py-2 text-[10.5px] font-medium"
             style={({ isActive }) => ({
               color: isActive ? 'var(--agy-primary)' : 'var(--agy-fg-muted)',

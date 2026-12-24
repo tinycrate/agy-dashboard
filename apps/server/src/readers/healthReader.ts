@@ -1,9 +1,13 @@
 import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync } from 'node:fs';
-import { join, sep } from 'node:path';
+import { basename, join, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type {
   CrashFileInfo,
+  EnvironmentWarning,
   McpServerInfo,
+  ProjectInfo,
   RemoteControlLogEvent,
+  RemoteControlTransport,
   SystemHealthResponse,
 } from '@agy-dashboard/shared';
 import { IncrementalFileTailer } from './tailer.js';
@@ -14,6 +18,7 @@ const MAX_EVENTS = 80;
 const MAX_RAW_TAIL = 60;
 const CLI_LOG_COLD_BYTES = 256 * 1024;
 const CRASH_NAME_RE = /^[A-Za-z0-9_.-]+\.log$/;
+const STREAM_TIMEOUT_RE = /stream idle timeout|context deadline exceeded|unexpected EOF|streamGenerateContent[^\n]*EOF/i;
 
 function parseGlogTimestamp(mmddTime: string): string {
   // e.g. "1224 09:55:41.524495"
@@ -23,15 +28,124 @@ function parseGlogTimestamp(mmddTime: string): string {
   return `${year}-${m[1]}-${m[2]}T${m[3]!.slice(0, 12)}Z`;
 }
 
+function readHeadBytes(filePath: string, maxBytes = 1024): string {
+  let fd = -1;
+  try {
+    fd = openSync(filePath, 'r');
+    const buf = Buffer.allocUnsafe(maxBytes);
+    const n = readSync(fd, buf, 0, maxBytes, 0);
+    return buf.subarray(0, n).toString('utf-8');
+  } catch {
+    return '';
+  } finally {
+    if (fd >= 0) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+function readTailBytes(filePath: string, maxBytes = 1024): string {
+  let fd = -1;
+  try {
+    fd = openSync(filePath, 'r');
+    const st = fstatSync(fd);
+    const start = Math.max(0, st.size - maxBytes);
+    const buf = Buffer.allocUnsafe(st.size - start);
+    const n = readSync(fd, buf, 0, buf.length, start);
+    return buf.subarray(0, n).toString('utf-8');
+  } catch {
+    return '';
+  } finally {
+    if (fd >= 0) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+function parseCliLogStartTimeMs(fileName: string): number | null {
+  // e.g. cli-20261223_051744.log
+  const m = /^cli-(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})\.log$/.exec(fileName);
+  if (!m) return null;
+  const iso = `${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6]}Z`;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function sanitizeTransportSummary(spec: Record<string, unknown>): string | null {
+  if (typeof spec.command === 'string' && spec.command.trim()) {
+    return `stdio: ${basename(spec.command.trim())}`;
+  }
+  const urlRaw =
+    (typeof spec.serverUrl === 'string' && spec.serverUrl) ||
+    (typeof spec.url === 'string' && spec.url) ||
+    '';
+  if (urlRaw.trim()) {
+    try {
+      const parsed = new URL(urlRaw.trim());
+      return `remote: ${parsed.protocol}//${parsed.host}`;
+    } catch {
+      return 'remote: (configured)';
+    }
+  }
+  return null;
+}
+
+function extractMcpConfigsFromFile(
+  filePath: string,
+  scope: McpServerInfo['scope'],
+  target: Map<string, { scope: McpServerInfo['scope']; sourcePath: string; transportSummary: string | null }>,
+): void {
+  try {
+    if (!existsSync(filePath)) return;
+    const raw = JSON.parse(readFileSync(filePath, 'utf-8')) as { mcpServers?: Record<string, unknown> };
+    const servers = raw?.mcpServers;
+    if (!servers || typeof servers !== 'object') return;
+    for (const [name, cfg] of Object.entries(servers)) {
+      if (!name || !cfg || typeof cfg !== 'object') continue;
+      // NEVER read or emit env, headers, authorization, tokens, or secrets!
+      const summary = sanitizeTransportSummary(cfg as Record<string, unknown>);
+      target.set(name, { scope, sourcePath: filePath, transportSummary: summary });
+    }
+  } catch {
+    // ignore malformed or unreadable mcp config
+  }
+}
+
+function uriToPath(uri: string): string | null {
+  if (!uri) return null;
+  if (uri.startsWith('file://')) {
+    try {
+      return fileURLToPath(uri);
+    } catch {
+      return null;
+    }
+  }
+  if (uri.startsWith('/')) return uri;
+  return null;
+}
+
 export class HealthReader {
   private appDataDir: string;
   private configDir: string;
   private logTailer = new IncrementalFileTailer(8);
   private lastLogRealPath = '';
-  private transport: 'webrtc' | 'webchannel' | 'unknown' = 'unknown';
-  private meshSessions = new Set<string>();
+  private cachedDaemonKey = '';
+  private cachedDaemonLogPath: string | null = null;
+  private meshSessionStates = new Map<string, 'pending' | 'webrtc' | 'webchannel'>();
+  private lastPinnedSessionId: string | null = null;
+  private hadMeshHistory = false;
   private recentEvents: RemoteControlLogEvent[] = [];
   private quotaErrors: RemoteControlLogEvent[] = [];
+  private streamTimeouts: RemoteControlLogEvent[] = [];
+  private envWarnings = new Map<string, EnvironmentWarning>();
   private rawTail: string[] = [];
   private lastEventAt: string | null = null;
 
@@ -40,13 +154,102 @@ export class HealthReader {
     this.configDir = configDir;
   }
 
-  private refreshCliLog(): void {
-    const symlinkPath = join(this.appDataDir, 'cli.log');
-    if (!existsSync(symlinkPath)) return;
+  private resetLogState(): void {
+    this.meshSessionStates.clear();
+    this.lastPinnedSessionId = null;
+    this.hadMeshHistory = false;
+    this.recentEvents = [];
+    this.quotaErrors = [];
+    this.streamTimeouts = [];
+    this.envWarnings.clear();
+    this.rawTail = [];
+    this.lastEventAt = null;
+  }
 
-    let realPath = symlinkPath;
+  private resolveActiveCliLog(daemon?: SystemHealthResponse['daemon']): string | null {
+    const daemonKey = daemon?.online ? `${daemon.pid ?? ''}:${daemon.startedAt ?? ''}` : 'offline';
+    if (daemon?.online && this.cachedDaemonKey === daemonKey && this.cachedDaemonLogPath && existsSync(this.cachedDaemonLogPath)) {
+      return this.cachedDaemonLogPath;
+    }
+
+    const logDir = join(this.appDataDir, 'log');
+    if (existsSync(logDir)) {
+      try {
+        const candidates = readdirSync(logDir)
+          .filter((f) => /^cli-.*\.log$/.test(f))
+          .map((f) => {
+            const abs = join(logDir, f);
+            let mtimeMs = 0;
+            try {
+              mtimeMs = statSync(abs).mtimeMs;
+            } catch {
+              return null;
+            }
+            return { name: f, abs, mtimeMs, startMs: parseCliLogStartTimeMs(f) };
+          })
+          .filter((x): x is NonNullable<typeof x> => Boolean(x))
+          .sort((a, b) => b.mtimeMs - a.mtimeMs);
+
+        if (daemon?.online && daemon.pid !== null) {
+          const daemonStartMs = daemon.startedAt ? Date.parse(daemon.startedAt) : null;
+          // Prioritize logs whose filename timestamp is near daemon.startedAt
+          const ordered = [...candidates].sort((a, b) => {
+            if (daemonStartMs && a.startMs !== null && b.startMs !== null) {
+              const aNear = Math.abs(a.startMs - daemonStartMs) <= 120_000 ? 0 : 1;
+              const bNear = Math.abs(b.startMs - daemonStartMs) <= 120_000 ? 0 : 1;
+              if (aNear !== bNear) return aNear - bNear;
+              if (aNear === 0) return Math.abs(a.startMs - daemonStartMs) - Math.abs(b.startMs - daemonStartMs);
+            }
+            return b.mtimeMs - a.mtimeMs;
+          });
+
+          const pidRe = new RegExp(`Starting language server process with pid\\s+${daemon.pid}(?:\\D|$)`);
+          for (const c of ordered.slice(0, 12)) {
+            const head = readHeadBytes(c.abs, 1024);
+            if (pidRe.test(head)) {
+              this.cachedDaemonKey = daemonKey;
+              this.cachedDaemonLogPath = c.abs;
+              return c.abs;
+            }
+          }
+        }
+
+        // Fallback: most recently modified log that did not cleanly shut down
+        for (const c of candidates.slice(0, 10)) {
+          const tail = readTailBytes(c.abs, 1024);
+          if (!/Language server shutting down/i.test(tail)) {
+            this.cachedDaemonKey = daemonKey;
+            this.cachedDaemonLogPath = c.abs;
+            return c.abs;
+          }
+        }
+
+        if (candidates[0]) {
+          this.cachedDaemonKey = daemonKey;
+          this.cachedDaemonLogPath = candidates[0].abs;
+          return candidates[0].abs;
+        }
+      } catch {
+        // fall through to symlink
+      }
+    }
+
+    const symlinkPath = join(this.appDataDir, 'cli.log');
+    if (!existsSync(symlinkPath)) return null;
     try {
-      realPath = realpathSync(symlinkPath);
+      return realpathSync(symlinkPath);
+    } catch {
+      return null;
+    }
+  }
+
+  private refreshCliLog(daemon?: SystemHealthResponse['daemon']): void {
+    const resolved = this.resolveActiveCliLog(daemon);
+    if (!resolved) return;
+
+    let realPath = resolved;
+    try {
+      realPath = realpathSync(resolved);
     } catch {
       return;
     }
@@ -54,11 +257,7 @@ export class HealthReader {
     if (realPath !== this.lastLogRealPath) {
       this.logTailer.delete(this.lastLogRealPath);
       this.lastLogRealPath = realPath;
-      this.transport = 'unknown';
-      this.meshSessions.clear();
-      this.recentEvents = [];
-      this.quotaErrors = [];
-      this.rawTail = [];
+      this.resetLogState();
     }
 
     const delta = this.logTailer.readDelta(realPath, {
@@ -67,11 +266,7 @@ export class HealthReader {
     });
     if (delta.mode === 'unchanged' || delta.mode === 'missing') return;
     if (delta.mode === 'reset') {
-      this.transport = 'unknown';
-      this.meshSessions.clear();
-      this.recentEvents = [];
-      this.quotaErrors = [];
-      this.rawTail = [];
+      this.resetLogState();
     }
 
     for (const line of delta.lines) {
@@ -84,28 +279,79 @@ export class HealthReader {
       const msg = gm?.[4] ?? line;
 
       let kind: RemoteControlLogEvent['kind'] | null = null;
-      if (/upgraded to authenticated WebRTC DataChannel/i.test(msg)) {
-        this.transport = 'webrtc';
+      const pinMatch = /Pinned server-vouched WebCrypto public key for session\s+([0-9a-f-]+)/i.exec(msg);
+      const dropPinMatch = /Dropping the pending pin for session\s+([0-9a-f-]+)/i.exec(msg);
+      const closedMatch = /DataChannel closed for session\s+([0-9a-f-]+)/i.exec(msg);
+      const detachedMatch = /detached the WebRTC DataChannel of mesh session\s+"?([0-9a-f-]+)"?/i.exec(msg);
+
+      if (pinMatch?.[1]) {
+        this.hadMeshHistory = true;
+        this.meshSessionStates.set(pinMatch[1], 'pending');
+        this.lastPinnedSessionId = pinMatch[1];
+        kind = 'mesh';
+      } else if (/upgraded to authenticated WebRTC DataChannel/i.test(msg)) {
+        this.hadMeshHistory = true;
+        if (this.lastPinnedSessionId && this.meshSessionStates.has(this.lastPinnedSessionId)) {
+          this.meshSessionStates.set(this.lastPinnedSessionId, 'webrtc');
+        } else {
+          for (const [sid, st] of this.meshSessionStates.entries()) {
+            if (st === 'pending') this.meshSessionStates.set(sid, 'webrtc');
+          }
+        }
         kind = 'webrtc';
+      } else if (dropPinMatch?.[1]) {
+        this.hadMeshHistory = true;
+        this.meshSessionStates.delete(dropPinMatch[1]);
+        if (this.lastPinnedSessionId === dropPinMatch[1]) this.lastPinnedSessionId = null;
+        kind = 'mesh';
+      } else if (closedMatch?.[1]) {
+        this.hadMeshHistory = true;
+        this.meshSessionStates.delete(closedMatch[1]);
+        if (this.lastPinnedSessionId === closedMatch[1]) this.lastPinnedSessionId = null;
+        kind = 'mesh';
+      } else if (detachedMatch?.[1]) {
+        // Only mark degraded webchannel if session is still open (closed fires before detached on normal tab close)
+        if (this.meshSessionStates.has(detachedMatch[1])) {
+          this.meshSessionStates.set(detachedMatch[1], 'webchannel');
+          kind = 'webchannel';
+        }
       } else if (/back on the Boq WebChannel/i.test(msg)) {
-        this.transport = 'webchannel';
-        kind = 'webchannel';
-      } else if (/DataChannel closed for session\s+([0-9a-f-]+)/i.test(msg)) {
-        const sm = /session\s+([0-9a-f-]+)/i.exec(msg);
-        if (sm?.[1]) this.meshSessions.delete(sm[1]);
-        kind = 'mesh';
-      } else if (/Pinned server-vouched WebCrypto public key for session\s+([0-9a-f-]+)/i.test(msg)) {
-        const sm = /session\s+([0-9a-f-]+)/i.exec(msg);
-        if (sm?.[1]) this.meshSessions.add(sm[1]);
-        kind = 'mesh';
+        // Only flag webchannel if we actually have an active session that isn't already closed
+        if (this.meshSessionStates.size > 0 && !/detached the WebRTC DataChannel/i.test(msg)) {
+          kind = 'webchannel';
+        }
       } else if (/Signaling wake received/i.test(msg)) {
+        this.hadMeshHistory = true;
         kind = 'mesh';
+      }
+
+      // Environment fallback warnings (FR #9)
+      if (/Terminal sandbox unavailable.*EPERM/i.test(msg)) {
+        this.envWarnings.set('sandbox', {
+          kind: 'sandbox',
+          label: 'Terminal sandbox unavailable (EPERM)',
+          detail: msg.slice(0, 220),
+          timestamp: ts,
+        });
+      } else if (/ripgrep.*failed to start.*falling back to in-process walk|could not be executed.*falling back to in-process walk/i.test(msg)) {
+        this.envWarnings.set('ripgrep', {
+          kind: 'ripgrep',
+          label: 'Ripgrep fallback to in-process walk',
+          detail: msg.slice(0, 220),
+          timestamp: ts,
+        });
       }
 
       if (QUOTA_RE.test(msg)) {
         const ev: RemoteControlLogEvent = { timestamp: ts, level, kind: 'quota', message: msg.slice(0, 260) };
         this.quotaErrors.push(ev);
         if (this.quotaErrors.length > 40) this.quotaErrors.shift();
+        this.recentEvents.push(ev);
+        this.lastEventAt = ts;
+      } else if (STREAM_TIMEOUT_RE.test(msg)) {
+        const ev: RemoteControlLogEvent = { timestamp: ts, level, kind: 'timeout', message: msg.slice(0, 260) };
+        this.streamTimeouts.push(ev);
+        if (this.streamTimeouts.length > 40) this.streamTimeouts.shift();
         this.recentEvents.push(ev);
         this.lastEventAt = ts;
       } else if (level === 'E' || level === 'F') {
@@ -121,6 +367,19 @@ export class HealthReader {
         this.recentEvents.splice(0, this.recentEvents.length - MAX_EVENTS);
       }
     }
+  }
+
+  private deriveTransport(daemonOnline: boolean): RemoteControlTransport {
+    let hasWebrtc = false;
+    let hasWebchannel = false;
+    for (const st of this.meshSessionStates.values()) {
+      if (st === 'webrtc') hasWebrtc = true;
+      else if (st === 'webchannel') hasWebchannel = true;
+    }
+    if (hasWebrtc) return 'webrtc';
+    if (hasWebchannel) return 'webchannel';
+    if (this.hadMeshHistory || daemonOnline) return 'idle';
+    return 'unknown';
   }
 
   readDaemon(): SystemHealthResponse['daemon'] {
@@ -185,17 +444,23 @@ export class HealthReader {
     }
   }
 
-  readUpdater(): SystemHealthResponse['updater'] {
+  readUpdater(daemonStartedAt?: string | null): SystemHealthResponse['updater'] {
     const p = join(this.appDataDir, 'updater', 'update_status.json');
-    if (!existsSync(p)) return { success: null, message: null };
+    if (!existsSync(p)) return { success: null, message: null, updatedAt: null, appliedByRestart: false };
     try {
+      const st = statSync(p);
+      const updatedAt = st.mtime.toISOString();
       const raw = JSON.parse(readFileSync(p, 'utf-8')) as { success?: boolean; message?: string };
+      const daemonMs = daemonStartedAt ? Date.parse(daemonStartedAt) : NaN;
+      const appliedByRestart = Number.isFinite(daemonMs) && daemonMs >= st.mtimeMs;
       return {
         success: typeof raw.success === 'boolean' ? raw.success : null,
         message: typeof raw.message === 'string' ? raw.message : null,
+        updatedAt,
+        appliedByRestart,
       };
     } catch {
-      return { success: null, message: null };
+      return { success: null, message: null, updatedAt: null, appliedByRestart: false };
     }
   }
 
@@ -209,17 +474,23 @@ export class HealthReader {
     }
   }
 
-  readCrashes(): CrashFileInfo[] {
+  readCrashes(daemonPid?: number | null): CrashFileInfo[] {
     const dir = join(this.appDataDir, 'crashes');
     if (!existsSync(dir)) return [];
     const out: CrashFileInfo[] = [];
+    const activePrefix = daemonPid !== null && daemonPid !== undefined ? `crash_${daemonPid}_` : null;
     try {
       for (const f of readdirSync(dir)) {
         if (!CRASH_NAME_RE.test(f)) continue;
         try {
           const st = statSync(join(dir, f));
           if (!st.isFile()) continue;
-          out.push({ name: f, sizeBytes: st.size, mtime: st.mtime.toISOString() });
+          out.push({
+            name: f,
+            sizeBytes: st.size,
+            mtime: st.mtime.toISOString(),
+            isEmptySink: st.size === 0 || Boolean(activePrefix && f.startsWith(activePrefix) && st.size === 0),
+          });
         } catch {
           // ignore
         }
@@ -260,9 +531,11 @@ export class HealthReader {
     let queuedMessages: string | null = null;
     let trustedWorkspaces: string[] = [];
     const enabledPlugins: string[] = [];
+    const configPaths: string[] = [];
 
     const sp = join(this.appDataDir, 'settings.json');
     if (existsSync(sp)) {
+      configPaths.push(sp);
       try {
         const s = JSON.parse(readFileSync(sp, 'utf-8')) as Record<string, unknown>;
         agentMode = typeof s.agentMode === 'string' && s.agentMode ? s.agentMode : null;
@@ -279,6 +552,7 @@ export class HealthReader {
 
     const cp = join(this.configDir, 'config.json');
     if (existsSync(cp)) {
+      configPaths.push(cp);
       try {
         const c = JSON.parse(readFileSync(cp, 'utf-8')) as {
           plugins?: Record<string, { enabled?: boolean }>;
@@ -291,6 +565,9 @@ export class HealthReader {
       }
     }
 
+    const mp = join(this.configDir, 'mcp_config.json');
+    if (existsSync(mp)) configPaths.push(mp);
+
     return {
       agentMode,
       toolPermission,
@@ -298,40 +575,137 @@ export class HealthReader {
       queuedMessages,
       trustedWorkspaces,
       enabledPlugins,
+      configPaths,
     };
   }
 
-  readMcpServers(): McpServerInfo[] {
-    const dir = join(this.appDataDir, 'mcp');
-    if (!existsSync(dir)) return [];
-    const out: McpServerInfo[] = [];
-    try {
-      for (const e of readdirSync(dir, { withFileTypes: true })) {
-        if (!e.isDirectory()) continue;
-        const tools: string[] = [];
+  readMcpServers(projects: ProjectInfo[] = []): {
+    servers: McpServerInfo[];
+    unmountedWorkspaces: string[];
+  } {
+    const configured = new Map<
+      string,
+      { scope: McpServerInfo['scope']; sourcePath: string; transportSummary: string | null }
+    >();
+    const unmountedWorkspaces: string[] = [];
+
+    // 1. Global config
+    extractMcpConfigsFromFile(join(this.configDir, 'mcp_config.json'), 'global', configured);
+
+    // 2. Global plugins
+    const globalPluginsDir = join(this.configDir, 'plugins');
+    if (existsSync(globalPluginsDir)) {
+      try {
+        for (const e of readdirSync(globalPluginsDir, { withFileTypes: true })) {
+          if (!e.isDirectory()) continue;
+          extractMcpConfigsFromFile(join(globalPluginsDir, e.name, '.mcp.json'), 'plugin', configured);
+          extractMcpConfigsFromFile(join(globalPluginsDir, e.name, 'mcp.json'), 'plugin', configured);
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    // 3. Project workspaces (gracefully skipped when unmounted in :ro Docker sidecars)
+    const seenWs = new Set<string>();
+    for (const proj of projects) {
+      for (const uri of proj.folderUris) {
+        const wsPath = uriToPath(uri);
+        if (!wsPath || seenWs.has(wsPath)) continue;
+        seenWs.add(wsPath);
         try {
-          for (const f of readdirSync(join(dir, e.name))) {
-            if (f.endsWith('.json')) tools.push(f.slice(0, -5));
+          if (!existsSync(wsPath)) {
+            unmountedWorkspaces.push(wsPath);
+            continue;
+          }
+          extractMcpConfigsFromFile(join(wsPath, '.mcp.json'), 'workspace', configured);
+          const wsPluginsDir = join(wsPath, '.agents', 'plugins');
+          if (existsSync(wsPluginsDir)) {
+            for (const e of readdirSync(wsPluginsDir, { withFileTypes: true })) {
+              if (!e.isDirectory()) continue;
+              extractMcpConfigsFromFile(join(wsPluginsDir, e.name, '.mcp.json'), 'plugin', configured);
+            }
           }
         } catch {
-          // ignore
+          unmountedWorkspaces.push(wsPath);
         }
-        out.push({ name: e.name, toolCount: tools.length, tools: tools.sort() });
       }
-    } catch {
-      return [];
     }
-    return out.sort((a, b) => a.name.localeCompare(b.name));
+
+    // 4. Schema cache cross-reference
+    const cacheDir = join(this.appDataDir, 'mcp');
+    const cachedMap = new Map<string, { tools: string[]; mtime: string | null }>();
+    if (existsSync(cacheDir)) {
+      try {
+        for (const e of readdirSync(cacheDir, { withFileTypes: true })) {
+          if (!e.isDirectory()) continue;
+          const tools: string[] = [];
+          let latestMtimeMs = 0;
+          try {
+            const subDir = join(cacheDir, e.name);
+            try {
+              latestMtimeMs = Math.max(latestMtimeMs, statSync(subDir).mtimeMs);
+            } catch {
+              // ignore
+            }
+            for (const f of readdirSync(subDir)) {
+              if (!f.endsWith('.json')) continue;
+              tools.push(f.slice(0, -5));
+              try {
+                latestMtimeMs = Math.max(latestMtimeMs, statSync(join(subDir, f)).mtimeMs);
+              } catch {
+                // ignore
+              }
+            }
+          } catch {
+            // ignore
+          }
+          cachedMap.set(e.name, {
+            tools: tools.sort(),
+            mtime: latestMtimeMs > 0 ? new Date(latestMtimeMs).toISOString() : null,
+          });
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    const allNames = new Set<string>([...configured.keys(), ...cachedMap.keys()]);
+    const servers: McpServerInfo[] = [];
+    for (const name of allNames) {
+      const cfg = configured.get(name);
+      const cached = cachedMap.get(name);
+      servers.push({
+        name,
+        toolCount: cached?.tools.length ?? 0,
+        tools: cached?.tools ?? [],
+        status: cfg ? 'active' : 'cached_only',
+        scope: cfg ? cfg.scope : 'cache_only',
+        sourcePath: cfg?.sourcePath ?? null,
+        transportSummary: cfg?.transportSummary ?? null,
+        cacheMtime: cached?.mtime ?? null,
+      });
+    }
+
+    servers.sort((a, b) => {
+      if (a.status !== b.status) return a.status === 'active' ? -1 : 1;
+      return a.name.localeCompare(b.name);
+    });
+    return { servers, unmountedWorkspaces };
   }
 
-  getRemoteControlSnapshot(): SystemHealthResponse['remoteControl'] {
-    this.refreshCliLog();
+  getRemoteControlSnapshot(daemon?: SystemHealthResponse['daemon']): SystemHealthResponse['remoteControl'] {
+    const d = daemon ?? this.readDaemon();
+    this.refreshCliLog(d);
     return {
-      transport: this.transport,
-      activeMeshSessions: this.meshSessions.size,
+      transport: this.deriveTransport(d.online),
+      activeMeshSessions: this.meshSessionStates.size,
+      activeLogFile: this.lastLogRealPath ? basename(this.lastLogRealPath) : null,
       lastEventAt: this.lastEventAt,
       recentEvents: [...this.recentEvents].reverse(),
       quotaErrors: [...this.quotaErrors].reverse(),
+      streamTimeouts: [...this.streamTimeouts].reverse(),
+      environmentWarnings: [...this.envWarnings.values()],
       rawTail: [...this.rawTail],
     };
   }

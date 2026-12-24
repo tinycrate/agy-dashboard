@@ -9,6 +9,8 @@ export const BLOCKED_SENSITIVE_NAMES = new Set([
   'cli-server.lock',
 ]);
 
+export const CONV_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 export interface AppConfig {
   geminiDir: string;
   appDataDir: string;
@@ -21,6 +23,9 @@ export interface AppConfig {
   pollIdleMs: number;
   snapTmpDir: string;
   webDistDir: string;
+  modelCatalogOverridePath: string | null;
+  usageSnapshotPath: string | null;
+  enableAgyUsageCli: boolean;
 }
 
 export function normalizeBasePath(raw: string | undefined): string {
@@ -51,6 +56,8 @@ function resolveDefaultWebDist(): string {
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const geminiDir = resolve(env.GEMINI_DIR || '/home/agy/.gemini');
+  const overrideRaw = (env.MODEL_CATALOG_OVERRIDE_PATH ?? '').trim();
+  const usageSnapRaw = (env.USAGE_SNAPSHOT_PATH ?? '').trim();
   return {
     geminiDir,
     appDataDir: join(geminiDir, 'antigravity-cli'),
@@ -63,5 +70,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     pollIdleMs: parseIntEnv(env.POLL_IDLE_MS, 15_000, 1000),
     snapTmpDir: resolve(env.SNAP_TMP_DIR || '/tmp/agy-dash-wal'),
     webDistDir: env.WEB_DIST_DIR ? resolve(env.WEB_DIST_DIR) : resolveDefaultWebDist(),
+    modelCatalogOverridePath: overrideRaw ? resolve(overrideRaw) : null,
+    usageSnapshotPath: usageSnapRaw ? resolve(usageSnapRaw) : null,
+    enableAgyUsageCli: env.ENABLE_AGY_USAGE_CLI === 'true',
   };
 }

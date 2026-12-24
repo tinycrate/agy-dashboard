@@ -1,4 +1,4 @@
-import type { PulseResponse } from '@agy-dashboard/shared';
+import type { PulseRange, PulseResponse } from '@agy-dashboard/shared';
 import {
   AlertTriangle,
   ArrowRight,
@@ -10,33 +10,68 @@ import {
   Zap,
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import { ContextGauge } from '../components/ContextGauge';
 import { ModelBadge } from '../components/ModelBadge';
 import { StatusDot } from '../components/StatusDot';
-import { apiFetch } from '../lib/api';
-import { formatRelativeTime, formatTokens, formatUptime } from '../lib/format';
+import { apiFetchSWR, getCached } from '../lib/api';
+import { formatRelativeTime, formatTokens, formatUptime, formatUsd } from '../lib/format';
 
 interface PulsePageProps {
   streamVersion: number;
 }
 
+const VALID_RANGES: PulseRange[] = ['24h', '3d', '7d', '30d', 'all'];
+const RANGE_STORAGE_KEY = 'agy-pulse-range';
+
+function readInitialRange(param: string | null): PulseRange {
+  if (param && VALID_RANGES.includes(param as PulseRange)) return param as PulseRange;
+  try {
+    const saved = localStorage.getItem(RANGE_STORAGE_KEY);
+    if (saved && VALID_RANGES.includes(saved as PulseRange)) return saved as PulseRange;
+  } catch {
+    // ignore
+  }
+  return '7d';
+}
+
 export function PulsePage({ streamVersion }: PulsePageProps) {
-  const [data, setData] = useState<PulseResponse | null>(null);
+  const [searchParams, setSearchParams] = useSearchParams();
+  const [range, setRange] = useState<PulseRange>(() => readInitialRange(searchParams.get('range')));
+  const endpoint = `/api/pulse?range=${range}`;
+  const [data, setData] = useState<PulseResponse | null>(() => getCached<PulseResponse>(endpoint));
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    const ctrl = new AbortController();
-    apiFetch<PulseResponse>('/api/pulse', ctrl.signal)
+    const cached = getCached<PulseResponse>(endpoint);
+    if (cached) setData(cached);
+    let active = true;
+    apiFetchSWR<PulseResponse>(endpoint, streamVersion)
       .then((res) => {
+        if (!active) return;
         setData(res);
         setError(null);
       })
       .catch((err) => {
-        if (err.name !== 'AbortError') setError(String(err));
+        if (!active) return;
+        setError(String(err));
       });
-    return () => ctrl.abort();
-  }, [streamVersion]);
+    return () => {
+      active = false;
+    };
+  }, [endpoint, streamVersion]);
+
+  const changeRange = (next: PulseRange) => {
+    setRange(next);
+    try {
+      localStorage.setItem(RANGE_STORAGE_KEY, next);
+    } catch {
+      // ignore
+    }
+    const nextParams = new URLSearchParams(searchParams);
+    nextParams.set('range', next);
+    setSearchParams(nextParams, { replace: true });
+  };
 
   if (error && !data) {
     return (
@@ -67,9 +102,24 @@ export function PulsePage({ streamVersion }: PulsePageProps) {
         ? 'var(--agy-warning)'
         : 'var(--agy-fg-muted)';
 
+  const transportLabel =
+    data.transport === 'webrtc'
+      ? 'WebRTC'
+      : data.transport === 'webchannel'
+        ? 'WebChannel'
+        : data.transport === 'idle'
+          ? 'Idle'
+          : 'Transport —';
+
+  const rangeLabel = range === 'all' ? 'All-Time' : range.toUpperCase();
+  const dropEta =
+    data.velocity5h?.nextDropAt
+      ? formatRelativeTime(data.velocity5h.nextDropAt)
+      : null;
+
   return (
     <div className="p-4 md:p-6 max-w-6xl mx-auto space-y-5">
-      {/* Header */}
+      {/* Header + Page-wide Date Range Selector */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-[20px] font-semibold tracking-tight">Pulse</h1>
@@ -79,7 +129,30 @@ export function PulsePage({ streamVersion }: PulsePageProps) {
             Read-only telemetry companion
           </p>
         </div>
+
         <div className="flex items-center gap-2 flex-wrap">
+          <div
+            className="inline-flex p-0.5 rounded-lg border"
+            style={{ background: 'var(--agy-card)', borderColor: 'var(--agy-border)' }}
+            role="group"
+            aria-label="Pulse date range"
+          >
+            {VALID_RANGES.map((r) => (
+              <button
+                key={r}
+                type="button"
+                onClick={() => changeRange(r)}
+                className="px-2.5 py-1 rounded-md text-[11.5px] font-medium cursor-pointer uppercase"
+                style={{
+                  background: range === r ? 'var(--agy-primary-soft)' : 'transparent',
+                  color: range === r ? 'var(--agy-primary)' : 'var(--agy-fg-muted)',
+                }}
+              >
+                {r === 'all' ? 'All' : r}
+              </button>
+            ))}
+          </div>
+
           <span
             className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[12px] font-medium border"
             style={{ background: 'var(--agy-card)', borderColor: 'var(--agy-border)' }}
@@ -92,7 +165,7 @@ export function PulsePage({ streamVersion }: PulsePageProps) {
             style={{ background: 'var(--agy-card)', borderColor: 'var(--agy-border)', color: transportColor }}
           >
             {data.transport === 'webrtc' ? <Wifi className="w-3.5 h-3.5" /> : <Radio className="w-3.5 h-3.5" />}
-            {data.transport === 'webrtc' ? 'WebRTC' : data.transport === 'webchannel' ? 'WebChannel' : 'Transport —'}
+            {transportLabel}
             {data.activeMeshSessions > 0 ? ` · ${data.activeMeshSessions}` : ''}
           </span>
         </div>
@@ -144,7 +217,7 @@ export function PulsePage({ streamVersion }: PulsePageProps) {
           </div>
           <div className="text-[24px] font-semibold tabular-nums leading-tight">{data.counts.runningConversations}</div>
           <div className="text-[11.5px] mt-1 tabular-nums" style={{ color: 'var(--agy-fg-faint)' }}>
-            {data.counts.mainConversations} chats · {data.counts.subagents} subagents
+            {data.counts.mainConversations} chats · {data.counts.subagents} subagents ({rangeLabel})
           </div>
         </div>
 
@@ -153,30 +226,46 @@ export function PulsePage({ streamVersion }: PulsePageProps) {
             <span>5h Quota Burn</span>
             <Flame className="w-3.5 h-3.5" />
           </div>
-          <div className="text-[24px] font-semibold tabular-nums leading-tight">
-            {formatTokens(data.window5h.nonCachedAndOutput)}
+          <div className="flex items-baseline gap-2 flex-wrap">
+            <span className="text-[24px] font-semibold tabular-nums leading-tight">
+              {formatTokens(data.window5h.nonCachedAndOutput)}
+            </span>
+            <span className="text-[12.5px] font-medium tabular-nums" style={{ color: 'var(--agy-fg-muted)' }}>
+              {formatUsd(data.window5h.estimatedUsd)}
+            </span>
           </div>
-          <div className="text-[11.5px] mt-1 tabular-nums" style={{ color: 'var(--agy-fg-faint)' }}>
-            {data.window5h.turns} turns · {data.window5h.cacheHitPct.toFixed(0)}% cached
+          <div className="text-[11px] mt-1 tabular-nums" style={{ color: 'var(--agy-fg-faint)' }}>
+            {data.window5h.turns}t · {data.window5h.cacheHitPct.toFixed(0)}% hit
+            {data.velocity5h.burnVelocity15mPerMin > 0
+              ? ` · ${formatTokens(data.velocity5h.burnVelocity15mPerMin)}/m`
+              : ''}
+            {dropEta && data.velocity5h.tokensReleasing > 0
+              ? ` · ~${formatTokens(data.velocity5h.tokensReleasing)} drops ${dropEta}`
+              : ''}
           </div>
         </div>
 
         <div className="p-3.5 rounded-xl border cq-card" style={{ background: 'var(--agy-card)' }}>
           <div className="flex items-center justify-between text-[12px] mb-1.5" style={{ color: 'var(--agy-fg-muted)' }}>
-            <span>24h Non-Cached + Out</span>
+            <span>{rangeLabel} Non-Cached + Out</span>
             <Zap className="w-3.5 h-3.5" />
           </div>
-          <div className="text-[24px] font-semibold tabular-nums leading-tight">
-            {formatTokens(data.window24h.nonCachedAndOutput)}
+          <div className="flex items-baseline gap-2 flex-wrap">
+            <span className="text-[24px] font-semibold tabular-nums leading-tight">
+              {formatTokens(data.windowRange.nonCachedAndOutput)}
+            </span>
+            <span className="text-[12.5px] font-medium tabular-nums" style={{ color: 'var(--agy-fg-muted)' }}>
+              {formatUsd(data.windowRange.estimatedUsd)}
+            </span>
           </div>
           <div className="text-[11.5px] mt-1 tabular-nums" style={{ color: 'var(--agy-fg-faint)' }}>
-            {data.window24h.compactions} compact · {data.window24h.quotaHits} 429s
+            {data.windowRange.compactions} compact · {data.windowRange.quotaHits} 429s
           </div>
         </div>
 
         <div className="p-3.5 rounded-xl border cq-card" style={{ background: 'var(--agy-card)' }}>
           <div className="flex items-center justify-between text-[12px] mb-1.5" style={{ color: 'var(--agy-fg-muted)' }}>
-            <span>Swarms</span>
+            <span>Swarms ({rangeLabel})</span>
             <Network className="w-3.5 h-3.5" />
           </div>
           <div className="text-[24px] font-semibold tabular-nums leading-tight">{data.counts.swarms}</div>
@@ -205,9 +294,25 @@ export function PulsePage({ streamVersion }: PulsePageProps) {
               >
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0">
-                    <div className="flex items-center gap-2">
-                      <StatusDot status="running" />
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <StatusDot status={c.stalled ? 'stuck' : 'running'} />
                       <span className="font-medium text-[13.5px] truncate">{c.title}</span>
+                      {c.isMultiModel && (
+                        <span
+                          className="text-[10px] px-1.5 py-0.5 rounded font-medium"
+                          style={{ background: 'rgba(34, 211, 238, 0.14)', color: '#22d3ee' }}
+                        >
+                          {c.modelsUsed.some((m) => /orchestrator|worker/i.test(m)) ? 'Orchestrator' : 'Multi-model'}
+                        </span>
+                      )}
+                      {c.stalled && (
+                        <span
+                          className="text-[10px] px-1.5 py-0.5 rounded font-medium"
+                          style={{ background: 'var(--agy-warning-soft)', color: 'var(--agy-warning)' }}
+                        >
+                          Stalled {Math.max(1, Math.round((c.stalledForSec ?? 0) / 60))}m
+                        </span>
+                      )}
                     </div>
                     <div className="text-[11.5px] mt-0.5 truncate" style={{ color: 'var(--agy-fg-muted)' }}>
                       {c.projectName} · {c.stepCount} steps
@@ -240,7 +345,7 @@ export function PulsePage({ streamVersion }: PulsePageProps) {
           <div className="rounded-xl border divide-y" style={{ background: 'var(--agy-card)' }}>
             {data.hotSessions.length === 0 && (
               <div className="p-6 text-center text-[13px]" style={{ color: 'var(--agy-fg-faint)' }}>
-                No transcript token metrics indexed yet.
+                No active context windows in the {rangeLabel} range.
               </div>
             )}
             {data.hotSessions.map((c) => (
@@ -253,7 +358,7 @@ export function PulsePage({ streamVersion }: PulsePageProps) {
               >
                 <div className="flex items-center justify-between gap-2 mb-1.5">
                   <div className="flex items-center gap-2 min-w-0">
-                    <StatusDot status={c.status === 'RUNNING' ? 'running' : 'idle'} />
+                    <StatusDot status={c.status === 'RUNNING' ? 'running' : c.killed ? 'killed' : 'idle'} />
                     <span className="font-medium text-[13px] truncate">{c.title}</span>
                     {c.relation !== 'main' && (
                       <span
@@ -287,7 +392,7 @@ export function PulsePage({ streamVersion }: PulsePageProps) {
           <div className="space-y-2.5">
             {data.recentSwarms.length === 0 && (
               <div className="p-6 rounded-xl border text-center text-[13px]" style={{ background: 'var(--agy-card)', color: 'var(--agy-fg-faint)' }}>
-                No native swarms found.
+                No native swarms in the {rangeLabel} range.
               </div>
             )}
             {data.recentSwarms.map((sw) => (

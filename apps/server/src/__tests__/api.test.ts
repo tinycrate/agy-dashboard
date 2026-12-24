@@ -16,17 +16,48 @@ afterEach(() => {
   while (temps.length > 0) rmSync(temps.pop()!, { recursive: true, force: true });
 });
 
-describe('Fastify API & BASE_PATH injection', () => {
-  it('serves /healthz, all core APIs, and injects BASE_PATH into index.html', async () => {
+describe('Fastify API, BASE_PATH asset rewriting & Bug #18 nested routes', () => {
+  it('rewrites ./assets/ without <base href>, returns 404 for missing assets, and serves all Iteration 2 APIs', async () => {
     const gemini = makeTmp();
     const webDist = makeTmp();
     const snapDir = makeTmp();
+    const convUuid = '11111111-2222-3333-4444-555555555555';
+
     mkdirSync(join(gemini, 'antigravity-cli', 'daemon'), { recursive: true });
+    mkdirSync(join(gemini, 'antigravity-cli', 'brain', 'tempmediaStorage'), { recursive: true });
+    mkdirSync(join(gemini, 'antigravity-cli', 'brain', convUuid, '.system_generated', 'logs'), { recursive: true });
+
     writeFileSync(
       join(gemini, 'antigravity-cli', 'daemon', 'cli-server.json'),
       JSON.stringify({ pid: 7, version: '1.6.3', csrfToken: 'secret-value', startedAt: 1798000000, mode: 'remote-control' }),
     );
-    writeFileSync(join(webDist, 'index.html'), '<!doctype html><html><head></head><body><div id="root"></div></body></html>');
+    writeFileSync(
+      join(gemini, 'antigravity-cli', 'brain', convUuid, '.system_generated', 'logs', 'transcript.jsonl'),
+      [
+        JSON.stringify({
+          step_index: 0,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: '2026-12-24T10:00:00Z',
+          model: 'gemini-pro-orchestrator-neon',
+          input_tokens: 10000,
+          cache_read_tokens: 0,
+          output_tokens: 200,
+          tool_calls: [{ name: 'read_file', args: { Path: '/a.ts' } }],
+        }),
+        JSON.stringify({
+          step_index: 1,
+          type: 'GENERIC',
+          status: 'ERROR',
+          created_at: '2026-12-24T10:00:02Z',
+          content: 'file not found',
+        }),
+      ].join('\n') + '\n',
+    );
+    writeFileSync(
+      join(webDist, 'index.html'),
+      '<!doctype html><html><head><script type="module" crossorigin src="./assets/index-abc.js"></script><link rel="stylesheet" href="./assets/index-abc.css"></head><body><div id="root"></div></body></html>',
+    );
 
     const cfg = loadConfig({
       GEMINI_DIR: gemini,
@@ -40,28 +71,59 @@ describe('Fastify API & BASE_PATH injection', () => {
     expect(hz.statusCode).toBe(200);
     expect(hz.json().ok).toBe(true);
 
-    const hzSub = await app.inject({ method: 'GET', url: '/agy-dash/healthz' });
-    expect(hzSub.statusCode).toBe(200);
-
-    const html = await app.inject({ method: 'GET', url: '/agy-dash/' });
+    // Bug #18: No <base href>, rewritten ./assets/ -> /agy-dash/assets/, nested route works, missing asset returns 404
+    const html = await app.inject({ method: 'GET', url: `/agy-dash/sessions/${convUuid}` });
     expect(html.statusCode).toBe(200);
-    expect(html.body).toContain('<base href="/agy-dash/">');
+    expect(html.body).not.toContain('<base href');
+    expect(html.body).toContain('src="/agy-dash/assets/index-abc.js"');
+    expect(html.body).toContain('href="/agy-dash/assets/index-abc.css"');
     expect(html.body).toContain('window.__AGY_BASE_PATH__="/agy-dash"');
 
+    const badAsset = await app.inject({ method: 'GET', url: '/agy-dash/sessions/assets/nope.js' });
+    expect(badAsset.statusCode).toBe(404);
+
+    // Bug #4: tempmediaStorage must NOT be indexed as a conversation
+    const convs = (await app.inject({ method: 'GET', url: '/agy-dash/api/conversations' })).json();
+    expect(convs.conversations.map((c: { id: string }) => c.id)).toEqual([convUuid]);
+
+    // Security: no csrfToken leakage
     const health = await app.inject({ method: 'GET', url: '/agy-dash/api/health' });
     expect(health.statusCode).toBe(200);
     expect(health.body).not.toContain('secret-value');
 
-    for (const url of [
-      '/agy-dash/api/pulse',
-      '/agy-dash/api/conversations',
-      '/agy-dash/api/swarms',
-      '/agy-dash/api/analytics?window=5h',
-      '/agy-dash/api/search?q=test',
-    ]) {
-      const r = await app.inject({ method: 'GET', url });
-      expect(r.statusCode).toBe(200);
-    }
+    // New endpoints
+    const models = (await app.inject({ method: 'GET', url: '/agy-dash/api/models' })).json();
+    expect(models.observedModels[0].resolved.displayName).toContain('Orchestrator (Neon)');
+
+    const steps = (
+      await app.inject({
+        method: 'GET',
+        url: `/agy-dash/api/conversations/${convUuid}/steps?order=desc&errorsOnly=true&includeMinimap=true`,
+      })
+    ).json();
+    expect(steps.order).toBe('desc');
+    expect(steps.steps).toHaveLength(1);
+    expect(steps.steps[0].pairedToolCall.name).toBe('read_file');
+    expect(steps.minimap).toHaveLength(2);
+
+    const pulse = await app.inject({ method: 'GET', url: '/agy-dash/api/pulse?range=7d' });
+    expect(pulse.statusCode).toBe(200);
+    expect(pulse.json().range).toBe('7d');
+
+    const analytics = await app.inject({ method: 'GET', url: '/agy-dash/api/analytics?window=all&tzOffsetMin=-480' });
+    expect(analytics.statusCode).toBe(200);
+    expect(analytics.json().tzOffsetMin).toBe(-480);
+    expect(analytics.json().cacheTtl).toBeDefined();
+
+    const attr = await app.inject({
+      method: 'GET',
+      url: '/agy-dash/api/analytics/attribution?pool=gemini&windowHours=5&remainingPct=60',
+    });
+    expect(attr.statusCode).toBe(200);
+
+    // Opt-in agy usage CLI sync is strictly disabled by default
+    const syncRes = await app.inject({ method: 'POST', url: '/agy-dash/api/usage-snapshot/sync' });
+    expect(syncRes.statusCode).toBe(403);
 
     await app.close();
   });

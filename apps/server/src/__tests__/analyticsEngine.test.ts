@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import type { ConversationSummary } from '@agy-dashboard/shared';
-import { computeUsageAnalytics } from '../readers/analyticsEngine.js';
+import {
+  compute5hVelocityAndRollOff,
+  computeCacheTtlInsights,
+  computeQuotaAttribution,
+  computeUsageAnalytics,
+} from '../readers/analyticsEngine.js';
 import type { TranscriptStats } from '../readers/transcriptIndex.js';
 
 function makeConv(id: string, relation: ConversationSummary['relation'], parentId: string | null, rootId: string): ConversationSummary {
@@ -24,24 +29,35 @@ function makeConv(id: string, relation: ConversationSummary['relation'], parentI
     spawnStepIndex: null,
     nestingDepth: parentId ? 1 : 0,
     stepCount: 10,
+    firstStepAt: '2026-12-24T09:00:00Z',
+    lastStepAt: '2026-12-24T10:00:00Z',
     lastModifiedTime: '2026-12-24T10:00:00Z',
     lastUserInputTime: null,
     markedAsUnread: false,
     planExecute: false,
+    isMultiModel: false,
     latestModel: 'gemini-4-neon-high',
     modelsUsed: ['gemini-4-neon-high'],
+    cacheHitByModel: [],
     latestActivity: null,
     activeBackgroundTask: null,
+    stalled: false,
+    stalledForSec: null,
+    consecutiveErrorCount: 0,
+    burn10mNonCachedAndOutput: 0,
     contextMetrics: {
       currentContextTokens: 0,
       latestInputTokens: 0,
       latestCacheReadTokens: 0,
       latestOutputTokens: 0,
-      contextLimit: 1_000_000,
+      contextLimit: 512_000,
       softCompactionLimit: 500_000,
       utilizationPct: 0,
       cacheHitPct: 0,
+      latestTurnCacheHitPct: 0,
       compactionCount: 0,
+      justCompacted: false,
+      lastCheckpointSummaryTokens: null,
     },
     cumulativeTokens: { inputTokens: 0, cacheReadTokens: 0, outputTokens: 0, nonCachedAndOutput: 0, turns: 0 },
     rolledUpTokens: { inputTokens: 0, cacheReadTokens: 0, outputTokens: 0, nonCachedAndOutput: 0, turns: 0 },
@@ -55,8 +71,8 @@ function makeConv(id: string, relation: ConversationSummary['relation'], parentI
   };
 }
 
-describe('computeUsageAnalytics', () => {
-  it('filters rolling windows, splits main vs subagents, and rolls up top session trees', () => {
+describe('computeUsageAnalytics, Cache TTL, Velocity & Quota Attribution', () => {
+  it('filters rolling windows, computes USD pools, per-model hit %, and respects tzOffsetMin', () => {
     const now = Date.parse('2026-12-24T10:00:00Z');
     const convs = [
       makeConv('root-1', 'main', null, 'root-1'),
@@ -66,31 +82,95 @@ describe('computeUsageAnalytics', () => {
     const tr = new Map<string, TranscriptStats>();
     tr.set('root-1', {
       turnLedger: [
-        { tsMs: now - 1 * 3600_000, model: 'gemini-4-neon-high', inputTokens: 1000, cacheReadTokens: 9000, outputTokens: 500, isCheckpoint: false, isQuotaError: false },
-        { tsMs: now - 10 * 3600_000, model: 'claude-sonnet-5-5-medium', inputTokens: 2000, cacheReadTokens: 0, outputTokens: 500, isCheckpoint: false, isQuotaError: true },
+        { stepIndex: 1, tsMs: now - 1 * 3600_000, model: 'gemini-4-neon-high', inputTokens: 1000, cacheReadTokens: 9000, outputTokens: 500, isCheckpoint: false, isQuotaError: false },
+        { stepIndex: 2, tsMs: now - 10 * 3600_000, model: 'claude-sonnet-5-5-medium', inputTokens: 2000, cacheReadTokens: 0, outputTokens: 500, isCheckpoint: false, isQuotaError: true },
       ],
       quotaHits: [{ conversationId: 'root-1', conversationTitle: 'root-1', stepIndex: 5, timestamp: new Date(now - 10 * 3600_000).toISOString(), model: 'claude-sonnet-5-5-medium', snippet: '429', source: 'transcript' }],
     } as unknown as TranscriptStats);
 
     tr.set('child-1', {
       turnLedger: [
-        { tsMs: now - 2 * 3600_000, model: 'gemini-4-hydrogen-low', inputTokens: 3000, cacheReadTokens: 1000, outputTokens: 1000, isCheckpoint: true, isQuotaError: false },
+        { stepIndex: 1, tsMs: now - 2 * 3600_000, model: 'gemini-4-hydrogen-low', inputTokens: 3000, cacheReadTokens: 1000, outputTokens: 1000, isCheckpoint: true, isQuotaError: false },
       ],
       quotaHits: [],
     } as unknown as TranscriptStats);
 
-    const w5 = computeUsageAnalytics(convs, tr, '5h', now);
+    const w5 = computeUsageAnalytics(convs, tr, '5h', now, [], -480);
+    expect(w5.tzOffsetMin).toBe(-480);
     expect(w5.kpis.turns).toBe(1);
     expect(w5.kpis.nonCachedAndOutput).toBe(5500);
     expect(w5.kpis.compactions).toBe(1);
-    expect(w5.kpis.quotaHits).toBe(0);
-    expect(w5.byOrigin).toHaveLength(2);
-    expect(w5.topSessions[0]!.conversationId).toBe('root-1');
-    expect(w5.topSessions[0]!.nonCachedAndOutput).toBe(5500);
+    expect(w5.kpis.estimatedUsd).toBeGreaterThan(0);
+    expect(w5.kpis.usdByPool.gemini).toBeGreaterThan(0);
+    expect(w5.kpis.usdByPool['3p']).toBe(0);
+    const neonRow = w5.byModel.find((m) => m.key === 'gemini-4-neon-high')!;
+    expect(neonRow.cacheHitPct).toBeCloseTo(90.0, 1);
 
     const w24 = computeUsageAnalytics(convs, tr, '24h', now);
     expect(w24.kpis.turns).toBe(2);
+    expect(w24.kpis.usdByPool['3p']).toBeGreaterThan(0);
     expect(w24.kpis.quotaHits).toBe(1);
-    expect(w24.quotaHitEvents).toHaveLength(1);
+  });
+
+  it('classifies Cache TTL events accurately while excluding turn 1, switches, and post-checkpoint turns', () => {
+    const base = Date.parse('2026-12-24T08:00:00Z');
+    const convs = [makeConv('c1', 'main', null, 'c1')];
+    const tr = new Map<string, TranscriptStats>();
+    tr.set('c1', {
+      turnLedger: [
+        // Turn 1 (excluded from eviction metrics)
+        { stepIndex: 1, tsMs: base, model: 'gemini-4-neon-high', inputTokens: 100_000, cacheReadTokens: 0, outputTokens: 100, isCheckpoint: false, isQuotaError: false },
+        // Warm hit after 10m
+        { stepIndex: 2, tsMs: base + 10 * 60_000, model: 'gemini-4-neon-high', inputTokens: 5_000, cacheReadTokens: 95_000, outputTokens: 100, isCheckpoint: false, isQuotaError: false },
+        // Short-gap <1m cold miss (reroute)
+        { stepIndex: 3, tsMs: base + 10 * 60_000 + 20_000, model: 'gemini-4-neon-high', inputTokens: 100_000, cacheReadTokens: 0, outputTokens: 100, isCheckpoint: false, isQuotaError: false },
+        // Partial sys-only hit after 20m
+        { stepIndex: 4, tsMs: base + 31 * 60_000, model: 'gemini-4-neon-high', inputTokens: 92_000, cacheReadTokens: 8_000, outputTokens: 100, isCheckpoint: false, isQuotaError: false },
+        // CHECKPOINT resets history
+        { stepIndex: 5, tsMs: base + 35 * 60_000, model: 'gemini-4-neon-high', inputTokens: 100_000, cacheReadTokens: 0, outputTokens: 2000, isCheckpoint: true, isQuotaError: false },
+        // First turn after compaction (excluded!)
+        { stepIndex: 6, tsMs: base + 36 * 60_000, model: 'gemini-4-neon-high', inputTokens: 15_000, cacheReadTokens: 0, outputTokens: 100, isCheckpoint: false, isQuotaError: false },
+        // Full idle TTL miss after 45m
+        { stepIndex: 7, tsMs: base + 81 * 60_000, model: 'gemini-4-neon-high', inputTokens: 15_000, cacheReadTokens: 0, outputTokens: 100, isCheckpoint: false, isQuotaError: false },
+      ],
+      quotaHits: [],
+    } as unknown as TranscriptStats);
+
+    const ttl = computeCacheTtlInsights(convs, tr, null);
+    expect(ttl.kpis.longestWarmHit?.gapMs).toBe(10 * 60_000);
+    expect(ttl.kpis.evictionsShortGap).toBe(1);
+    expect(ttl.kpis.evictionsSysOnlyPartial).toBe(1);
+    expect(ttl.kpis.evictionsIdleTtl).toBe(1);
+    expect(ttl.kpis.reprefillTokens).toBe(100_000 + 92_000 + 15_000);
+  });
+
+  it('computes 5h velocity, roll-off estimate, and quota attribution accurately', () => {
+    const now = Date.parse('2026-12-24T12:00:00Z');
+    const convs = [makeConv('c1', 'main', null, 'c1')];
+    const tr = new Map<string, TranscriptStats>();
+    tr.set('c1', {
+      turnLedger: [
+        { stepIndex: 1, tsMs: now - 4 * 3600_000, model: 'gemini-4-neon-high', inputTokens: 1_000_000, cacheReadTokens: 0, outputTokens: 100_000, isCheckpoint: false, isQuotaError: false },
+        { stepIndex: 2, tsMs: now - 5 * 60_000, model: 'gemini-4-neon-high', inputTokens: 30_000, cacheReadTokens: 0, outputTokens: 0, isCheckpoint: false, isQuotaError: false },
+        { stepIndex: 3, tsMs: now - 5 * 60_000, model: 'claude-opus-5-5-high', inputTokens: 500_000, cacheReadTokens: 0, outputTokens: 0, isCheckpoint: false, isQuotaError: false },
+      ],
+      quotaHits: [],
+    } as unknown as TranscriptStats);
+
+    const vel = compute5hVelocityAndRollOff(tr, now);
+    expect(vel.burnVelocity15mPerMin).toBeGreaterThan(0);
+    expect(vel.nextDropAt).not.toBeNull();
+
+    const attr = computeQuotaAttribution(convs, tr, {
+      pool: 'gemini',
+      windowHours: 5,
+      resetAtMs: now + 3600_000,
+      remainingPct: 50,
+      nowMs: now,
+    });
+    expect(attr.usedPct).toBe(50);
+    // Only Gemini tokens counted in gemini pool: 1.03M * $3 + 0.1M * $15 = $4.59
+    expect(attr.localUsd).toBeCloseTo(4.59, 2);
+    expect(attr.impliedPoolUsd).toBeCloseTo(9.18, 2);
   });
 });

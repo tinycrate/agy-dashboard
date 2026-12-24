@@ -64,12 +64,12 @@ describe('SwarmReader', () => {
     writeFileSync(
       join(swarmDir, 'board.jsonl'),
       [
-        JSON.stringify({ seq: 1, agent: 'coordinator', text: '@builder please implement', time: '2026-12-24T08:01:00Z' }),
+        JSON.stringify({ seq: 1, agent: 'coordinator', text: '@builder please implement', time: '2026-12-24 08:01:00' }),
         JSON.stringify({
           seq: 2,
           agent: 'builder',
           text: `@coordinator done!\nScreenshot: ${imgPath} | Hero verified`,
-          time: '2026-12-24T08:05:00Z',
+          time: '2026-12-24 08:05:00',
         }),
       ].join('\n') + '\n',
     );
@@ -87,5 +87,8 @@ describe('SwarmReader', () => {
     ]);
     expect(detail.screenshots).toHaveLength(1);
     expect(detail.screenshots[0]!.caption).toBe('Hero verified');
+    // Bug #10: space-separated UTC timestamps normalized to ISO UTC
+    expect(detail.lastMessageAt).toBe('2026-12-24T08:05:00.000Z');
+    expect(detail.screenshots[0]!.time).toBe('2026-12-24T08:05:00.000Z');
   });
 });

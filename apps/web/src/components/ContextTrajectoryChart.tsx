@@ -1,0 +1,384 @@
+import type { ContextPoint, ModelCacheHitStats } from '@agy-dashboard/shared';
+import { getModelInfo, getShortModelLabel } from '@agy-dashboard/shared';
+import { useMemo, useState } from 'react';
+import {
+  Bar,
+  BarChart,
+  CartesianGrid,
+  Cell,
+  ReferenceLine,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts';
+import { formatDurationMs, formatTokens } from '../lib/format';
+import { useModelCatalog } from '../lib/modelCatalog';
+import { BAR_CHART_CURSOR, CHART_TOOLTIP_CONTENT_STYLE } from './ChartTooltip';
+
+interface ContextTrajectoryChartProps {
+  curve: ContextPoint[];
+  softCompactionLimit: number;
+  cacheHitByModel: ModelCacheHitStats[];
+}
+
+interface EnrichedPoint extends ContextPoint {
+  modelLabel: string;
+  modelColor: string;
+  turnHitPct: number;
+  displayCached: number;
+  displayFresh: number;
+  isSwitch: boolean;
+  gapMs: number | null;
+  bridgeStatus: string | null;
+  reprefillTokens: number;
+}
+
+interface BridgeLine {
+  x1: number;
+  x2: number;
+  y: number;
+  model: string;
+  color: string;
+}
+
+type BridgeMode = 'auto' | 'on' | 'off';
+type ZoomMode = '60' | '150' | 'all';
+
+export function ContextTrajectoryChart({
+  curve,
+  softCompactionLimit,
+  cacheHitByModel,
+}: ContextTrajectoryChartProps) {
+  useModelCatalog();
+  const [modelFilter, setModelFilter] = useState<string>('all');
+  const [bridgeMode, setBridgeMode] = useState<BridgeMode>('auto');
+  const [zoom, setZoom] = useState<ZoomMode>(curve.length > 150 ? '150' : 'all');
+  const [hoveredStep, setHoveredStep] = useState<number | null>(null);
+
+  // Build per-model cache hit lookup & distinct models present in curve
+  const modelsInCurve = useMemo(() => {
+    const hitMap = new Map<string, number>();
+    for (const m of cacheHitByModel) hitMap.set(m.model, m.cacheHitPct);
+    const seen = new Set<string>();
+    const out: Array<{ model: string; label: string; color: string; hitPct: number | null }> = [];
+    for (const p of curve) {
+      if (p.isCheckpoint || seen.has(p.model)) continue;
+      seen.add(p.model);
+      const info = getModelInfo(p.model);
+      out.push({
+        model: p.model,
+        label: getShortModelLabel(p.model),
+        color: info.color,
+        hitPct: hitMap.has(p.model) ? hitMap.get(p.model)! : null,
+      });
+    }
+    return out;
+  }, [curve, cacheHitByModel]);
+
+  const { points, bridges, checkpoints } = useMemo(() => {
+    const lastByModel = new Map<string, { stepIndex: number; tsMs: number; prevCtx: number }>();
+    const allBridges: BridgeLine[] = [];
+    const cps: number[] = [];
+
+    const enriched: EnrichedPoint[] = curve.map((p, i) => {
+      const info = getModelInfo(p.model);
+      const prevAny = i > 0 ? curve[i - 1]! : null;
+      const isSwitch = Boolean(prevAny && !p.isCheckpoint && !prevAny.isCheckpoint && p.model !== prevAny.model);
+      const prompt = p.inputTokens + p.cacheReadTokens;
+      const turnHitPct = prompt > 0 ? (p.cacheReadTokens / prompt) * 100 : 0;
+      const tsMs = Date.parse(p.timestamp);
+
+      let gapMs: number | null = null;
+      let bridgeStatus: string | null = null;
+      let reprefillTokens = 0;
+
+      if (p.isCheckpoint) {
+        cps.push(p.stepIndex);
+        lastByModel.clear();
+      } else {
+        const prevSame = lastByModel.get(p.model);
+        if (prevSame && prevSame.prevCtx > 0 && Number.isFinite(tsMs) && Number.isFinite(prevSame.tsMs)) {
+          gapMs = Math.max(0, tsMs - prevSame.tsMs);
+          const ratio = p.cacheReadTokens / prevSame.prevCtx;
+          const hadGap = prevAny !== null && prevAny.model !== p.model;
+          if (ratio >= 0.5) {
+            if (hadGap) {
+              bridgeStatus = `Cache survived pause (${formatDurationMs(gapMs)})`;
+              allBridges.push({
+                x1: prevSame.stepIndex,
+                x2: p.stepIndex,
+                y: Math.min(prevSame.prevCtx, p.cacheReadTokens),
+                model: p.model,
+                color: info.color,
+              });
+            }
+          } else {
+            reprefillTokens = Math.max(0, prevSame.prevCtx - p.cacheReadTokens);
+            if (gapMs < 60_000) {
+              bridgeStatus = `Short-gap cold miss / reroute (${formatDurationMs(gapMs)})`;
+            } else if (p.cacheReadTokens > 0) {
+              bridgeStatus = `Partial system-only hit after ${formatDurationMs(gapMs)}`;
+            } else {
+              bridgeStatus = `Cache expired while paused (${formatDurationMs(gapMs)})`;
+            }
+          }
+        }
+        if (prompt > 0) {
+          lastByModel.set(p.model, { stepIndex: p.stepIndex, tsMs, prevCtx: prompt });
+        }
+      }
+
+      const matchesFilter = modelFilter === 'all' || p.model === modelFilter;
+      return {
+        ...p,
+        modelLabel: getShortModelLabel(p.model),
+        modelColor: info.color,
+        turnHitPct,
+        displayCached: matchesFilter ? p.cacheReadTokens : 0,
+        displayFresh: matchesFilter ? p.inputTokens : 0,
+        isSwitch,
+        gapMs,
+        bridgeStatus,
+        reprefillTokens,
+      };
+    });
+
+    // Apply zoom window
+    const limit = zoom === '60' ? 60 : zoom === '150' ? 150 : enriched.length;
+    const sliced = enriched.slice(Math.max(0, enriched.length - limit));
+    const minStep = sliced[0]?.stepIndex ?? 0;
+    const visibleBridges = allBridges.filter(
+      (b) => b.x1 >= minStep && (modelFilter === 'all' || b.model === modelFilter),
+    );
+    const visibleCps = cps.filter((s) => s >= minStep);
+
+    return { points: sliced, bridges: visibleBridges, checkpoints: visibleCps };
+  }, [curve, modelFilter, zoom]);
+
+  const showBridgesDefault =
+    bridgeMode === 'on' || (bridgeMode === 'auto' && bridges.length > 0 && bridges.length <= 8);
+
+  const visibleBridges = useMemo(() => {
+    if (bridgeMode === 'off') return [];
+    if (hoveredStep !== null) {
+      return bridges.filter((b) => b.x2 === hoveredStep || b.x1 === hoveredStep);
+    }
+    return showBridgesDefault || modelFilter !== 'all' ? bridges : [];
+  }, [bridgeMode, bridges, hoveredStep, showBridgesDefault, modelFilter]);
+
+  const tightBars = points.length > 100;
+
+  if (curve.length === 0) {
+    return (
+      <div className="py-12 text-center text-[13px]" style={{ color: 'var(--agy-fg-faint)' }}>
+        No planner token points recorded yet.
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-2.5">
+      {/* Header controls: Model filter pills + Bridges + Zoom */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5 flex-wrap">
+          <button
+            type="button"
+            onClick={() => setModelFilter('all')}
+            className="px-2 py-0.5 rounded-full text-[11px] font-medium border cursor-pointer"
+            style={{
+              background: modelFilter === 'all' ? 'var(--agy-primary-soft)' : 'var(--agy-bg)',
+              borderColor: modelFilter === 'all' ? 'var(--agy-primary)' : 'var(--agy-border)',
+              color: modelFilter === 'all' ? 'var(--agy-primary)' : 'var(--agy-fg-muted)',
+            }}
+          >
+            All ({curve.filter((c) => !c.isCheckpoint).length})
+          </button>
+          {modelsInCurve.map((m) => {
+            const active = modelFilter === m.model;
+            return (
+              <button
+                key={m.model}
+                type="button"
+                onClick={() => setModelFilter(active ? 'all' : m.model)}
+                className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-medium border cursor-pointer tabular-nums"
+                style={{
+                  background: active ? `color-mix(in srgb, ${m.color} 20%, transparent)` : 'var(--agy-bg)',
+                  borderColor: active ? m.color : 'var(--agy-border)',
+                  color: active ? 'var(--agy-fg)' : 'var(--agy-fg-2)',
+                }}
+              >
+                <span className="w-2 h-2 rounded-full shrink-0" style={{ background: m.color }} />
+                <span>{m.label}</span>
+                {m.hitPct !== null && (
+                  <span style={{ color: 'var(--agy-fg-muted)' }}>{m.hitPct.toFixed(0)}%</span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="flex items-center gap-1.5 flex-wrap text-[11px]">
+          {bridges.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setBridgeMode((m) => (m === 'on' ? 'off' : m === 'off' ? 'auto' : 'on'))}
+              className="px-2 py-0.5 rounded border cursor-pointer"
+              style={{
+                background: 'var(--agy-bg)',
+                borderColor: showBridgesDefault ? 'var(--agy-border-strong)' : 'var(--agy-border)',
+                color: 'var(--agy-fg-muted)',
+              }}
+              title="Toggle verified cache-survival watermark bridges across pauses"
+            >
+              Bridges: {bridgeMode} ({bridges.length})
+            </button>
+          )}
+          {curve.length > 80 && (
+            <div className="inline-flex rounded border overflow-hidden" style={{ borderColor: 'var(--agy-border)' }}>
+              {([['60', 'Last 60'], ['150', '150'], ['all', 'All']] as const).map(([k, lbl]) => (
+                <button
+                  key={k}
+                  type="button"
+                  onClick={() => setZoom(k)}
+                  className="px-2 py-0.5 cursor-pointer"
+                  style={{
+                    background: zoom === k ? 'var(--agy-primary-soft)' : 'var(--agy-bg)',
+                    color: zoom === k ? 'var(--agy-primary)' : 'var(--agy-fg-muted)',
+                  }}
+                >
+                  {lbl}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+
+      <div className="h-64 w-full">
+        <ResponsiveContainer width="100%" height="100%">
+          <BarChart
+            data={points}
+            margin={{ top: 12, right: 12, left: 0, bottom: 0 }}
+            barCategoryGap={tightBars ? 0 : '14%'}
+            onMouseMove={(state) => {
+              const step = state?.activeLabel;
+              setHoveredStep(typeof step === 'number' ? step : typeof step === 'string' ? Number(step) : null);
+            }}
+            onMouseLeave={() => setHoveredStep(null)}
+          >
+            <CartesianGrid stroke="var(--agy-border)" strokeDasharray="3 3" vertical={false} />
+            <XAxis
+              dataKey="stepIndex"
+              tick={{ fill: 'var(--agy-fg-faint)', fontSize: 11 }}
+              tickLine={false}
+              axisLine={{ stroke: 'var(--agy-border)' }}
+            />
+            <YAxis
+              tickFormatter={(v) => formatTokens(v)}
+              tick={{ fill: 'var(--agy-fg-faint)', fontSize: 11 }}
+              tickLine={false}
+              axisLine={false}
+              width={52}
+            />
+            <Tooltip
+              cursor={BAR_CHART_CURSOR}
+              content={({ active, payload }) => {
+                if (!active || !payload?.length) return null;
+                const d = payload[0]?.payload as EnrichedPoint | undefined;
+                if (!d) return null;
+                return (
+                  <div style={{ ...CHART_TOOLTIP_CONTENT_STYLE, padding: '8px 10px', maxWidth: 280 }}>
+                    <div className="flex items-center justify-between gap-3 mb-1">
+                      <span className="font-semibold" style={{ color: 'var(--agy-fg)' }}>
+                        Step #{d.stepIndex} {d.isCheckpoint ? '· COMPACT' : ''}
+                      </span>
+                      <span className="inline-flex items-center gap-1 text-[11px]" style={{ color: 'var(--agy-fg-2)' }}>
+                        <span className="w-2 h-2 rounded-full" style={{ background: d.modelColor }} />
+                        {d.modelLabel}
+                      </span>
+                    </div>
+                    <div className="space-y-0.5 tabular-nums text-[11.5px]">
+                      <div style={{ color: 'var(--agy-fg-2)' }}>
+                        Cached: <strong style={{ color: 'var(--agy-fg)' }}>{formatTokens(d.cacheReadTokens)}</strong> · Fresh:{' '}
+                        <strong style={{ color: 'var(--agy-fg)' }}>{formatTokens(d.inputTokens)}</strong>
+                      </div>
+                      <div style={{ color: 'var(--agy-fg-2)' }}>
+                        Output: {formatTokens(d.outputTokens)} · Turn hit:{' '}
+                        <strong style={{ color: 'var(--agy-fg)' }}>{d.turnHitPct.toFixed(1)}%</strong>
+                      </div>
+                      {d.isSwitch && (
+                        <div className="text-[11px] mt-1" style={{ color: '#22d3ee' }}>
+                          Model handoff → {d.modelLabel}
+                        </div>
+                      )}
+                      {d.bridgeStatus && (
+                        <div
+                          className="text-[11px] mt-0.5"
+                          style={{ color: d.reprefillTokens > 0 ? 'var(--agy-warning)' : 'var(--agy-success)' }}
+                        >
+                          {d.bridgeStatus}
+                          {d.reprefillTokens > 0 ? ` · re-prefill ${formatTokens(d.reprefillTokens)}` : ''}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                );
+              }}
+            />
+            <ReferenceLine
+              y={softCompactionLimit}
+              stroke="var(--agy-warning)"
+              strokeDasharray="4 4"
+              label={{ value: 'Compaction', fill: 'var(--agy-warning)', fontSize: 10, position: 'insideTopRight' }}
+            />
+            {checkpoints.map((cpIdx) => (
+              <ReferenceLine
+                key={`cp-${cpIdx}`}
+                x={cpIdx}
+                stroke="var(--agy-error)"
+                strokeDasharray="3 3"
+                label={{ value: 'Compact', fill: 'var(--agy-error)', fontSize: 10, position: 'top' }}
+              />
+            ))}
+            {visibleBridges.map((b, i) => (
+              <ReferenceLine
+                key={`br-${i}-${b.x1}-${b.x2}`}
+                segment={[
+                  { x: b.x1, y: b.y },
+                  { x: b.x2, y: b.y },
+                ]}
+                stroke={b.color}
+                strokeOpacity={hoveredStep !== null || modelFilter !== 'all' ? 0.85 : 0.35}
+                strokeWidth={hoveredStep !== null || modelFilter !== 'all' ? 2 : 1.5}
+                strokeDasharray="4 3"
+              />
+            ))}
+            <Bar dataKey="displayCached" stackId="ctx" name="Cached" isAnimationActive={false}>
+              {points.map((p) => (
+                <Cell
+                  key={`c-${p.stepIndex}`}
+                  fill={p.isCheckpoint ? 'var(--agy-error)' : p.modelColor}
+                  fillOpacity={p.isCheckpoint ? 0.18 : 0.36}
+                />
+              ))}
+            </Bar>
+            <Bar dataKey="displayFresh" stackId="ctx" name="Fresh" isAnimationActive={false}>
+              {points.map((p) => (
+                <Cell
+                  key={`f-${p.stepIndex}`}
+                  fill={p.isCheckpoint ? 'var(--agy-error)' : p.modelColor}
+                  fillOpacity={p.isCheckpoint ? 0.72 : 0.96}
+                />
+              ))}
+            </Bar>
+          </BarChart>
+        </ResponsiveContainer>
+      </div>
+      <div className="flex items-center justify-between gap-2 text-[11px] flex-wrap" style={{ color: 'var(--agy-fg-faint)' }}>
+        <span>Translucent lower = cached read · Vivid upper = fresh input</span>
+        <span>Dashed amber = soft compaction (~{formatTokens(softCompactionLimit)})</span>
+      </div>
+    </div>
+  );
+}

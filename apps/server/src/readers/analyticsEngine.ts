@@ -1,13 +1,19 @@
 import type {
   AnalyticsWindow,
+  CacheRetentionEvent,
+  CacheSurvivalBucket,
+  CacheTtlInsights,
   ConversationSummary,
+  QuotaAttributionResponse,
   QuotaHitEvent,
+  QuotaPool,
+  RollOffEstimate,
   TopSessionUsage,
   UsageAnalyticsResponse,
   UsageBreakdownItem,
   UsageTimelineBucket,
 } from '@agy-dashboard/shared';
-import { getModelInfo } from '@agy-dashboard/shared';
+import { estimateTokenCostUsd, getModelInfo } from '@agy-dashboard/shared';
 import type { TranscriptStats } from './transcriptIndex.js';
 
 const WINDOW_MS: Record<AnalyticsWindow, number | null> = {
@@ -19,50 +25,446 @@ const WINDOW_MS: Record<AnalyticsWindow, number | null> = {
 
 const ORIGIN_META: Record<string, { label: string; color: string }> = {
   main: { label: 'Main Chats', color: '#60a5fa' },
-  subagent: { label: 'Subagents', color: '#818cf8' },
-  swarm_worker: { label: 'Swarm Workers', color: '#38bdf8' },
-  side_question: { label: 'Side Questions', color: '#a78bfa' },
+  subagent: { label: 'Subagents', color: '#34d399' },
+  swarm_worker: { label: 'Swarm Workers', color: '#f59e0b' },
+  side_question: { label: 'Side Questions', color: '#c084fc' },
 };
 
-const PROJECT_COLORS = ['#60a5fa', '#818cf8', '#38bdf8', '#7aae66', '#cab43e', '#a78bfa', '#94a3b8'];
+const PROJECT_COLORS = [
+  '#60a5fa',
+  '#34d399',
+  '#f59e0b',
+  '#c084fc',
+  '#f472b6',
+  '#22d3ee',
+  '#fb923c',
+  '#94a3b8',
+];
+
+const TTL_BUCKET_DEFS: Array<{ key: string; label: string; minMs: number; maxMs: number | null }> = [
+  { key: '<1m', label: '<1m', minMs: 0, maxMs: 60_000 },
+  { key: '1-5m', label: '1–5m', minMs: 60_000, maxMs: 5 * 60_000 },
+  { key: '5-15m', label: '5–15m', minMs: 5 * 60_000, maxMs: 15 * 60_000 },
+  { key: '15-30m', label: '15–30m', minMs: 15 * 60_000, maxMs: 30 * 60_000 },
+  { key: '30-60m', label: '30–60m', minMs: 30 * 60_000, maxMs: 60 * 60_000 },
+  { key: '1-2h', label: '1–2h', minMs: 60 * 60_000, maxMs: 2 * 60 * 60_000 },
+  { key: '>2h', label: '>2h', minMs: 2 * 60 * 60_000, maxMs: null },
+];
 
 interface MutableAgg {
   key: string;
   label: string;
   color: string;
+  quotaPool?: QuotaPool;
   turns: number;
   inputTokens: number;
   cacheReadTokens: number;
   outputTokens: number;
   nonCachedAndOutput: number;
   totalTokens: number;
+  estimatedUsd: number;
+  hitInput: number;
+  hitCacheRead: number;
 }
 
 function finalizeBreakdown(map: Map<string, MutableAgg>, denom: number): UsageBreakdownItem[] {
   return [...map.values()]
     .sort((a, b) => b.nonCachedAndOutput - a.nonCachedAndOutput)
-    .map((item) => ({
-      ...item,
-      sharePct: denom > 0 ? Math.round((item.nonCachedAndOutput / denom) * 1000) / 10 : 0,
-    }));
+    .map((item) => {
+      const prompt = item.hitInput + item.hitCacheRead;
+      return {
+        key: item.key,
+        label: item.label,
+        color: item.color,
+        quotaPool: item.quotaPool,
+        turns: item.turns,
+        inputTokens: item.inputTokens,
+        cacheReadTokens: item.cacheReadTokens,
+        outputTokens: item.outputTokens,
+        nonCachedAndOutput: item.nonCachedAndOutput,
+        totalTokens: item.totalTokens,
+        estimatedUsd: item.estimatedUsd,
+        cacheHitPct: prompt > 0 ? Math.round((item.hitCacheRead / prompt) * 1000) / 10 : 0,
+        sharePct: denom > 0 ? Math.round((item.nonCachedAndOutput / denom) * 1000) / 10 : 0,
+      };
+    });
 }
 
-function bucketStartMs(tsMs: number, hourly: boolean): number {
-  const d = new Date(tsMs);
+function clampTzOffset(raw: number | undefined): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return 0;
+  return Math.max(-840, Math.min(840, Math.round(raw)));
+}
+
+/**
+ * Floors tsMs to local hour or local midnight using browser getTimezoneOffset() minutes
+ * (e.g. UTC+8 -> tzOffsetMin = -480, UTC-5 -> tzOffsetMin = 300).
+ */
+function bucketStartMs(tsMs: number, hourly: boolean, tzOffsetMin: number): number {
+  const shiftMs = tzOffsetMin * 60_000;
+  const localWall = new Date(tsMs - shiftMs);
   if (hourly) {
-    d.setUTCMinutes(0, 0, 0);
+    localWall.setUTCMinutes(0, 0, 0);
   } else {
-    d.setUTCHours(0, 0, 0, 0);
+    localWall.setUTCHours(0, 0, 0, 0);
   }
-  return d.getTime();
+  return localWall.getTime() + shiftMs;
 }
 
-function formatBucketLabel(ms: number, hourly: boolean): string {
-  const d = new Date(ms);
+function formatBucketLabel(ms: number, hourly: boolean, tzOffsetMin: number): string {
+  const localWall = new Date(ms - tzOffsetMin * 60_000);
   if (hourly) {
-    return `${String(d.getUTCHours()).padStart(2, '0')}:00`;
+    return `${String(localWall.getUTCHours()).padStart(2, '0')}:00`;
   }
-  return `${d.getUTCMonth() + 1}/${d.getUTCDate()}`;
+  return `${localWall.getUTCMonth() + 1}/${localWall.getUTCDate()}`;
+}
+
+function makeEmptySurvivalBuckets(): CacheSurvivalBucket[] {
+  return TTL_BUCKET_DEFS.map((d) => ({ ...d, total: 0, warm: 0, survivalPct: null }));
+}
+
+function findBucketIndex(gapMs: number): number {
+  for (let i = 0; i < TTL_BUCKET_DEFS.length; i++) {
+    const def = TTL_BUCKET_DEFS[i]!;
+    if (gapMs >= def.minMs && (def.maxMs === null || gapMs < def.maxMs)) return i;
+  }
+  return TTL_BUCKET_DEFS.length - 1;
+}
+
+function finalizeBuckets(buckets: CacheSurvivalBucket[]): CacheSurvivalBucket[] {
+  return buckets.map((b) => ({
+    ...b,
+    survivalPct: b.total > 0 ? Math.round((b.warm / b.total) * 1000) / 10 : null,
+  }));
+}
+
+function providerOf(model: string): 'gemini' | 'claude' | 'other' {
+  const lower = model.toLowerCase();
+  if (lower.startsWith('gemini') || /orchestrator|flash-worker/.test(lower)) return 'gemini';
+  if (lower.startsWith('claude')) return 'claude';
+  return 'other';
+}
+
+function safeWindowLabel(name: string, buckets: CacheSurvivalBucket[]): string | null {
+  let highest: CacheSurvivalBucket | null = null;
+  for (const b of buckets) {
+    if (b.key === '<1m') continue;
+    if (b.total >= 2 && b.survivalPct !== null && b.survivalPct >= 80) {
+      highest = b;
+    } else if (b.total >= 2 && b.survivalPct !== null && b.survivalPct < 60) {
+      break;
+    }
+  }
+  if (!highest) return null;
+  const upper = highest.maxMs === null ? '>2h' : `≤${highest.label.split('–').pop() ?? highest.label}`;
+  return `${name} ${Math.round(highest.survivalPct ?? 0)}% ${upper}`;
+}
+
+export function computeCacheTtlInsights(
+  conversations: ConversationSummary[],
+  transcripts: Map<string, TranscriptStats>,
+  cutoffMs: number | null,
+): CacheTtlInsights {
+  const byProvider: Record<'all' | 'gemini' | 'claude', CacheSurvivalBucket[]> = {
+    all: makeEmptySurvivalBuckets(),
+    gemini: makeEmptySurvivalBuckets(),
+    claude: makeEmptySurvivalBuckets(),
+  };
+  const byModelMap = new Map<string, CacheSurvivalBucket[]>();
+  const allEvents: CacheRetentionEvent[] = [];
+  const rugEvents: CacheRetentionEvent[] = [];
+  const evictions: CacheRetentionEvent[] = [];
+  const warmHits: CacheRetentionEvent[] = [];
+
+  let evictionsIdleTtl = 0;
+  let evictionsShortGap = 0;
+  let evictionsSysOnlyPartial = 0;
+  let reprefillTokens = 0;
+  let reprefillUsd = 0;
+
+  for (const conv of conversations) {
+    const stats = transcripts.get(conv.id);
+    if (!stats || !stats.turnLedger) continue;
+
+    // Guardrail: track last turn per model inside this conversation; clear on CHECKPOINT compaction
+    const lastByModel = new Map<string, { tsMs: number; prevCtx: number; stepIndex: number }>();
+
+    for (const entry of stats.turnLedger) {
+      if (entry.isCheckpoint) {
+        lastByModel.clear();
+        continue;
+      }
+      const currCtx = entry.inputTokens + entry.cacheReadTokens;
+      if (currCtx === 0 && entry.outputTokens === 0) continue;
+
+      const prev = lastByModel.get(entry.model);
+      if (prev && prev.prevCtx > 0 && (cutoffMs === null || entry.tsMs >= cutoffMs)) {
+        const gapMs = entry.tsMs - prev.tsMs;
+        if (gapMs >= 0) {
+          const ratio = entry.cacheReadTokens / prev.prevCtx;
+          const outcome: CacheRetentionEvent['outcome'] =
+            ratio >= 0.5 ? 'warm' : entry.cacheReadTokens > 0 ? 'partial' : 'miss';
+          const cause: CacheRetentionEvent['cause'] =
+            outcome === 'warm'
+              ? 'warm'
+              : gapMs < 60_000
+                ? 'short_gap_reroute'
+                : outcome === 'partial'
+                  ? 'sys_only_partial'
+                  : 'idle_ttl';
+          const reprefill = outcome === 'warm' ? 0 : Math.max(0, prev.prevCtx - entry.cacheReadTokens);
+          const provider = providerOf(entry.model);
+
+          const ev: CacheRetentionEvent = {
+            conversationId: conv.id,
+            conversationTitle: conv.title || conv.agentName || conv.id.slice(0, 8),
+            stepIndex: entry.stepIndex ?? 0,
+            timestamp: new Date(entry.tsMs).toISOString(),
+            model: entry.model,
+            provider,
+            gapMs,
+            prevCtx: prev.prevCtx,
+            cacheReadTokens: entry.cacheReadTokens,
+            outcome,
+            cause,
+            reprefillTokens: reprefill,
+          };
+
+          allEvents.push(ev);
+          if (gapMs >= 60_000) rugEvents.push(ev);
+
+          const bIdx = findBucketIndex(gapMs);
+          byProvider.all[bIdx]!.total += 1;
+          if (outcome === 'warm') byProvider.all[bIdx]!.warm += 1;
+          if (provider === 'gemini' || provider === 'claude') {
+            byProvider[provider][bIdx]!.total += 1;
+            if (outcome === 'warm') byProvider[provider][bIdx]!.warm += 1;
+          }
+
+          let mb = byModelMap.get(entry.model);
+          if (!mb) {
+            mb = makeEmptySurvivalBuckets();
+            byModelMap.set(entry.model, mb);
+          }
+          mb[bIdx]!.total += 1;
+          if (outcome === 'warm') mb[bIdx]!.warm += 1;
+
+          if (outcome === 'warm') {
+            warmHits.push(ev);
+          } else {
+            evictions.push(ev);
+            reprefillTokens += reprefill;
+            reprefillUsd += estimateTokenCostUsd(entry.model, reprefill, 0, 0);
+            if (cause === 'short_gap_reroute') evictionsShortGap += 1;
+            else if (cause === 'sys_only_partial') evictionsSysOnlyPartial += 1;
+            else evictionsIdleTtl += 1;
+          }
+        }
+      }
+
+      if (currCtx > 0) {
+        lastByModel.set(entry.model, { tsMs: entry.tsMs, prevCtx: currCtx, stepIndex: entry.stepIndex ?? 0 });
+      }
+    }
+  }
+
+  const finalAll = finalizeBuckets(byProvider.all);
+  const finalGemini = finalizeBuckets(byProvider.gemini);
+  const finalClaude = finalizeBuckets(byProvider.claude);
+
+  const summaryParts = [
+    safeWindowLabel('Gemini', finalGemini),
+    safeWindowLabel('Claude', finalClaude),
+  ].filter((x): x is string => Boolean(x));
+
+  const longestWarmHits = [...warmHits].sort((a, b) => b.gapMs - a.gapMs).slice(0, 10);
+  const recentEvictions = [...evictions].sort((a, b) => b.timestamp.localeCompare(a.timestamp)).slice(0, 50);
+  const sortedRug = [...rugEvents].sort((a, b) => b.timestamp.localeCompare(a.timestamp)).slice(0, 400);
+
+  const bucketsByModel = [...byModelMap.entries()]
+    .map(([model, buckets]) => {
+      const info = getModelInfo(model);
+      return { model, label: info.displayName, color: info.color, buckets: finalizeBuckets(buckets) };
+    })
+    .sort((a, b) => {
+      const sumA = a.buckets.reduce((acc, x) => acc + x.total, 0);
+      const sumB = b.buckets.reduce((acc, x) => acc + x.total, 0);
+      return sumB - sumA;
+    });
+
+  return {
+    kpis: {
+      longestWarmHit: longestWarmHits[0] ?? null,
+      evictionsIdleTtl,
+      evictionsShortGap,
+      evictionsSysOnlyPartial,
+      reprefillTokens,
+      reprefillUsd,
+      safeWindowSummary: summaryParts.length > 0 ? summaryParts.join(' · ') : 'Insufficient idle-gap data',
+    },
+    bucketsByProvider: {
+      all: finalAll,
+      gemini: finalGemini,
+      claude: finalClaude,
+    },
+    bucketsByModel,
+    rugEvents: sortedRug,
+    recentEvictions,
+    longestWarmHits,
+  };
+}
+
+export function compute5hVelocityAndRollOff(
+  transcripts: Map<string, TranscriptStats>,
+  nowMs = Date.now(),
+): RollOffEstimate {
+  const win15Start = nowMs - 15 * 60_000;
+  const win5Start = nowMs - 5 * 3600_000;
+  const clusterMs = 5 * 60_000;
+
+  let tokens15m = 0;
+  let usd15m = 0;
+  let total5h = 0;
+  const clusters = new Map<number, { tokens: number; usd: number }>();
+
+  for (const stats of transcripts.values()) {
+    if (!stats?.turnLedger) continue;
+    for (const entry of stats.turnLedger) {
+      if (entry.tsMs < win5Start || entry.tsMs > nowMs) continue;
+      const nco = entry.inputTokens + entry.outputTokens;
+      if (nco <= 0) continue;
+      const usd = estimateTokenCostUsd(entry.model, entry.inputTokens, entry.cacheReadTokens, entry.outputTokens);
+      total5h += nco;
+      const bucket = Math.floor(entry.tsMs / clusterMs) * clusterMs;
+      const prev = clusters.get(bucket) ?? { tokens: 0, usd: 0 };
+      prev.tokens += nco;
+      prev.usd += usd;
+      clusters.set(bucket, prev);
+
+      if (entry.tsMs >= win15Start) {
+        tokens15m += nco;
+        usd15m += usd;
+      }
+    }
+  }
+
+  let nextDropAt: string | null = null;
+  let tokensReleasing = 0;
+  let usdReleasing = 0;
+
+  const sortedClusters = [...clusters.entries()].sort((a, b) => a[0] - b[0]);
+  const heavyThreshold = Math.max(10_000, total5h * 0.03);
+  const picked = sortedClusters.find(([, v]) => v.tokens >= heavyThreshold) ?? sortedClusters[0];
+  if (picked) {
+    nextDropAt = new Date(picked[0] + 5 * 3600_000).toISOString();
+    tokensReleasing = picked[1].tokens;
+    usdReleasing = picked[1].usd;
+  }
+
+  return {
+    burnVelocity15mPerMin: Math.round(tokens15m / 15),
+    burnVelocity15mUsdPerHr: usd15m * 4,
+    nextDropAt,
+    tokensReleasing,
+    usdReleasing,
+  };
+}
+
+export function computeQuotaAttribution(
+  conversations: ConversationSummary[],
+  transcripts: Map<string, TranscriptStats>,
+  opts: {
+    pool: QuotaPool;
+    windowHours: number;
+    resetAtMs: number;
+    remainingPct: number;
+    nowMs?: number;
+  },
+): QuotaAttributionResponse {
+  const nowMs = opts.nowMs ?? Date.now();
+  const windowHours = Math.max(1, Math.min(720, opts.windowHours));
+  const windowStartMs = opts.resetAtMs - windowHours * 3600_000 - 60_000;
+  const remainingPct = Math.max(0, Math.min(100, opts.remainingPct));
+  const usedPct = Math.max(0, Math.min(100, 100 - remainingPct));
+
+  const convById = new Map<string, ConversationSummary>();
+  for (const c of conversations) convById.set(c.id, c);
+
+  let localUsd = 0;
+  const byModel = new Map<string, { usd: number; turns: number }>();
+  const bySession = new Map<string, { title: string; projectName: string; usd: number; turns: number }>();
+
+  for (const conv of conversations) {
+    const stats = transcripts.get(conv.id);
+    if (!stats?.turnLedger) continue;
+    const rootConv = convById.get(conv.rootConversationId) ?? conv;
+
+    for (const entry of stats.turnLedger) {
+      if (entry.tsMs < windowStartMs || entry.tsMs > nowMs) continue;
+      const mInfo = getModelInfo(entry.model);
+      if (mInfo.quotaPool !== opts.pool) continue;
+      const usd = estimateTokenCostUsd(entry.model, entry.inputTokens, entry.cacheReadTokens, entry.outputTokens);
+      if (usd <= 0 && entry.isCheckpoint) continue;
+      localUsd += usd;
+
+      const mAgg = byModel.get(mInfo.id) ?? { usd: 0, turns: 0 };
+      mAgg.usd += usd;
+      if (!entry.isCheckpoint) mAgg.turns += 1;
+      byModel.set(mInfo.id, mAgg);
+
+      const sAgg = bySession.get(rootConv.id) ?? {
+        title: rootConv.title || rootConv.preview || rootConv.id.slice(0, 8),
+        projectName: rootConv.projectName || 'Unassigned',
+        usd: 0,
+        turns: 0,
+      };
+      sAgg.usd += usd;
+      if (!entry.isCheckpoint) sAgg.turns += 1;
+      bySession.set(rootConv.id, sAgg);
+    }
+  }
+
+  const impliedPoolUsd = usedPct > 0.5 && localUsd > 0 ? localUsd / (usedPct / 100) : null;
+
+  return {
+    pool: opts.pool,
+    windowHours,
+    windowStart: new Date(windowStartMs).toISOString(),
+    now: new Date(nowMs).toISOString(),
+    remainingPct,
+    usedPct,
+    localUsd,
+    impliedPoolUsd,
+    byModel: [...byModel.entries()]
+      .sort((a, b) => b[1].usd - a[1].usd)
+      .map(([model, agg]) => {
+        const info = getModelInfo(model);
+        const shareOfUsedPct = localUsd > 0 ? (agg.usd / localUsd) * 100 : 0;
+        return {
+          model,
+          label: info.displayName,
+          color: info.color,
+          usd: agg.usd,
+          shareOfUsedPct,
+          shareOfPoolPct: impliedPoolUsd ? (agg.usd / impliedPoolUsd) * 100 : 0,
+          turns: agg.turns,
+        };
+      }),
+    bySession: [...bySession.entries()]
+      .sort((a, b) => b[1].usd - a[1].usd)
+      .slice(0, 20)
+      .map(([conversationId, agg]) => {
+        const shareOfUsedPct = localUsd > 0 ? (agg.usd / localUsd) * 100 : 0;
+        return {
+          conversationId,
+          title: agg.title,
+          projectName: agg.projectName,
+          usd: agg.usd,
+          shareOfUsedPct,
+          shareOfPoolPct: impliedPoolUsd ? (agg.usd / impliedPoolUsd) * 100 : 0,
+          turns: agg.turns,
+        };
+      }),
+  };
 }
 
 export function computeUsageAnalytics(
@@ -71,7 +473,9 @@ export function computeUsageAnalytics(
   window: AnalyticsWindow,
   nowMs = Date.now(),
   extraQuotaEvents: QuotaHitEvent[] = [],
+  tzOffsetMinRaw = 0,
 ): UsageAnalyticsResponse {
+  const tzOffsetMin = clampTzOffset(tzOffsetMinRaw);
   const span = WINDOW_MS[window];
   const cutoffMs = span !== null ? nowMs - span : null;
   const hourly = window === '5h' || window === '24h';
@@ -82,6 +486,7 @@ export function computeUsageAnalytics(
   const familiesMap = new Map<string, { key: string; label: string; color: string }>();
   const buckets = new Map<number, UsageTimelineBucket>();
   const treeUsage = new Map<string, TopSessionUsage>();
+  const treeHitTotals = new Map<string, { inp: number; cr: number }>();
   const quotaHitEvents: QuotaHitEvent[] = [];
 
   const convById = new Map<string, ConversationSummary>();
@@ -92,24 +497,31 @@ export function computeUsageAnalytics(
   let cacheReadTokens = 0;
   let outputTokens = 0;
   let nonCachedAndOutput = 0;
+  let hitInput = 0;
+  let hitCacheRead = 0;
   let compactions = 0;
   let quotaHits = 0;
+  let estimatedUsd = 0;
+  let usdGemini = 0;
+  let usd3p = 0;
 
-  // Pre-seed timeline buckets for 5h / 24h / 7d so charts have no awkward gaps
+  // Pre-seed timeline buckets for 5h / 24h / 7d in local browser timezone
   if (cutoffMs !== null) {
     const step = hourly ? 3600_000 : 86_400_000;
-    const start = bucketStartMs(cutoffMs, hourly);
-    const end = bucketStartMs(nowMs, hourly);
+    const start = bucketStartMs(cutoffMs, hourly, tzOffsetMin);
+    const end = bucketStartMs(nowMs, hourly, tzOffsetMin);
     for (let t = start; t <= end; t += step) {
       buckets.set(t, {
         bucketKey: new Date(t).toISOString(),
-        label: formatBucketLabel(t, hourly),
+        label: formatBucketLabel(t, hourly, tzOffsetMin),
         tsMs: t,
         totalNonCachedAndOutput: 0,
         totalOutput: 0,
         totalTokens: 0,
+        totalUsd: 0,
         turns: 0,
         byFamily: {},
+        byFamilyUsd: {},
         quotaHits: 0,
       });
     }
@@ -133,7 +545,7 @@ export function computeUsageAnalytics(
 
     const rootConv = convById.get(conv.rootConversationId) ?? conv;
 
-    for (const q of stats.quotaHits) {
+    for (const q of stats.quotaHits ?? []) {
       const qMs = Date.parse(q.timestamp);
       if (cutoffMs !== null && (!Number.isFinite(qMs) || qMs < cutoffMs)) continue;
       quotaHitEvents.push({
@@ -147,7 +559,7 @@ export function computeUsageAnalytics(
 
       if (entry.isQuotaError) {
         quotaHits += 1;
-        const bk = bucketStartMs(entry.tsMs, hourly);
+        const bk = bucketStartMs(entry.tsMs, hourly, tzOffsetMin);
         const existingB = buckets.get(bk);
         if (existingB) existingB.quotaHits += 1;
         const tu = treeUsage.get(rootConv.id);
@@ -162,6 +574,8 @@ export function computeUsageAnalytics(
 
       if (!entry.isCheckpoint && (entry.inputTokens > 0 || entry.cacheReadTokens > 0 || entry.outputTokens > 0)) {
         turns += 1;
+        hitInput += entry.inputTokens;
+        hitCacheRead += entry.cacheReadTokens;
       }
 
       const nco = entry.inputTokens + entry.outputTokens;
@@ -174,6 +588,11 @@ export function computeUsageAnalytics(
       if (nco === 0 && tot === 0 && !entry.isCheckpoint) continue;
 
       const mInfo = getModelInfo(entry.model);
+      const usd = estimateTokenCostUsd(entry.model, entry.inputTokens, entry.cacheReadTokens, entry.outputTokens);
+      estimatedUsd += usd;
+      if (mInfo.quotaPool === '3p') usd3p += usd;
+      else usdGemini += usd;
+
       if (!familiesMap.has(mInfo.familyKey)) {
         familiesMap.set(mInfo.familyKey, { key: mInfo.familyKey, label: mInfo.family, color: mInfo.color });
       }
@@ -185,21 +604,30 @@ export function computeUsageAnalytics(
           key: mInfo.id,
           label: mInfo.displayName,
           color: mInfo.color,
+          quotaPool: mInfo.quotaPool,
           turns: 0,
           inputTokens: 0,
           cacheReadTokens: 0,
           outputTokens: 0,
           nonCachedAndOutput: 0,
           totalTokens: 0,
+          estimatedUsd: 0,
+          hitInput: 0,
+          hitCacheRead: 0,
         };
         byModel.set(mInfo.id, mAgg);
       }
-      if (!entry.isCheckpoint) mAgg.turns += 1;
+      if (!entry.isCheckpoint) {
+        mAgg.turns += 1;
+        mAgg.hitInput += entry.inputTokens;
+        mAgg.hitCacheRead += entry.cacheReadTokens;
+      }
       mAgg.inputTokens += entry.inputTokens;
       mAgg.cacheReadTokens += entry.cacheReadTokens;
       mAgg.outputTokens += entry.outputTokens;
       mAgg.nonCachedAndOutput += nco;
       mAgg.totalTokens += tot;
+      mAgg.estimatedUsd += usd;
 
       // By Project
       const pKey = conv.projectId || 'unassigned';
@@ -215,15 +643,23 @@ export function computeUsageAnalytics(
           outputTokens: 0,
           nonCachedAndOutput: 0,
           totalTokens: 0,
+          estimatedUsd: 0,
+          hitInput: 0,
+          hitCacheRead: 0,
         };
         byProject.set(pKey, pAgg);
       }
-      if (!entry.isCheckpoint) pAgg.turns += 1;
+      if (!entry.isCheckpoint) {
+        pAgg.turns += 1;
+        pAgg.hitInput += entry.inputTokens;
+        pAgg.hitCacheRead += entry.cacheReadTokens;
+      }
       pAgg.inputTokens += entry.inputTokens;
       pAgg.cacheReadTokens += entry.cacheReadTokens;
       pAgg.outputTokens += entry.outputTokens;
       pAgg.nonCachedAndOutput += nco;
       pAgg.totalTokens += tot;
+      pAgg.estimatedUsd += usd;
 
       // By Origin
       const oKey = conv.relation;
@@ -240,29 +676,39 @@ export function computeUsageAnalytics(
           outputTokens: 0,
           nonCachedAndOutput: 0,
           totalTokens: 0,
+          estimatedUsd: 0,
+          hitInput: 0,
+          hitCacheRead: 0,
         };
         byOrigin.set(oKey, oAgg);
       }
-      if (!entry.isCheckpoint) oAgg.turns += 1;
+      if (!entry.isCheckpoint) {
+        oAgg.turns += 1;
+        oAgg.hitInput += entry.inputTokens;
+        oAgg.hitCacheRead += entry.cacheReadTokens;
+      }
       oAgg.inputTokens += entry.inputTokens;
       oAgg.cacheReadTokens += entry.cacheReadTokens;
       oAgg.outputTokens += entry.outputTokens;
       oAgg.nonCachedAndOutput += nco;
       oAgg.totalTokens += tot;
+      oAgg.estimatedUsd += usd;
 
-      // Timeline bucket
-      const bk = bucketStartMs(entry.tsMs, hourly);
+      // Timeline bucket (local timezone)
+      const bk = bucketStartMs(entry.tsMs, hourly, tzOffsetMin);
       let b = buckets.get(bk);
       if (!b) {
         b = {
           bucketKey: new Date(bk).toISOString(),
-          label: formatBucketLabel(bk, hourly),
+          label: formatBucketLabel(bk, hourly, tzOffsetMin),
           tsMs: bk,
           totalNonCachedAndOutput: 0,
           totalOutput: 0,
           totalTokens: 0,
+          totalUsd: 0,
           turns: 0,
           byFamily: {},
+          byFamilyUsd: {},
           quotaHits: 0,
         };
         buckets.set(bk, b);
@@ -271,7 +717,9 @@ export function computeUsageAnalytics(
       b.totalNonCachedAndOutput += nco;
       b.totalOutput += entry.outputTokens;
       b.totalTokens += tot;
+      b.totalUsd += usd;
       b.byFamily[mInfo.familyKey] = (b.byFamily[mInfo.familyKey] ?? 0) + nco;
+      b.byFamilyUsd[mInfo.familyKey] = (b.byFamilyUsd[mInfo.familyKey] ?? 0) + usd;
 
       // Tree rollup
       let tu = treeUsage.get(rootConv.id);
@@ -290,17 +738,37 @@ export function computeUsageAnalytics(
           outputTokens: 0,
           nonCachedAndOutput: 0,
           totalTokens: 0,
+          cacheHitPct: 0,
+          estimatedUsd: 0,
+          estimatedUsdGemini: 0,
+          estimatedUsd3p: 0,
           compactions: 0,
           quotaHits: 0,
         };
         treeUsage.set(rootConv.id, tu);
       }
-      if (!entry.isCheckpoint) tu.turns += 1;
+      if (!entry.isCheckpoint) {
+        tu.turns += 1;
+        const th = treeHitTotals.get(rootConv.id) ?? { inp: 0, cr: 0 };
+        th.inp += entry.inputTokens;
+        th.cr += entry.cacheReadTokens;
+        treeHitTotals.set(rootConv.id, th);
+      }
       tu.inputTokens += entry.inputTokens;
       tu.cacheReadTokens += entry.cacheReadTokens;
       tu.outputTokens += entry.outputTokens;
       tu.nonCachedAndOutput += nco;
       tu.totalTokens += tot;
+      tu.estimatedUsd += usd;
+      if (mInfo.quotaPool === '3p') tu.estimatedUsd3p += usd;
+      else tu.estimatedUsdGemini += usd;
+    }
+  }
+
+  for (const [id, tu] of treeUsage.entries()) {
+    const th = treeHitTotals.get(id);
+    if (th && th.inp + th.cr > 0) {
+      tu.cacheHitPct = Math.round((th.cr / (th.inp + th.cr)) * 1000) / 10;
     }
   }
 
@@ -311,13 +779,14 @@ export function computeUsageAnalytics(
   }
 
   const totalTokens = inputTokens + cacheReadTokens + outputTokens;
-  const totalPrompt = inputTokens + cacheReadTokens;
-  const cacheHitPct = totalPrompt > 0 ? Math.round((cacheReadTokens / totalPrompt) * 1000) / 10 : 0;
+  const totalPrompt = hitInput + hitCacheRead;
+  const cacheHitPct = totalPrompt > 0 ? Math.round((hitCacheRead / totalPrompt) * 1000) / 10 : 0;
 
   return {
     window,
     generatedAt: new Date(nowMs).toISOString(),
     cutoffAt: cutoffMs !== null ? new Date(cutoffMs).toISOString() : null,
+    tzOffsetMin,
     kpis: {
       turns,
       inputTokens,
@@ -328,6 +797,11 @@ export function computeUsageAnalytics(
       cacheHitPct,
       compactions,
       quotaHits,
+      estimatedUsd,
+      usdByPool: {
+        gemini: usdGemini,
+        '3p': usd3p,
+      },
     },
     byModel: finalizeBreakdown(byModel, nonCachedAndOutput),
     byProject: finalizeBreakdown(byProject, nonCachedAndOutput),
@@ -336,7 +810,9 @@ export function computeUsageAnalytics(
     timelineBuckets: [...buckets.values()].sort((a, b) => a.tsMs - b.tsMs),
     quotaHitEvents: quotaHitEvents.sort((a, b) => b.timestamp.localeCompare(a.timestamp)),
     topSessions: [...treeUsage.values()]
-      .sort((a, b) => b.nonCachedAndOutput - a.nonCachedAndOutput)
+      .sort((a, b) => b.estimatedUsd - a.estimatedUsd || b.nonCachedAndOutput - a.nonCachedAndOutput)
       .slice(0, 10),
+    cacheTtl: computeCacheTtlInsights(conversations, transcripts, cutoffMs),
+    velocity: compute5hVelocityAndRollOff(transcripts, nowMs),
   };
 }

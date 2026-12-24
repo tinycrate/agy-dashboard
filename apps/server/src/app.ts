@@ -1,19 +1,44 @@
-import { createReadStream, existsSync, readFileSync } from 'node:fs';
+import { execFile } from 'node:child_process';
+import { createReadStream, existsSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
+import { promisify } from 'node:util';
 import fastifyStatic from '@fastify/static';
-import type { AnalyticsWindow, SSEEvent } from '@agy-dashboard/shared';
+import type {
+  AnalyticsWindow,
+  ModelOverridePatch,
+  PulseRange,
+  QuotaPool,
+  SSEEvent,
+  UsageSnapshotResponse,
+} from '@agy-dashboard/shared';
 import Fastify, { type FastifyInstance } from 'fastify';
 import type { AppConfig } from './config.js';
 import { DashboardState } from './poller.js';
 
-function injectBasePathIntoHtml(html: string, basePath: string): string {
-  const baseHref = basePath ? `${basePath}/` : '/';
+const execFileAsync = promisify(execFile);
+const STATIC_ASSET_EXT_RE = /\.(?:js|mjs|css|map|png|jpe?g|webp|gif|svg|ico|woff2?|json)$/i;
+
+/**
+ * Bug #18 fix: Do NOT emit <base href="..."> (which breaks nested SVG fragment url(#...)
+ * and resolves relative ./assets/ tags emitted before </head> against /sessions/!).
+ * Rewrite ./assets/ references directly to ${basePath}/assets/ and inject __AGY_BASE_PATH__
+ * right at the top of <head>.
+ */
+export function injectBasePathIntoHtml(html: string, basePath: string): string {
+  const prefix = basePath || '';
+  const assetPrefix = prefix ? `${prefix}/assets/` : '/assets/';
+  let out = html
+    .replace(/(src|href)=(["'])\.\/assets\//gi, `$1=$2${assetPrefix}`)
+    .replace(/(src|href)=(["'])\/assets\//gi, `$1=$2${assetPrefix}`);
   const script = `<script>window.__AGY_BASE_PATH__=${JSON.stringify(basePath)};</script>`;
-  const baseTag = `<base href="${baseHref}">`;
-  if (html.includes('</head>')) {
-    return html.replace('</head>', `${baseTag}${script}</head>`);
+  if (/<head[^>]*>/i.test(out)) {
+    out = out.replace(/<head[^>]*>/i, (m) => `${m}${script}`);
+  } else if (out.includes('</head>')) {
+    out = out.replace('</head>', `${script}</head>`);
+  } else {
+    out = `${script}${out}`;
   }
-  return `${baseTag}${script}${html}`;
+  return out;
 }
 
 export interface BuiltServer {
@@ -78,8 +103,13 @@ export async function buildApp(config: AppConfig, opts?: { startPoller?: boolean
     return reply;
   });
 
-  // Pulse
-  app.get(p('/api/pulse'), async () => state.getPulse());
+  // Pulse (FR #1: page-wide range filter)
+  app.get<{ Querystring: { range?: string } }>(p('/api/pulse'), async (req) => {
+    const raw = req.query.range ?? '7d';
+    const range: PulseRange =
+      raw === '24h' || raw === '3d' || raw === '7d' || raw === '30d' || raw === 'all' ? raw : '7d';
+    return state.getPulse(range);
+  });
 
   // Conversations
   app.get<{
@@ -101,10 +131,20 @@ export async function buildApp(config: AppConfig, opts?: { startPoller?: boolean
     return detail;
   });
 
-  // On-demand Inspector endpoints
+  // On-demand Inspector endpoints (Bug #13 & FR #10)
   app.get<{
     Params: { id: string };
-    Querystring: { offset?: string; limit?: string; type?: string; search?: string; stepIndex?: string; full?: string };
+    Querystring: {
+      offset?: string;
+      limit?: string;
+      type?: string;
+      search?: string;
+      errorsOnly?: string;
+      order?: string;
+      includeMinimap?: string;
+      stepIndex?: string;
+      full?: string;
+    };
   }>(p('/api/conversations/:id/steps'), async (req, reply) => {
     const q = req.query;
     const res = state.inspector.getSteps(req.params.id, {
@@ -112,11 +152,20 @@ export async function buildApp(config: AppConfig, opts?: { startPoller?: boolean
       limit: q.limit !== undefined ? Number.parseInt(q.limit, 10) : undefined,
       type: q.type,
       search: q.search,
+      errorsOnly: q.errorsOnly === 'true' || q.errorsOnly === '1',
+      order: q.order === 'desc' ? 'desc' : 'asc',
+      includeMinimap: q.includeMinimap === 'true' || q.includeMinimap === '1',
       stepIndex: q.stepIndex !== undefined ? Number.parseInt(q.stepIndex, 10) : undefined,
       full: q.full === 'true',
     });
     if (!res) return reply.code(400).send({ error: 'Invalid conversation ID' });
     return res;
+  });
+
+  app.get<{ Params: { id: string } }>(p('/api/conversations/:id/steps/minimap'), async (req, reply) => {
+    const minimap = state.inspector.getMinimap(req.params.id);
+    if (!minimap) return reply.code(400).send({ error: 'Invalid conversation ID' });
+    return { conversationId: req.params.id, minimap };
   });
 
   app.get<{ Params: { id: string } }>(p('/api/conversations/:id/tasks'), async (req, reply) => {
@@ -195,12 +244,100 @@ export async function buildApp(config: AppConfig, opts?: { startPoller?: boolean
     return res;
   });
 
-  // Subscription Usage Analytics
-  app.get<{ Querystring: { window?: string } }>(p('/api/analytics'), async (req) => {
+  // Subscription Usage Analytics (Bug #10: local timezone offset)
+  app.get<{ Querystring: { window?: string; tzOffsetMin?: string } }>(p('/api/analytics'), async (req) => {
     const raw = req.query.window ?? '24h';
     const window: AnalyticsWindow =
       raw === '5h' || raw === '24h' || raw === '7d' || raw === 'all' ? raw : '24h';
-    return state.getAnalytics(window);
+    const tzOffsetMin = req.query.tzOffsetMin !== undefined ? Number.parseInt(req.query.tzOffsetMin, 10) : 0;
+    return state.getAnalytics(window, Number.isFinite(tzOffsetMin) ? tzOffsetMin : 0);
+  });
+
+  // FR #11: Quota Attribution Calculator
+  app.get<{
+    Querystring: { pool?: string; windowHours?: string; resetAt?: string; remainingPct?: string };
+  }>(p('/api/analytics/attribution'), async (req) => {
+    const pool: QuotaPool = req.query.pool === '3p' ? '3p' : 'gemini';
+    const windowHours = Number.parseFloat(req.query.windowHours ?? '5');
+    const resetParsed = req.query.resetAt ? Date.parse(req.query.resetAt) : NaN;
+    const nowMs = Date.now();
+    const resetAtMs = Number.isFinite(resetParsed) ? resetParsed : nowMs + Math.max(1, windowHours || 5) * 3600_000;
+    const remainingPct = Number.parseFloat(req.query.remainingPct ?? '50');
+    return state.getQuotaAttribution({
+      pool,
+      windowHours: Number.isFinite(windowHours) && windowHours > 0 ? windowHours : 5,
+      resetAtMs,
+      remainingPct: Number.isFinite(remainingPct) ? remainingPct : 50,
+    });
+  });
+
+  // FR #11: Unified Models Catalog & Pricing
+  app.get(p('/api/models'), async () => state.getModelsCatalog());
+
+  app.post(p('/api/models/refresh'), async () => {
+    const res = await state.modelCatalog.refreshFromRemote();
+    state.notifyStateChange();
+    return { ...res, catalog: state.getModelsCatalog() };
+  });
+
+  app.put<{ Body: { key?: string; patch?: ModelOverridePatch } }>(p('/api/models/overrides'), async (req, reply) => {
+    const body = req.body ?? {};
+    if (!body.key || typeof body.key !== 'string' || !body.patch || typeof body.patch !== 'object') {
+      return reply.code(400).send({ error: 'key and patch are required' });
+    }
+    const res = state.modelCatalog.saveOverride(body.key, body.patch);
+    state.notifyStateChange();
+    return { ...res, catalog: state.getModelsCatalog() };
+  });
+
+  app.delete<{ Params: { key: string } }>(p('/api/models/overrides/:key'), async (req) => {
+    const res = state.modelCatalog.deleteOverride(req.params.key);
+    state.notifyStateChange();
+    return { ...res, catalog: state.getModelsCatalog() };
+  });
+
+  // FR #11: Optional usage snapshot & strictly opt-in agy usage CLI sync
+  app.get(p('/api/usage-snapshot'), async (): Promise<UsageSnapshotResponse> => {
+    const snapPath = config.usageSnapshotPath;
+    if (snapPath && existsSync(snapPath)) {
+      try {
+        const st = statSync(snapPath);
+        const raw = JSON.parse(readFileSync(snapPath, 'utf-8')) as unknown;
+        return {
+          cliSyncEnabled: config.enableAgyUsageCli,
+          snapshotPathConfigured: true,
+          raw,
+          fetchedAt: st.mtime.toISOString(),
+        };
+      } catch {
+        return {
+          cliSyncEnabled: config.enableAgyUsageCli,
+          snapshotPathConfigured: true,
+          raw: null,
+          fetchedAt: null,
+        };
+      }
+    }
+    return {
+      cliSyncEnabled: config.enableAgyUsageCli,
+      snapshotPathConfigured: Boolean(snapPath),
+      raw: null,
+      fetchedAt: null,
+    };
+  });
+
+  app.post(p('/api/usage-snapshot/sync'), async (_req, reply) => {
+    if (!config.enableAgyUsageCli) {
+      return reply.code(403).send({
+        error: 'Opt-in CLI sync is disabled. Set ENABLE_AGY_USAGE_CLI=true in host mode to enable.',
+      });
+    }
+    try {
+      const { stdout } = await execFileAsync('agy', ['usage', '--json'], { timeout: 15_000 });
+      return { raw: JSON.parse(stdout) as unknown, fetchedAt: new Date().toISOString() };
+    } catch (err) {
+      return reply.code(502).send({ error: `Failed to execute agy usage --json: ${(err as Error).message}` });
+    }
   });
 
   // Cross-chat Search
@@ -217,7 +354,7 @@ export async function buildApp(config: AppConfig, opts?: { startPoller?: boolean
     return { name: req.params.name, content };
   });
 
-  // Static SPA Serving with runtime BASE_PATH injection
+  // Static SPA Serving with runtime BASE_PATH asset rewriting (Bug #18 fix)
   const webDist = config.webDistDir;
   const indexHtmlPath = join(webDist, 'index.html');
   if (existsSync(indexHtmlPath)) {
@@ -244,6 +381,10 @@ export async function buildApp(config: AppConfig, opts?: { startPoller?: boolean
       const urlPath = req.url.split('?')[0] ?? '';
       if (urlPath.startsWith(p('/api/'))) {
         return reply.code(404).send({ error: 'API route not found' });
+      }
+      // Bug #18: Never serve index.html for unmatched static asset requests!
+      if (urlPath.includes('/assets/') || STATIC_ASSET_EXT_RE.test(urlPath)) {
+        return reply.code(404).send({ error: 'Static asset not found' });
       }
       return reply.type('text/html; charset=utf-8').send(injectedHtml);
     });

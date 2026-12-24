@@ -1,3 +1,5 @@
+import type { ModelCatalogEntry, ModelInfo, ModelOverridePatch, QuotaPool } from './models.js';
+
 export type ConversationRelation =
   | 'main'
   | 'subagent'
@@ -15,7 +17,10 @@ export interface ContextMetrics {
   softCompactionLimit: number;
   utilizationPct: number;
   cacheHitPct: number;
+  latestTurnCacheHitPct: number;
   compactionCount: number;
+  justCompacted: boolean;
+  lastCheckpointSummaryTokens: number | null;
 }
 
 export interface TokenTotals {
@@ -24,6 +29,17 @@ export interface TokenTotals {
   outputTokens: number;
   nonCachedAndOutput: number;
   turns: number;
+}
+
+export interface ModelCacheHitStats {
+  model: string;
+  turns: number;
+  inputTokens: number;
+  cacheReadTokens: number;
+  outputTokens: number;
+  nonCachedAndOutput: number;
+  cacheHitPct: number;
+  estimatedUsd: number;
 }
 
 export interface ContextPoint {
@@ -35,6 +51,16 @@ export interface ContextPoint {
   outputTokens: number;
   contextTokens: number;
   isCheckpoint: boolean;
+}
+
+export interface ErrorEventItem {
+  stepIndex: number;
+  timestamp: string;
+  model: string | null;
+  status: string;
+  exitCode: number | null;
+  snippet: string;
+  isQuota: boolean;
 }
 
 export interface QuotaHitEvent {
@@ -67,14 +93,22 @@ export interface ConversationSummary {
   spawnStepIndex: number | null;
   nestingDepth: number;
   stepCount: number;
+  firstStepAt: string | null;
+  lastStepAt: string | null;
   lastModifiedTime: string;
   lastUserInputTime: string | null;
   markedAsUnread: boolean;
   planExecute: boolean;
+  isMultiModel: boolean;
   latestModel: string | null;
   modelsUsed: string[];
+  cacheHitByModel: ModelCacheHitStats[];
   latestActivity: string | null;
   activeBackgroundTask: string | null;
+  stalled: boolean;
+  stalledForSec: number | null;
+  consecutiveErrorCount: number;
+  burn10mNonCachedAndOutput: number;
   contextMetrics: ContextMetrics;
   cumulativeTokens: TokenTotals;
   rolledUpTokens: TokenTotals;
@@ -90,6 +124,7 @@ export interface ConversationSummary {
 export interface ConversationDetail extends ConversationSummary {
   contextCurve: ContextPoint[];
   touchedFiles: string[];
+  errors: ErrorEventItem[];
   quotaHits: QuotaHitEvent[];
   children: ConversationSummary[];
   sideQuestions: ConversationSummary[];
@@ -106,6 +141,7 @@ export interface StepItem {
   type: string;
   status: string;
   createdAt: string | null;
+  durationMs?: number | null;
   model: string | null;
   inputTokens: number | null;
   cacheReadTokens: number | null;
@@ -113,6 +149,7 @@ export interface StepItem {
   content: string;
   thinking: string | null;
   toolCalls: ToolCallItem[];
+  pairedToolCall?: ToolCallItem | null;
   error: string | null;
   exitCode: number | null;
   mediaCount: number;
@@ -120,12 +157,27 @@ export interface StepItem {
   truncatedFields: string[];
 }
 
+export interface StepMinimapItem {
+  stepIndex: number;
+  type: string;
+  model: string | null;
+  status: string;
+  exitCode: number | null;
+  createdAt: string | null;
+  durationMs: number | null;
+  isError: boolean;
+  isHandoff: boolean;
+  summary: string;
+}
+
 export interface StepsResponse {
   conversationId: string;
   totalSteps: number;
   offset: number;
   limit: number;
+  order?: 'asc' | 'desc';
   steps: StepItem[];
+  minimap?: StepMinimapItem[];
   isFull?: boolean;
 }
 
@@ -281,6 +333,7 @@ export interface SwarmBoardResponse {
 }
 
 export type AnalyticsWindow = '5h' | '24h' | '7d' | 'all';
+export type PulseRange = '24h' | '3d' | '7d' | '30d' | 'all';
 
 export interface UsageBreakdownItem {
   key: string;
@@ -293,6 +346,9 @@ export interface UsageBreakdownItem {
   nonCachedAndOutput: number;
   totalTokens: number;
   sharePct: number;
+  cacheHitPct: number;
+  estimatedUsd: number;
+  quotaPool?: QuotaPool;
 }
 
 export interface UsageTimelineBucket {
@@ -302,8 +358,10 @@ export interface UsageTimelineBucket {
   totalNonCachedAndOutput: number;
   totalOutput: number;
   totalTokens: number;
+  totalUsd: number;
   turns: number;
   byFamily: Record<string, number>;
+  byFamilyUsd: Record<string, number>;
   quotaHits: number;
 }
 
@@ -321,25 +379,92 @@ export interface TopSessionUsage {
   outputTokens: number;
   nonCachedAndOutput: number;
   totalTokens: number;
+  cacheHitPct: number;
+  estimatedUsd: number;
+  estimatedUsdGemini: number;
+  estimatedUsd3p: number;
   compactions: number;
   quotaHits: number;
+}
+
+export interface CacheRetentionEvent {
+  conversationId: string;
+  conversationTitle: string;
+  stepIndex: number;
+  timestamp: string;
+  model: string;
+  provider: 'gemini' | 'claude' | 'other';
+  gapMs: number;
+  prevCtx: number;
+  cacheReadTokens: number;
+  outcome: 'warm' | 'partial' | 'miss';
+  cause: 'warm' | 'idle_ttl' | 'short_gap_reroute' | 'sys_only_partial';
+  reprefillTokens: number;
+}
+
+export interface CacheSurvivalBucket {
+  key: string;
+  label: string;
+  minMs: number;
+  maxMs: number | null;
+  total: number;
+  warm: number;
+  survivalPct: number | null;
+}
+
+export interface CacheTtlInsights {
+  kpis: {
+    longestWarmHit: CacheRetentionEvent | null;
+    evictionsIdleTtl: number;
+    evictionsShortGap: number;
+    evictionsSysOnlyPartial: number;
+    reprefillTokens: number;
+    reprefillUsd: number;
+    safeWindowSummary: string;
+  };
+  bucketsByProvider: Record<'all' | 'gemini' | 'claude', CacheSurvivalBucket[]>;
+  bucketsByModel: Array<{
+    model: string;
+    label: string;
+    color: string;
+    buckets: CacheSurvivalBucket[];
+  }>;
+  rugEvents: CacheRetentionEvent[];
+  recentEvictions: CacheRetentionEvent[];
+  longestWarmHits: CacheRetentionEvent[];
+}
+
+export interface RollOffEstimate {
+  burnVelocity15mPerMin: number;
+  burnVelocity15mUsdPerHr: number;
+  nextDropAt: string | null;
+  tokensReleasing: number;
+  usdReleasing: number;
+}
+
+export interface UsageAnalyticsKpis {
+  turns: number;
+  inputTokens: number;
+  cacheReadTokens: number;
+  outputTokens: number;
+  nonCachedAndOutput: number;
+  totalTokens: number;
+  cacheHitPct: number;
+  compactions: number;
+  quotaHits: number;
+  estimatedUsd: number;
+  usdByPool: {
+    gemini: number;
+    '3p': number;
+  };
 }
 
 export interface UsageAnalyticsResponse {
   window: AnalyticsWindow;
   generatedAt: string;
   cutoffAt: string | null;
-  kpis: {
-    turns: number;
-    inputTokens: number;
-    cacheReadTokens: number;
-    outputTokens: number;
-    nonCachedAndOutput: number;
-    totalTokens: number;
-    cacheHitPct: number;
-    compactions: number;
-    quotaHits: number;
-  };
+  tzOffsetMin: number;
+  kpis: UsageAnalyticsKpis;
   byModel: UsageBreakdownItem[];
   byProject: UsageBreakdownItem[];
   byOrigin: UsageBreakdownItem[];
@@ -347,6 +472,57 @@ export interface UsageAnalyticsResponse {
   timelineBuckets: UsageTimelineBucket[];
   quotaHitEvents: QuotaHitEvent[];
   topSessions: TopSessionUsage[];
+  cacheTtl: CacheTtlInsights;
+  velocity: RollOffEstimate;
+}
+
+export interface QuotaAttributionResponse {
+  pool: QuotaPool;
+  windowHours: number;
+  windowStart: string;
+  now: string;
+  remainingPct: number;
+  usedPct: number;
+  localUsd: number;
+  impliedPoolUsd: number | null;
+  byModel: Array<{
+    model: string;
+    label: string;
+    color: string;
+    usd: number;
+    shareOfUsedPct: number;
+    shareOfPoolPct: number;
+    turns: number;
+  }>;
+  bySession: Array<{
+    conversationId: string;
+    title: string;
+    projectName: string;
+    usd: number;
+    shareOfUsedPct: number;
+    shareOfPoolPct: number;
+    turns: number;
+  }>;
+}
+
+export interface ModelsCatalogResponse {
+  entries: ModelCatalogEntry[];
+  observedModels: Array<{
+    id: string;
+    turns: number;
+    resolved: ModelInfo;
+  }>;
+  overrides: Record<string, ModelOverridePatch>;
+  lastSyncedAt: string | null;
+  serverWritable: boolean;
+  syncError: string | null;
+}
+
+export interface UsageSnapshotResponse {
+  cliSyncEnabled: boolean;
+  snapshotPathConfigured: boolean;
+  raw: unknown | null;
+  fetchedAt: string | null;
 }
 
 export interface SearchHit {
@@ -367,11 +543,20 @@ export interface SearchResponse {
   hits: SearchHit[];
 }
 
+export type RemoteControlTransport = 'webrtc' | 'webchannel' | 'idle' | 'unknown';
+
 export interface RemoteControlLogEvent {
   timestamp: string;
   level: string;
-  kind: 'webrtc' | 'webchannel' | 'mesh' | 'quota' | 'error' | 'info';
+  kind: 'webrtc' | 'webchannel' | 'mesh' | 'quota' | 'timeout' | 'error' | 'info';
   message: string;
+}
+
+export interface EnvironmentWarning {
+  kind: string;
+  label: string;
+  detail: string;
+  timestamp: string;
 }
 
 export interface ProjectInfo {
@@ -385,12 +570,18 @@ export interface McpServerInfo {
   name: string;
   toolCount: number;
   tools: string[];
+  status: 'active' | 'cached_only';
+  scope: 'global' | 'workspace' | 'plugin' | 'cache_only';
+  sourcePath: string | null;
+  transportSummary: string | null;
+  cacheMtime: string | null;
 }
 
 export interface CrashFileInfo {
   name: string;
   sizeBytes: number;
   mtime: string;
+  isEmptySink: boolean;
 }
 
 export interface SystemHealthResponse {
@@ -407,15 +598,20 @@ export interface SystemHealthResponse {
   updater: {
     success: boolean | null;
     message: string | null;
+    updatedAt: string | null;
+    appliedByRestart: boolean;
   };
   presenceCount: number;
   crashes: CrashFileInfo[];
   remoteControl: {
-    transport: 'webrtc' | 'webchannel' | 'unknown';
+    transport: RemoteControlTransport;
     activeMeshSessions: number;
+    activeLogFile: string | null;
     lastEventAt: string | null;
     recentEvents: RemoteControlLogEvent[];
     quotaErrors: RemoteControlLogEvent[];
+    streamTimeouts: RemoteControlLogEvent[];
+    environmentWarnings: EnvironmentWarning[];
     rawTail: string[];
   };
   projects: ProjectInfo[];
@@ -426,8 +622,12 @@ export interface SystemHealthResponse {
     queuedMessages: string | null;
     trustedWorkspaces: string[];
     enabledPlugins: string[];
+    configPaths: string[];
   };
   mcpServers: McpServerInfo[];
+  mcpMeta: {
+    unmountedWorkspaces: string[];
+  };
   collector: {
     geminiDirReadable: boolean;
     conversationsIndexed: number;
@@ -442,7 +642,7 @@ export interface SystemHealthResponse {
 
 export interface PulseAlert {
   id: string;
-  kind: 'quota' | 'crash' | 'stuck' | 'update' | 'webchannel' | 'error';
+  kind: 'quota' | 'crash' | 'stuck' | 'stalled' | 'loop' | 'update' | 'webchannel' | 'error';
   severity: 'high' | 'med' | 'low';
   title: string;
   detail: string;
@@ -451,8 +651,9 @@ export interface PulseAlert {
 
 export interface PulseResponse {
   generatedAt: string;
+  range: PulseRange;
   daemon: SystemHealthResponse['daemon'];
-  transport: SystemHealthResponse['remoteControl']['transport'];
+  transport: RemoteControlTransport;
   activeMeshSessions: number;
   counts: {
     totalConversations: number;
@@ -462,8 +663,10 @@ export interface PulseResponse {
     swarms: number;
     activeSwarms: number;
   };
-  window5h: UsageAnalyticsResponse['kpis'];
-  window24h: UsageAnalyticsResponse['kpis'];
+  window5h: UsageAnalyticsKpis;
+  velocity5h: RollOffEstimate;
+  window24h: UsageAnalyticsKpis;
+  windowRange: UsageAnalyticsKpis;
   alerts: PulseAlert[];
   activeSessions: ConversationSummary[];
   hotSessions: ConversationSummary[];

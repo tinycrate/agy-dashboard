@@ -17,7 +17,7 @@ import { ContextGauge } from '../components/ContextGauge';
 import { LightboxDialog } from '../components/LightboxDialog';
 import { ModelBadge } from '../components/ModelBadge';
 import { StatusDot } from '../components/StatusDot';
-import { apiFetch } from '../lib/api';
+import { apiFetchSWR, getCached } from '../lib/api';
 import { formatRelativeTime, formatShortDateTime } from '../lib/format';
 
 interface SwarmsPageProps {
@@ -30,76 +30,143 @@ export function SwarmsPage({ streamVersion }: SwarmsPageProps) {
   const { id: routeId } = useParams();
   const navigate = useNavigate();
 
-  const [swarms, setSwarms] = useState<SwarmSummary[]>([]);
-  const [detail, setDetail] = useState<SwarmDetail | null>(null);
+  const listEndpoint = '/api/swarms';
+  const [swarms, setSwarms] = useState<SwarmSummary[]>(
+    () => getCached<{ swarms: SwarmSummary[] }>(listEndpoint)?.swarms ?? [],
+  );
+  const [hasLoadedList, setHasLoadedList] = useState(() => Boolean(getCached(listEndpoint)));
+
+  const activeId = routeId || swarms[0]?.id;
+  const detailEndpoint = activeId ? `/api/swarms/${activeId}` : null;
+  const [detail, setDetail] = useState<SwarmDetail | null>(() =>
+    detailEndpoint ? getCached<SwarmDetail>(detailEndpoint) : null,
+  );
+
   const [board, setBoard] = useState<SwarmBoardResponse | null>(null);
   const [tab, setTab] = useState<SwarmTab>('overview');
   const [channel, setChannel] = useState('all');
   const [agentFilter, setAgentFilter] = useState('');
   const [boardQuery, setBoardQuery] = useState('');
+  const [hoveredNode, setHoveredNode] = useState<string | null>(null);
   const [lightbox, setLightbox] = useState<{ src: string; caption: string } | null>(null);
 
   useEffect(() => {
-    const ctrl = new AbortController();
-    apiFetch<{ swarms: SwarmSummary[] }>('/api/swarms', ctrl.signal)
+    let active = true;
+    apiFetchSWR<{ swarms: SwarmSummary[] }>(listEndpoint, streamVersion)
       .then((res) => {
+        if (!active) return;
         setSwarms(res.swarms);
+        setHasLoadedList(true);
         if (!routeId && res.swarms[0]) {
           navigate(`/swarms/${res.swarms[0].id}`, { replace: true });
         }
       })
-      .catch(() => {});
-    return () => ctrl.abort();
+      .catch(() => {
+        if (active) setHasLoadedList(true);
+      });
+    return () => {
+      active = false;
+    };
   }, [streamVersion, routeId, navigate]);
 
-  const activeId = routeId || swarms[0]?.id;
-
   useEffect(() => {
-    if (!activeId) return;
-    const ctrl = new AbortController();
-    apiFetch<SwarmDetail>(`/api/swarms/${activeId}`, ctrl.signal)
-      .then(setDetail)
-      .catch(() => setDetail(null));
-    return () => ctrl.abort();
-  }, [activeId, streamVersion]);
+    if (!activeId || !detailEndpoint) return;
+    const cached = getCached<SwarmDetail>(detailEndpoint);
+    if (cached) setDetail(cached);
+    let active = true;
+    apiFetchSWR<SwarmDetail>(detailEndpoint, streamVersion)
+      .then((res) => {
+        if (active) setDetail(res);
+      })
+      .catch(() => {
+        if (active && !cached) setDetail(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [activeId, detailEndpoint, streamVersion]);
 
   useEffect(() => {
     if (!activeId || tab !== 'board') return;
-    const ctrl = new AbortController();
     const params = new URLSearchParams({ limit: '200' });
     if (channel !== 'all') params.set('channel', channel);
     if (agentFilter) params.set('agent', agentFilter);
     if (boardQuery.trim()) params.set('q', boardQuery.trim());
-    apiFetch<SwarmBoardResponse>(`/api/swarms/${activeId}/board?${params.toString()}`, ctrl.signal)
-      .then(setBoard)
+    const boardEndpoint = `/api/swarms/${activeId}/board?${params.toString()}`;
+    const cached = getCached<SwarmBoardResponse>(boardEndpoint);
+    if (cached) setBoard(cached);
+    let active = true;
+    apiFetchSWR<SwarmBoardResponse>(boardEndpoint, streamVersion)
+      .then((res) => {
+        if (active) setBoard(res);
+      })
       .catch(() => {});
-    return () => ctrl.abort();
+    return () => {
+      active = false;
+    };
   }, [activeId, tab, channel, agentFilter, boardQuery, streamVersion]);
 
+  // Bug #9 fix: Dynamic viewBox/radius, trimmed edge endpoints (visible arrowheads on circle perimeter), outward radial labels
   const graphLayout = useMemo(() => {
-    if (!detail) return { nodes: [], edges: [] };
-    const names = detail.members.map((m) => m.name);
-    const cx = 320;
-    const cy = 220;
-    const r = Math.min(170, 95 + names.length * 7);
-    const pos = new Map<string, { x: number; y: number }>();
-    const nodes = names.map((name, i) => {
-      const angle = (i / Math.max(1, names.length)) * Math.PI * 2 - Math.PI / 2;
-      const x = cx + Math.cos(angle) * r;
-      const y = cy + Math.sin(angle) * r;
-      pos.set(name.toLowerCase(), { x, y });
-      return { name, x, y, member: detail.members[i]! };
+    if (!detail) return { width: 640, height: 480, nodeR: 16, nodes: [], edges: [] };
+    const count = detail.members.length;
+    const nodeR = count > 14 ? 13 : 16;
+    const r = Math.min(240, Math.max(115, 85 + count * 9));
+    const padX = 145;
+    const padY = 95;
+    const cx = r + padX;
+    const cy = r + padY;
+    const width = (r + padX) * 2;
+    const height = (r + padY) * 2;
+
+    const pos = new Map<string, { x: number; y: number; angle: number }>();
+    const nodes = detail.members.map((member, i) => {
+      const angle = (i / Math.max(1, count)) * Math.PI * 2 - Math.PI / 2;
+      const cos = Math.cos(angle);
+      const sin = Math.sin(angle);
+      const x = cx + cos * r;
+      const y = cy + sin * r;
+      const lx = cx + cos * (r + nodeR + 12);
+      const ly = cy + sin * (r + nodeR + 12);
+      const textAnchor: 'start' | 'end' | 'middle' =
+        Math.abs(cos) < 0.2 ? 'middle' : cos > 0 ? 'start' : 'end';
+      pos.set(member.name.toLowerCase(), { x, y, angle });
+      return { name: member.name, x, y, lx, ly, textAnchor, member };
     });
+
     const edges = detail.mentionEdges
       .map((e) => {
         const a = pos.get(e.from.toLowerCase());
         const b = pos.get(e.to.toLowerCase());
         if (!a || !b) return null;
-        return { ...e, x1: a.x, y1: a.y, x2: b.x, y2: b.y };
+        const dx = b.x - a.x;
+        const dy = b.y - a.y;
+        const dist = Math.hypot(dx, dy);
+        if (dist < nodeR * 2 + 8) return null;
+        const ux = dx / dist;
+        const uy = dy / dist;
+        // Trim start & end cleanly to circle perimeter so markerEnd arrowhead sits outside the node
+        const x1 = a.x + ux * (nodeR + 3);
+        const y1 = a.y + uy * (nodeR + 3);
+        const x2 = b.x - ux * (nodeR + 9);
+        const y2 = b.y - uy * (nodeR + 9);
+        const mx = (x1 + x2) / 2;
+        const my = (y1 + y2) / 2;
+        return { ...e, x1, y1, x2, y2, mx, my };
       })
       .filter((x): x is NonNullable<typeof x> => Boolean(x));
-    return { nodes, edges };
+
+    return { width, height, nodeR, nodes, edges };
   }, [detail]);
+
+  if (!hasLoadedList && swarms.length === 0) {
+    return (
+      <div className="p-6 max-w-6xl mx-auto space-y-4">
+        <div className="h-20 rounded-xl animate-pulse" style={{ background: 'var(--agy-card)' }} />
+        <div className="h-64 rounded-xl animate-pulse" style={{ background: 'var(--agy-card)' }} />
+      </div>
+    );
+  }
 
   if (swarms.length === 0) {
     return (
@@ -143,29 +210,36 @@ export function SwarmsPage({ streamVersion }: SwarmsPageProps) {
 
       {detail && (
         <>
-          {/* System Attention Strip */}
+          {/* System Attention Strip (Bug #11: non-interactive span if conversationId empty) */}
           {detail.systemAttention.length > 0 && (
             <div className="space-y-1.5">
-              {detail.systemAttention.map((al) => (
-                <Link
-                  key={al.id}
-                  to={al.conversationId ? `/sessions/${al.conversationId}` : '#'}
-                  className="flex items-center gap-2.5 px-3.5 py-2 rounded-xl border text-[12.5px]"
-                  style={{
-                    background: al.severity === 'high' ? 'var(--agy-error-soft)' : 'var(--agy-warning-soft)',
-                    borderColor: 'var(--agy-border)',
-                  }}
-                >
-                  <AlertTriangle className="w-4 h-4 shrink-0" style={{ color: al.severity === 'high' ? 'var(--agy-error)' : 'var(--agy-warning)' }} />
-                  <span className="font-medium">{al.title}:</span>
-                  <span className="truncate" style={{ color: 'var(--agy-fg-muted)' }}>{al.detail}</span>
-                </Link>
-              ))}
+              {detail.systemAttention.map((al) => {
+                const inner = (
+                  <>
+                    <AlertTriangle className="w-4 h-4 shrink-0" style={{ color: al.severity === 'high' ? 'var(--agy-error)' : 'var(--agy-warning)' }} />
+                    <span className="font-medium">{al.title}:</span>
+                    <span className="truncate" style={{ color: 'var(--agy-fg-muted)' }}>{al.detail}</span>
+                  </>
+                );
+                const style = {
+                  background: al.severity === 'high' ? 'var(--agy-error-soft)' : 'var(--agy-warning-soft)',
+                  borderColor: 'var(--agy-border)',
+                };
+                return al.conversationId ? (
+                  <Link key={al.id} to={`/sessions/${al.conversationId}`} className="flex items-center gap-2.5 px-3.5 py-2 rounded-xl border text-[12.5px]" style={style}>
+                    {inner}
+                  </Link>
+                ) : (
+                  <div key={al.id} className="flex items-center gap-2.5 px-3.5 py-2 rounded-xl border text-[12.5px]" style={style}>
+                    {inner}
+                  </div>
+                );
+              })}
             </div>
           )}
 
           {/* Sub-tabs */}
-          <div className="flex items-center gap-1 overflow-x-auto border-b pb-1" style={{ borderColor: 'var(--agy-border)' }}>
+          <div role="tablist" aria-label="Swarm sections" className="border-b pb-0.5" style={{ borderColor: 'var(--agy-border)' }}>
             {([
               ['overview', 'Overview', Layers],
               ['roster', `Roster (${detail.memberCount})`, Users],
@@ -178,10 +252,11 @@ export function SwarmsPage({ streamVersion }: SwarmsPageProps) {
                 <button
                   key={key}
                   type="button"
+                  role="tab"
+                  aria-selected={active}
                   onClick={() => setTab(key)}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12.5px] font-medium whitespace-nowrap cursor-pointer"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-t-lg text-[12.5px] font-medium whitespace-nowrap cursor-pointer"
                   style={{
-                    background: active ? 'var(--agy-primary-soft)' : 'transparent',
                     color: active ? 'var(--agy-primary)' : 'var(--agy-fg-muted)',
                   }}
                 >
@@ -229,18 +304,33 @@ export function SwarmsPage({ streamVersion }: SwarmsPageProps) {
                       <div className="flex flex-wrap gap-1.5 pt-1">
                         {th.tasks.map((tName) => {
                           const mem = detail.members.find((m) => m.name === tName);
-                          return (
-                            <Link
-                              key={tName}
-                              to={mem?.conversationId ? `/sessions/${mem.conversationId}` : '#'}
-                              className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md border text-[11.5px]"
-                              style={{ background: 'var(--agy-bg)', borderColor: 'var(--agy-border)' }}
-                              title={detail.plan?.tasks[tName]}
-                            >
+                          const pillContent = (
+                            <>
                               <StatusDot status={mem?.state ?? 'waiting'} />
                               <span className="font-mono">@{tName}</span>
                               {mem?.model && <ModelBadge model={mem.model} />}
+                            </>
+                          );
+                          const pillStyle = { background: 'var(--agy-bg)', borderColor: 'var(--agy-border)' };
+                          return mem?.conversationId ? (
+                            <Link
+                              key={tName}
+                              to={`/sessions/${mem.conversationId}`}
+                              className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md border text-[11.5px] hover:opacity-90"
+                              style={pillStyle}
+                              title={detail.plan?.tasks[tName]}
+                            >
+                              {pillContent}
                             </Link>
+                          ) : (
+                            <span
+                              key={tName}
+                              className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md border text-[11.5px]"
+                              style={pillStyle}
+                              title={detail.plan?.tasks[tName]}
+                            >
+                              {pillContent}
+                            </span>
                           );
                         })}
                       </div>
@@ -269,13 +359,17 @@ export function SwarmsPage({ streamVersion }: SwarmsPageProps) {
                   {detail.members.map((m) => (
                     <tr key={m.name} className="text-[12.5px]">
                       <td className="py-2.5 px-3">
-                        <Link
-                          to={m.conversationId ? `/sessions/${m.conversationId}` : '#'}
-                          className="font-mono font-medium hover:underline"
-                          style={{ color: 'var(--agy-primary)' }}
-                        >
-                          @{m.name}
-                        </Link>
+                        {m.conversationId ? (
+                          <Link
+                            to={`/sessions/${m.conversationId}`}
+                            className="font-mono font-medium hover:underline"
+                            style={{ color: 'var(--agy-primary)' }}
+                          >
+                            @{m.name}
+                          </Link>
+                        ) : (
+                          <span className="font-mono font-medium" style={{ color: 'var(--agy-fg-2)' }}>@{m.name}</span>
+                        )}
                         <div className="text-[11px]" style={{ color: 'var(--agy-fg-faint)' }}>
                           {m.role} · {m.wakeMode}
                         </div>
@@ -369,42 +463,58 @@ export function SwarmsPage({ streamVersion }: SwarmsPageProps) {
             </div>
           )}
 
-          {/* Mention Graph */}
+          {/* Mention Graph (Bug #9 fix) */}
           {tab === 'graph' && (
-            <div className="p-4 rounded-xl border" style={{ background: 'var(--agy-card)' }}>
+            <div className="p-4 rounded-xl border space-y-2" style={{ background: 'var(--agy-card)' }}>
+              <div className="flex items-center justify-between text-[11.5px]" style={{ color: 'var(--agy-fg-faint)' }}>
+                <span>Hover a node to highlight connected mentions · click a node to open its session</span>
+                {hoveredNode && <span className="font-mono" style={{ color: 'var(--agy-primary)' }}>@{hoveredNode}</span>}
+              </div>
               {graphLayout.nodes.length === 0 ? (
                 <div className="py-12 text-center text-[13px]" style={{ color: 'var(--agy-fg-faint)' }}>No members to graph.</div>
               ) : (
-                <svg viewBox="0 0 640 440" className="w-full max-w-3xl mx-auto block" role="img" aria-label="Swarm mention interaction graph">
+                <svg
+                  viewBox={`0 0 ${graphLayout.width} ${graphLayout.height}`}
+                  className="w-full max-w-4xl mx-auto block"
+                  role="img"
+                  aria-label="Swarm mention interaction graph"
+                >
                   <defs>
-                    <marker id="arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
-                      <polygon points="0 0, 8 3, 0 6" fill="var(--agy-fg-faint)" />
+                    <marker id="swarm-arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+                      <polygon points="0 0, 8 3, 0 6" fill="var(--agy-fg-muted)" />
+                    </marker>
+                    <marker id="swarm-arrow-active" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+                      <polygon points="0 0, 8 3, 0 6" fill="var(--agy-primary)" />
                     </marker>
                   </defs>
                   {graphLayout.edges.map((e) => {
-                    const mx = (e.x1 + e.x2) / 2;
-                    const my = (e.y1 + e.y2) / 2;
                     const strokeW = Math.min(4, 1 + Math.log2(e.count + 1));
+                    const isConnected =
+                      hoveredNode !== null &&
+                      (e.from.toLowerCase() === hoveredNode.toLowerCase() || e.to.toLowerCase() === hoveredNode.toLowerCase());
+                    const dimmed = hoveredNode !== null && !isConnected;
                     return (
-                      <g key={`${e.from}-${e.to}`}>
+                      <g key={`${e.from}-${e.to}`} opacity={dimmed ? 0.14 : isConnected ? 1 : 0.72}>
                         <line
                           x1={e.x1}
                           y1={e.y1}
                           x2={e.x2}
                           y2={e.y2}
-                          stroke="var(--agy-border-strong)"
-                          strokeWidth={strokeW}
-                          markerEnd="url(#arrow)"
+                          stroke={isConnected ? 'var(--agy-primary)' : 'var(--agy-border-strong)'}
+                          strokeWidth={isConnected ? strokeW + 0.6 : strokeW}
+                          markerEnd={isConnected ? 'url(#swarm-arrow-active)' : 'url(#swarm-arrow)'}
                         />
-                        <text
-                          x={mx}
-                          y={my - 4}
-                          textAnchor="middle"
-                          fontSize="10"
-                          fill="var(--agy-fg-muted)"
-                        >
-                          {e.count}
-                        </text>
+                        {(!hoveredNode || isConnected) && (
+                          <text
+                            x={e.mx}
+                            y={e.my - 3}
+                            textAnchor="middle"
+                            fontSize="10"
+                            fill={isConnected ? 'var(--agy-fg)' : 'var(--agy-fg-faint)'}
+                          >
+                            {e.count}
+                          </text>
+                        )}
                       </g>
                     );
                   })}
@@ -417,20 +527,39 @@ export function SwarmsPage({ streamVersion }: SwarmsPageProps) {
                           : n.member.state === 'waiting' || n.member.state === 'stuck'
                             ? 'var(--agy-warning)'
                             : 'var(--agy-fg-faint)';
-                    return (
-                      <g key={n.name}>
-                        <circle cx={n.x} cy={n.y} r="18" fill="var(--agy-elevated)" stroke={fill} strokeWidth="2.5" />
+                    const isActive = hoveredNode === n.name;
+                    const inner = (
+                      <g
+                        onMouseEnter={() => setHoveredNode(n.name)}
+                        onMouseLeave={() => setHoveredNode(null)}
+                        style={{ cursor: n.member.conversationId ? 'pointer' : 'default' }}
+                      >
+                        <circle
+                          cx={n.x}
+                          cy={n.y}
+                          r={graphLayout.nodeR}
+                          fill={isActive ? 'var(--agy-primary-soft)' : 'var(--agy-elevated)'}
+                          stroke={isActive ? 'var(--agy-primary)' : fill}
+                          strokeWidth={isActive ? 3 : 2.5}
+                        />
                         <text
-                          x={n.x}
-                          y={n.y + 32}
-                          textAnchor="middle"
+                          x={n.lx}
+                          y={n.ly + 4}
+                          textAnchor={n.textAnchor}
                           fontSize="11.5"
                           fontFamily="var(--agy-mono)"
-                          fill="var(--agy-fg-2)"
+                          fill={isActive ? 'var(--agy-fg)' : 'var(--agy-fg-2)'}
                         >
                           @{n.name}
                         </text>
                       </g>
+                    );
+                    return n.member.conversationId ? (
+                      <g key={n.name} onClick={() => navigate(`/sessions/${n.member.conversationId}`)}>
+                        {inner}
+                      </g>
+                    ) : (
+                      <g key={n.name}>{inner}</g>
                     );
                   })}
                 </svg>

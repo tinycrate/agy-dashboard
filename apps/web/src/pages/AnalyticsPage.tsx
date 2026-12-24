@@ -1,5 +1,5 @@
 import type { AnalyticsWindow, UsageAnalyticsResponse, UsageBreakdownItem } from '@agy-dashboard/shared';
-import { AlertTriangle } from 'lucide-react';
+import { AlertTriangle, BarChart3, Calculator, Clock3, Coins } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
@@ -15,65 +15,142 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
+import { CacheHitPopover } from '../components/CacheHitPopover';
+import { CacheTtlTab } from '../components/CacheTtlTab';
+import {
+  BAR_CHART_CURSOR,
+  CHART_TOOLTIP_CONTENT_STYLE,
+  CHART_TOOLTIP_ITEM_STYLE,
+  CHART_TOOLTIP_LABEL_STYLE,
+} from '../components/ChartTooltip';
 import { ModelBadge } from '../components/ModelBadge';
-import { apiFetch } from '../lib/api';
-import { formatTokens } from '../lib/format';
+import { ModelsPricingTab } from '../components/ModelsPricingTab';
+import { QuotaCalculatorTab } from '../components/QuotaCalculatorTab';
+import { apiFetchSWR, getCached } from '../lib/api';
+import {
+  formatLocalBucketLabel,
+  formatRelativeTime,
+  formatShortDateTime,
+  formatTokens,
+  formatUsd,
+  hitRateColor,
+  hitRateSoftBg,
+} from '../lib/format';
+import { useModelCatalog } from '../lib/modelCatalog';
 
 interface AnalyticsPageProps {
   streamVersion: number;
 }
 
-type MetricKey = 'nonCachedAndOutput' | 'outputTokens' | 'totalTokens' | 'turns';
+type AnalyticsSubTab = 'usage' | 'cache_ttl' | 'quota_calc' | 'models';
+type MetricKey = 'nonCachedAndOutput' | 'estimatedUsd' | 'outputTokens' | 'totalTokens' | 'turns';
+
+const WINDOW_STORAGE_KEY = 'agy-analytics-window';
 
 const METRIC_LABELS: Record<MetricKey, string> = {
   nonCachedAndOutput: 'Non-Cached + Output',
+  estimatedUsd: 'Est. USD ($)',
   outputTokens: 'Output Only',
   totalTokens: 'Total Tokens',
   turns: 'Turns',
 };
 
+function readInitialWindow(): AnalyticsWindow {
+  try {
+    const saved = localStorage.getItem(WINDOW_STORAGE_KEY);
+    if (saved === '5h' || saved === '24h' || saved === '7d' || saved === 'all') return saved;
+  } catch {
+    // ignore
+  }
+  return '24h';
+}
+
 function valueOf(item: UsageBreakdownItem, metric: MetricKey): number {
   return item[metric];
 }
 
+// Bug #11 fix: Format turns as integer, USD as currency, tokens via formatTokens
+function formatMetric(val: number, metric: MetricKey): string {
+  if (metric === 'turns') return Math.round(val).toLocaleString();
+  if (metric === 'estimatedUsd') return formatUsd(val);
+  return formatTokens(val);
+}
+
 export function AnalyticsPage({ streamVersion }: AnalyticsPageProps) {
-  const [windowKey, setWindowKey] = useState<AnalyticsWindow>('24h');
+  const { version: catalogVersion } = useModelCatalog();
+  const [subTab, setSubTab] = useState<AnalyticsSubTab>('usage');
+  const [windowKey, setWindowKey] = useState<AnalyticsWindow>(readInitialWindow);
   const [metric, setMetric] = useState<MetricKey>('nonCachedAndOutput');
-  const [data, setData] = useState<UsageAnalyticsResponse | null>(null);
+
+  const tzOffsetMin = useMemo(() => new Date().getTimezoneOffset(), []);
+  const endpoint = `/api/analytics?window=${windowKey}&tzOffsetMin=${tzOffsetMin}`;
+  const [data, setData] = useState<UsageAnalyticsResponse | null>(() => getCached<UsageAnalyticsResponse>(endpoint));
 
   useEffect(() => {
-    const ctrl = new AbortController();
-    apiFetch<UsageAnalyticsResponse>(`/api/analytics?window=${windowKey}`, ctrl.signal)
-      .then(setData)
+    const cached = getCached<UsageAnalyticsResponse>(endpoint);
+    if (cached) setData(cached);
+    let active = true;
+    apiFetchSWR<UsageAnalyticsResponse>(endpoint, streamVersion + catalogVersion)
+      .then((res) => {
+        if (active) setData(res);
+      })
       .catch(() => {});
-    return () => ctrl.abort();
-  }, [windowKey, streamVersion]);
+    return () => {
+      active = false;
+    };
+  }, [endpoint, streamVersion, catalogVersion]);
+
+  const changeWindow = (next: AnalyticsWindow) => {
+    setWindowKey(next);
+    try {
+      localStorage.setItem(WINDOW_STORAGE_KEY, next);
+    } catch {
+      // ignore
+    }
+  };
 
   const modelTotal = useMemo(() => {
     if (!data) return 0;
     return data.byModel.reduce((acc, m) => acc + valueOf(m, metric), 0);
   }, [data, metric]);
 
+  const hourly = windowKey === '5h' || windowKey === '24h';
+
   const chartData = useMemo(() => {
     if (!data) return [];
     return data.timelineBuckets.map((b) => ({
-      label: b.label,
+      label: formatLocalBucketLabel(b.bucketKey, hourly),
       quotaHits: b.quotaHits,
       totalOutput: b.totalOutput,
       totalTokens: b.totalTokens,
+      totalUsd: b.totalUsd,
       turns: b.turns,
-      ...b.byFamily,
+      ...(metric === 'estimatedUsd' ? b.byFamilyUsd : b.byFamily),
     }));
-  }, [data]);
+  }, [data, hourly, metric]);
 
   const quotaMarkerLabels = useMemo(() => {
-    return (data?.timelineBuckets ?? []).filter((b) => b.quotaHits > 0).map((b) => b.label);
-  }, [data]);
+    return (data?.timelineBuckets ?? [])
+      .filter((b) => b.quotaHits > 0)
+      .map((b) => formatLocalBucketLabel(b.bucketKey, hourly));
+  }, [data, hourly]);
 
   const originTotal = useMemo(() => {
     if (!data) return 0;
     return data.byOrigin.reduce((acc, o) => acc + valueOf(o, metric), 0);
   }, [data, metric]);
+
+  const cacheHitItems = useMemo(() => {
+    return (data?.byModel ?? []).map((m) => ({
+      model: m.key,
+      label: m.label,
+      color: m.color,
+      turns: m.turns,
+      inputTokens: m.inputTokens,
+      cacheReadTokens: m.cacheReadTokens,
+      cacheHitPct: m.cacheHitPct,
+    }));
+  }, [data]);
 
   return (
     <div className="p-4 md:p-6 max-w-6xl mx-auto space-y-5">
@@ -82,44 +159,83 @@ export function AnalyticsPage({ streamVersion }: AnalyticsPageProps) {
         <div>
           <h1 className="text-[20px] font-semibold tracking-tight">Subscription Usage Analytics</h1>
           <p className="text-[12.5px]" style={{ color: 'var(--agy-fg-muted)' }}>
-            Track where your 5-hour & weekly quota went across models, projects, subagents, and swarms.
+            Track quota burn, cache retention TTL, API-equivalent USD, and model pricing.
           </p>
         </div>
 
-        <div className="flex items-center gap-2 flex-wrap">
-          <div className="inline-flex p-0.5 rounded-lg border" style={{ background: 'var(--agy-card)', borderColor: 'var(--agy-border)' }}>
-            {(['5h', '24h', '7d', 'all'] as const).map((w) => (
-              <button
-                key={w}
-                type="button"
-                onClick={() => setWindowKey(w)}
-                className="px-3 py-1 rounded-md text-[12px] font-medium cursor-pointer uppercase"
-                style={{
-                  background: windowKey === w ? 'var(--agy-primary-soft)' : 'transparent',
-                  color: windowKey === w ? 'var(--agy-primary)' : 'var(--agy-fg-muted)',
-                }}
-              >
-                {w}
-              </button>
-            ))}
-          </div>
+        {(subTab === 'usage' || subTab === 'cache_ttl') && (
+          <div className="flex items-center gap-2 flex-wrap">
+            <div className="inline-flex p-0.5 rounded-lg border" style={{ background: 'var(--agy-card)', borderColor: 'var(--agy-border)' }}>
+              {(['5h', '24h', '7d', 'all'] as const).map((w) => (
+                <button
+                  key={w}
+                  type="button"
+                  onClick={() => changeWindow(w)}
+                  className="px-3 py-1 rounded-md text-[12px] font-medium cursor-pointer uppercase"
+                  style={{
+                    background: windowKey === w ? 'var(--agy-primary-soft)' : 'transparent',
+                    color: windowKey === w ? 'var(--agy-primary)' : 'var(--agy-fg-muted)',
+                  }}
+                >
+                  {w}
+                </button>
+              ))}
+            </div>
 
-          <select
-            value={metric}
-            onChange={(e) => setMetric(e.target.value as MetricKey)}
-            className="px-2.5 py-1.5 rounded-lg border text-[12px]"
-            style={{ background: 'var(--agy-card)', borderColor: 'var(--agy-border)', color: 'var(--agy-fg)' }}
-          >
-            {(Object.keys(METRIC_LABELS) as MetricKey[]).map((k) => (
-              <option key={k} value={k}>{METRIC_LABELS[k]}</option>
-            ))}
-          </select>
-        </div>
+            {subTab === 'usage' && (
+              <select
+                value={metric}
+                onChange={(e) => setMetric(e.target.value as MetricKey)}
+                className="px-2.5 py-1.5 rounded-lg border text-[12px]"
+                style={{ background: 'var(--agy-card)', borderColor: 'var(--agy-border)', color: 'var(--agy-fg)' }}
+              >
+                {(Object.keys(METRIC_LABELS) as MetricKey[]).map((k) => (
+                  <option key={k} value={k}>{METRIC_LABELS[k]}</option>
+                ))}
+              </select>
+            )}
+          </div>
+        )}
       </div>
 
-      {!data ? (
+      {/* Accessible Sub-Tabs (FR #11: keeps Shell 5-item nav bar intact) */}
+      <div role="tablist" aria-label="Analytics sections" className="border-b pb-0.5" style={{ borderColor: 'var(--agy-border)' }}>
+        {([
+          ['usage', 'Usage', BarChart3],
+          ['cache_ttl', 'Cache TTL', Clock3],
+          ['quota_calc', 'Quota Calculator', Calculator],
+          ['models', 'Models & Pricing', Coins],
+        ] as const).map(([key, label, Icon]) => {
+          const active = subTab === key;
+          return (
+            <button
+              key={key}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              onClick={() => setSubTab(key)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-t-lg text-[12.5px] font-medium whitespace-nowrap cursor-pointer"
+              style={{
+                color: active ? 'var(--agy-primary)' : 'var(--agy-fg-muted)',
+              }}
+            >
+              <Icon className="w-3.5 h-3.5" />
+              <span>{label}</span>
+            </button>
+          );
+        })}
+      </div>
+
+      {subTab === 'quota_calc' && <QuotaCalculatorTab />}
+      {subTab === 'models' && <ModelsPricingTab />}
+
+      {(subTab === 'usage' || subTab === 'cache_ttl') && !data && (
         <div className="h-64 rounded-xl animate-pulse" style={{ background: 'var(--agy-card)' }} />
-      ) : (
+      )}
+
+      {subTab === 'cache_ttl' && data && <CacheTtlTab insights={data.cacheTtl} />}
+
+      {subTab === 'usage' && data && (
         <>
           {/* KPI Strip */}
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
@@ -130,22 +246,35 @@ export function AnalyticsPage({ streamVersion }: AnalyticsPageProps) {
                 Total tokens: {formatTokens(data.kpis.totalTokens)}
               </div>
             </div>
+
             <div className="p-3.5 rounded-xl border" style={{ background: 'var(--agy-card)' }}>
               <div className="text-[12px]" style={{ color: 'var(--agy-fg-muted)' }}>Non-Cached + Output</div>
-              <div className="text-[24px] font-semibold tabular-nums mt-0.5">{formatTokens(data.kpis.nonCachedAndOutput)}</div>
+              <div className="flex items-baseline gap-2 flex-wrap mt-0.5">
+                <span className="text-[24px] font-semibold tabular-nums">{formatTokens(data.kpis.nonCachedAndOutput)}</span>
+                <span className="text-[12px] font-medium tabular-nums" style={{ color: 'var(--agy-fg-muted)' }}>
+                  {formatUsd(data.kpis.estimatedUsd)}
+                </span>
+              </div>
               <div className="text-[11px] tabular-nums mt-0.5" style={{ color: 'var(--agy-fg-faint)' }}>
-                In {formatTokens(data.kpis.inputTokens)} · Out {formatTokens(data.kpis.outputTokens)}
+                Gemini {formatUsd(data.kpis.usdByPool.gemini)} · 3P {formatUsd(data.kpis.usdByPool['3p'])}
               </div>
             </div>
+
+            {/* FR #5: Interactive KV Cache Hit Rate KPI card popover */}
             <div className="p-3.5 rounded-xl border" style={{ background: 'var(--agy-card)' }}>
               <div className="text-[12px]" style={{ color: 'var(--agy-fg-muted)' }}>KV Cache Hit Rate</div>
-              <div className="text-[24px] font-semibold tabular-nums mt-0.5" style={{ color: 'var(--agy-success)' }}>
-                {data.kpis.cacheHitPct.toFixed(1)}%
+              <div className="mt-0.5">
+                <CacheHitPopover items={cacheHitItems} title="Per-Model Hit Rate (window)">
+                  <span className="text-[24px] font-semibold tabular-nums" style={{ color: hitRateColor(data.kpis.cacheHitPct) }}>
+                    {data.kpis.cacheHitPct.toFixed(1)}%
+                  </span>
+                </CacheHitPopover>
               </div>
               <div className="text-[11px] tabular-nums mt-0.5" style={{ color: 'var(--agy-fg-faint)' }}>
-                {formatTokens(data.kpis.cacheReadTokens)} cached read
+                {formatTokens(data.kpis.cacheReadTokens)} cached · tap/hover for models
               </div>
             </div>
+
             <div className="p-3.5 rounded-xl border" style={{ background: 'var(--agy-card)' }}>
               <div className="text-[12px]" style={{ color: 'var(--agy-fg-muted)' }}>Compactions / 429s</div>
               <div
@@ -155,10 +284,27 @@ export function AnalyticsPage({ streamVersion }: AnalyticsPageProps) {
                 {data.kpis.compactions} / {data.kpis.quotaHits}
               </div>
               <div className="text-[11px] mt-0.5" style={{ color: 'var(--agy-fg-faint)' }}>
-                CHECKPOINT & quota hits
+                CHECKPOINT &amp; quota hits
               </div>
             </div>
           </div>
+
+          {/* FR #7: 15m Velocity & 5h Rolling Roll-Off Banner */}
+          {(windowKey === '5h' || windowKey === '24h') && data.velocity && (
+            <div className="px-4 py-2.5 rounded-xl border flex flex-wrap items-center justify-between gap-2 text-[12px]" style={{ background: 'var(--agy-card)' }}>
+              <span className="tabular-nums" style={{ color: 'var(--agy-fg-2)' }}>
+                <strong>15m burn velocity:</strong> {formatTokens(data.velocity.burnVelocity15mPerMin)}/min ({formatUsd(data.velocity.burnVelocity15mUsdPerHr)}/hr)
+              </span>
+              {data.velocity.nextDropAt ? (
+                <span className="tabular-nums" style={{ color: 'var(--agy-fg-muted)' }}>
+                  Next 5h chunk (~{formatTokens(data.velocity.tokensReleasing)} · {formatUsd(data.velocity.usdReleasing)}) rolls off{' '}
+                  <strong>{formatRelativeTime(data.velocity.nextDropAt)}</strong> ({formatShortDateTime(data.velocity.nextDropAt)})
+                </span>
+              ) : (
+                <span style={{ color: 'var(--agy-fg-faint)' }}>No 5h rolling burn pending drop-off</span>
+              )}
+            </div>
+          )}
 
           {/* Origin Split Bar */}
           {originTotal > 0 && (
@@ -177,7 +323,7 @@ export function AnalyticsPage({ streamVersion }: AnalyticsPageProps) {
                     <div
                       key={o.key}
                       style={{ width: `${pct}%`, background: o.color }}
-                      title={`${o.label}: ${formatTokens(valueOf(o, metric))} (${pct.toFixed(1)}%)`}
+                      title={`${o.label}: ${formatMetric(valueOf(o, metric), metric)} (${pct.toFixed(1)}%)`}
                     />
                   );
                 })}
@@ -190,7 +336,7 @@ export function AnalyticsPage({ streamVersion }: AnalyticsPageProps) {
                       <span className="w-2.5 h-2.5 rounded-sm" style={{ background: o.color }} />
                       <span>{o.label}</span>
                       <span style={{ color: 'var(--agy-fg-muted)' }}>
-                        {formatTokens(valueOf(o, metric))} ({pct.toFixed(1)}%)
+                        {formatMetric(valueOf(o, metric), metric)} ({pct.toFixed(1)}%)
                       </span>
                     </span>
                   );
@@ -202,48 +348,59 @@ export function AnalyticsPage({ streamVersion }: AnalyticsPageProps) {
           {/* Breakdown Row: Model Donut + Project Bars */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
             <section className="p-4 rounded-xl border space-y-3" style={{ background: 'var(--agy-card)' }}>
-              <h2 className="text-[14px] font-semibold">By Model & Effort Tier</h2>
+              <h2 className="text-[14px] font-semibold">By Model &amp; Effort Tier</h2>
               {data.byModel.length === 0 ? (
                 <div className="py-12 text-center text-[13px]" style={{ color: 'var(--agy-fg-faint)' }}>No usage in this window.</div>
               ) : (
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 items-center">
-                  <div className="h-52">
+                <div className="grid grid-cols-1 sm:grid-cols-12 gap-4 items-center">
+                  <div className="h-52 sm:col-span-5">
                     <ResponsiveContainer width="100%" height="100%">
                       <PieChart>
                         <Pie
                           data={data.byModel.map((m) => ({ ...m, val: valueOf(m, metric) }))}
                           dataKey="val"
                           nameKey="label"
-                          innerRadius={52}
-                          outerRadius={80}
+                          innerRadius={48}
+                          outerRadius={76}
                           paddingAngle={2}
                           isAnimationActive={false}
                         >
                           {data.byModel.map((m) => <Cell key={m.key} fill={m.color} stroke="var(--agy-card)" strokeWidth={2} />)}
                         </Pie>
                         <Tooltip
-                          contentStyle={{
-                            background: 'var(--agy-elevated)',
-                            border: '1px solid var(--agy-border-strong)',
-                            borderRadius: 8,
-                            fontSize: 12,
-                            color: 'var(--agy-fg)',
-                          }}
-                          formatter={(val: number) => [formatTokens(val), METRIC_LABELS[metric]]}
+                          contentStyle={CHART_TOOLTIP_CONTENT_STYLE}
+                          itemStyle={CHART_TOOLTIP_ITEM_STYLE}
+                          labelStyle={CHART_TOOLTIP_LABEL_STYLE}
+                          formatter={(val: number) => [formatMetric(val, metric), METRIC_LABELS[metric]]}
                         />
                       </PieChart>
                     </ResponsiveContainer>
                   </div>
-                  <div className="space-y-1.5 max-h-56 overflow-y-auto pr-1">
+                  <div className="sm:col-span-7 space-y-2 max-h-60 overflow-y-auto pr-1">
                     {data.byModel.map((m) => {
                       const val = valueOf(m, metric);
                       const pct = modelTotal > 0 ? (val / modelTotal) * 100 : 0;
                       return (
-                        <div key={m.key} className="flex items-center justify-between gap-2 text-[12px]">
-                          <ModelBadge model={m.key} />
-                          <span className="tabular-nums shrink-0" style={{ color: 'var(--agy-fg-2)' }}>
-                            {formatTokens(val)} <span style={{ color: 'var(--agy-fg-faint)' }}>({pct.toFixed(0)}%)</span>
-                          </span>
+                        <div key={m.key} className="space-y-0.5 text-[11.5px]">
+                          <div className="flex items-center justify-between gap-2">
+                            <ModelBadge model={m.key} />
+                            <div className="flex items-center gap-1.5 shrink-0 tabular-nums">
+                              <span
+                                className="px-1.5 py-0.5 rounded text-[10px] font-semibold"
+                                style={{ background: hitRateSoftBg(m.cacheHitPct), color: hitRateColor(m.cacheHitPct) }}
+                                title="Per-model KV cache hit rate (excl. compactions)"
+                              >
+                                {m.cacheHitPct.toFixed(0)}% hit
+                              </span>
+                              <span style={{ color: 'var(--agy-fg-2)' }}>
+                                {formatMetric(val, metric)}{' '}
+                                <span style={{ color: 'var(--agy-fg-faint)' }}>({pct.toFixed(0)}%)</span>
+                              </span>
+                            </div>
+                          </div>
+                          <div className="h-1 rounded-full overflow-hidden" style={{ background: 'var(--agy-elevated)' }}>
+                            <div className="h-full" style={{ width: `${m.cacheHitPct}%`, background: hitRateColor(m.cacheHitPct), opacity: 0.7 }} />
+                          </div>
                         </div>
                       );
                     })}
@@ -267,7 +424,7 @@ export function AnalyticsPage({ streamVersion }: AnalyticsPageProps) {
                           <div className="flex items-center justify-between text-[12.5px]">
                             <span className="font-medium truncate">{p.label}</span>
                             <span className="tabular-nums" style={{ color: 'var(--agy-fg-muted)' }}>
-                              {formatTokens(v)} · {p.turns} turns
+                              {formatMetric(v, metric)} · {p.turns.toLocaleString()} turns
                             </span>
                           </div>
                           <div className="h-2 rounded-full overflow-hidden" style={{ background: 'var(--agy-elevated)' }}>
@@ -282,11 +439,11 @@ export function AnalyticsPage({ streamVersion }: AnalyticsPageProps) {
             </section>
           </div>
 
-          {/* Burn Timeline */}
+          {/* Burn Timeline (Bug #7 tooltip + cursor, Bug #10 local timezone) */}
           <section className="p-4 rounded-xl border space-y-3" style={{ background: 'var(--agy-card)' }}>
             <div className="flex items-center justify-between gap-2 flex-wrap">
               <h2 className="text-[14px] font-semibold">
-                Burn Over Time ({windowKey === '5h' || windowKey === '24h' ? 'Hourly UTC' : 'Daily UTC'})
+                Burn Over Time ({hourly ? 'Hourly · Local' : 'Daily · Local'})
               </h2>
               {quotaMarkerLabels.length > 0 && (
                 <span className="inline-flex items-center gap-1 text-[11.5px]" style={{ color: 'var(--agy-error)' }}>
@@ -300,23 +457,25 @@ export function AnalyticsPage({ streamVersion }: AnalyticsPageProps) {
               <div className="h-64 w-full">
                 <ResponsiveContainer width="100%" height="100%">
                   <BarChart data={chartData} margin={{ top: 10, right: 12, left: 0, bottom: 0 }}>
-                    <CartesianGrid stroke="var(--agy-border)" strokeDasharray="3 3" />
+                    <CartesianGrid stroke="var(--agy-border)" strokeDasharray="3 3" vertical={false} />
                     <XAxis dataKey="label" tick={{ fill: 'var(--agy-fg-faint)', fontSize: 11 }} tickLine={false} />
-                    <YAxis tickFormatter={(v) => formatTokens(v)} tick={{ fill: 'var(--agy-fg-faint)', fontSize: 11 }} tickLine={false} width={52} />
+                    <YAxis
+                      tickFormatter={(v) => formatMetric(v, metric)}
+                      tick={{ fill: 'var(--agy-fg-faint)', fontSize: 11 }}
+                      tickLine={false}
+                      width={58}
+                    />
                     <Tooltip
-                      contentStyle={{
-                        background: 'var(--agy-elevated)',
-                        border: '1px solid var(--agy-border-strong)',
-                        borderRadius: 8,
-                        fontSize: 12,
-                        color: 'var(--agy-fg)',
-                      }}
-                      formatter={(val: number, name: string) => [formatTokens(val), name]}
+                      cursor={BAR_CHART_CURSOR}
+                      contentStyle={CHART_TOOLTIP_CONTENT_STYLE}
+                      itemStyle={CHART_TOOLTIP_ITEM_STYLE}
+                      labelStyle={CHART_TOOLTIP_LABEL_STYLE}
+                      formatter={(val: number, name: string) => [formatMetric(val, metric), name]}
                     />
                     {quotaMarkerLabels.map((lbl) => (
                       <ReferenceLine key={lbl} x={lbl} stroke="var(--agy-error)" strokeWidth={2} strokeDasharray="3 3" />
                     ))}
-                    {metric === 'nonCachedAndOutput'
+                    {metric === 'nonCachedAndOutput' || metric === 'estimatedUsd'
                       ? data.families.map((fam) => (
                           <Bar key={fam.key} dataKey={fam.key} stackId="a" fill={fam.color} name={fam.label} isAnimationActive={false} />
                         ))
@@ -334,7 +493,48 @@ export function AnalyticsPage({ streamVersion }: AnalyticsPageProps) {
             )}
           </section>
 
-          {/* Top Quota-Heavy Session Trees Leaderboard */}
+          {/* Enhanced 429 / Quota Event Log */}
+          {data.quotaHitEvents.length > 0 && (
+            <section className="p-4 rounded-xl border space-y-2" style={{ background: 'var(--agy-error-soft)', borderColor: 'var(--agy-error)' }}>
+              <div className="flex items-center justify-between flex-wrap gap-2">
+                <h2 className="text-[13.5px] font-semibold flex items-center gap-1.5" style={{ color: 'var(--agy-error)' }}>
+                  <AlertTriangle className="w-4 h-4" /> Quota / 429 Events ({data.quotaHitEvents.length})
+                </h2>
+                <span className="text-[11.5px] tabular-nums" style={{ color: 'var(--agy-fg-2)' }}>
+                  Window burn: {formatTokens(data.kpis.nonCachedAndOutput)} · {formatUsd(data.kpis.estimatedUsd)}
+                </span>
+              </div>
+              <div className="space-y-1.5 max-h-48 overflow-y-auto">
+                {data.quotaHitEvents.slice(0, 20).map((q, i) => {
+                  const cooldownMatch = /retry.{0,20}?(\d+\s*(?:s|sec|seconds|m|min|minutes))/i.exec(q.snippet);
+                  return (
+                    <div key={`${q.conversationId}-${q.stepIndex}-${i}`} className="text-[11.5px] font-mono flex items-start justify-between gap-2">
+                      <span className="min-w-0 break-words">
+                        {q.conversationId !== 'cli-log' ? (
+                          <Link to={`/sessions/${q.conversationId}?tab=timeline&step=${q.stepIndex}`} className="underline mr-1.5" style={{ color: 'var(--agy-fg)' }}>
+                            {q.conversationTitle} #{q.stepIndex}
+                          </Link>
+                        ) : (
+                          <strong className="mr-1.5">[cli.log]</strong>
+                        )}
+                        {q.snippet}
+                        {cooldownMatch?.[1] && (
+                          <span className="ml-1.5 px-1 py-0.5 rounded text-[10px]" style={{ background: 'var(--agy-card)', color: 'var(--agy-warning)' }}>
+                            cooldown {cooldownMatch[1]}
+                          </span>
+                        )}
+                      </span>
+                      <span className="shrink-0 tabular-nums" style={{ color: 'var(--agy-fg-muted)' }}>
+                        {formatShortDateTime(q.timestamp)}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+          )}
+
+          {/* Top Quota-Heavy Session Trees Leaderboard (price-weighted USD + pools) */}
           <section className="p-4 rounded-xl border space-y-2.5" style={{ background: 'var(--agy-card)' }}>
             <h2 className="text-[14px] font-semibold">Top Quota-Heavy Sessions (Tree Rollups)</h2>
             {data.topSessions.length === 0 ? (
@@ -348,7 +548,8 @@ export function AnalyticsPage({ streamVersion }: AnalyticsPageProps) {
                       <th className="py-2 px-2">Project</th>
                       <th className="py-2 px-2 text-right">Turns</th>
                       <th className="py-2 px-2 text-right">Non-Cached+Out</th>
-                      <th className="py-2 px-2 text-right">Output</th>
+                      <th className="py-2 px-2 text-right">Est. USD</th>
+                      <th className="py-2 px-2 text-right">Hit %</th>
                       <th className="py-2 px-2 text-right">Compact / 429</th>
                     </tr>
                   </thead>
@@ -366,9 +567,18 @@ export function AnalyticsPage({ streamVersion }: AnalyticsPageProps) {
                           )}
                         </td>
                         <td className="py-2 px-2" data-label="Project">{s.projectName}</td>
-                        <td className="py-2 px-2 text-right tabular-nums" data-label="Turns">{s.turns}</td>
-                        <td className="py-2 px-2 text-right tabular-nums font-medium" data-label="Non-Cached+Out">{formatTokens(s.nonCachedAndOutput)}</td>
-                        <td className="py-2 px-2 text-right tabular-nums" data-label="Output">{formatTokens(s.outputTokens)}</td>
+                        <td className="py-2 px-2 text-right tabular-nums" data-label="Turns">{s.turns.toLocaleString()}</td>
+                        <td className="py-2 px-2 text-right tabular-nums" data-label="Non-Cached+Out">{formatTokens(s.nonCachedAndOutput)}</td>
+                        <td
+                          className="py-2 px-2 text-right tabular-nums font-medium"
+                          data-label="Est. USD"
+                          title={`Gemini ${formatUsd(s.estimatedUsdGemini)} · 3P ${formatUsd(s.estimatedUsd3p)}`}
+                        >
+                          {formatUsd(s.estimatedUsd)}
+                        </td>
+                        <td className="py-2 px-2 text-right tabular-nums" data-label="Hit %">
+                          <span style={{ color: hitRateColor(s.cacheHitPct) }}>{s.cacheHitPct.toFixed(0)}%</span>
+                        </td>
                         <td className="py-2 px-2 text-right tabular-nums" data-label="Compact / 429" style={{ color: s.quotaHits > 0 ? 'var(--agy-error)' : 'var(--agy-fg-muted)' }}>
                           {s.compactions} / {s.quotaHits}
                         </td>

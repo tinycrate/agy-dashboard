@@ -1,6 +1,7 @@
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { CONV_UUID_RE } from '../config.js';
 
 export interface RawConversationRow {
   conversation_id: string;
@@ -242,12 +243,12 @@ export class WalSnapshotReader {
       }
     }
 
-    // Fallback 2: brain/ directory listing
+    // Fallback 2: brain/ directory listing (UUID directories only — skips tempmediaStorage etc.)
     const brainDir = join(this.appDataDir, 'brain');
     if (existsSync(brainDir)) {
       try {
         for (const entry of readdirSync(brainDir, { withFileTypes: true })) {
-          if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
+          if (!entry.isDirectory() || !CONV_UUID_RE.test(entry.name)) continue;
           if (!map.has(entry.name)) {
             let mtime = new Date(0).toISOString();
             try {
