@@ -15,7 +15,7 @@ import { ContextGauge } from '../components/ContextGauge';
 import { ModelBadge } from '../components/ModelBadge';
 import { StatusDot } from '../components/StatusDot';
 import { apiFetchSWR, getCached } from '../lib/api';
-import { formatRelativeTime, formatTokens, formatUptime, formatUsd } from '../lib/format';
+import { formatDurationMs, formatRelativeTime, formatShortDateTime, formatTokens, formatUptime, formatUsd } from '../lib/format';
 
 interface PulsePageProps {
   streamVersion: number;
@@ -112,10 +112,15 @@ export function PulsePage({ streamVersion }: PulsePageProps) {
           : 'Transport —';
 
   const rangeLabel = range === 'all' ? 'All-Time' : range.toUpperCase();
-  const dropEta =
-    data.velocity5h?.nextDropAt
-      ? formatRelativeTime(data.velocity5h.nextDropAt)
-      : null;
+  const dropRemainingMs = data.velocity5h?.nextDropAt
+    ? Math.max(0, Date.parse(data.velocity5h.nextDropAt) - Date.now())
+    : null;
+  const dropInLabel =
+    dropRemainingMs === null
+      ? null
+      : dropRemainingMs < 60_000
+        ? 'soon'
+        : `in ${formatDurationMs(dropRemainingMs)}`;
 
   return (
     <div className="p-4 md:p-6 max-w-6xl mx-auto space-y-5">
@@ -239,9 +244,14 @@ export function PulsePage({ streamVersion }: PulsePageProps) {
             {data.velocity5h.burnVelocity15mPerMin > 0
               ? ` · ${formatTokens(data.velocity5h.burnVelocity15mPerMin)}/m`
               : ''}
-            {dropEta && data.velocity5h.tokensReleasing > 0
-              ? ` · ~${formatTokens(data.velocity5h.tokensReleasing)} drops ${dropEta}`
-              : ''}
+            {dropInLabel && data.velocity5h.tokensReleasing > 0 && (
+              <span
+                title={`Rolling 5h quota window: the oldest significant burst (~${formatTokens(data.velocity5h.tokensReleasing)} / ${formatUsd(data.velocity5h.usdReleasing)}) ages out at ${formatShortDateTime(data.velocity5h.nextDropAt)}, freeing capacity.`}
+                className="underline decoration-dotted underline-offset-2 cursor-help"
+              >
+                {' · '}~{formatTokens(data.velocity5h.tokensReleasing)} frees {dropInLabel}
+              </span>
+            )}
           </div>
         </div>
 

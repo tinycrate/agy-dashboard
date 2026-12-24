@@ -629,7 +629,7 @@ export class DashboardState {
 
   getSystemHealth(): SystemHealthResponse {
     const daemon = this.healthReader.readDaemon();
-    const updater = this.healthReader.readUpdater(daemon.startedAt);
+    const updater = this.healthReader.readUpdater(daemon.startedAt, daemon.version);
     const crashes = this.healthReader.readCrashes(daemon.pid);
     const presenceCount = this.healthReader.readPresenceCount();
     const remoteControl = this.healthReader.getRemoteControlSnapshot(daemon);
@@ -829,6 +829,13 @@ export class DashboardState {
     ) {
       const shortUtc = (iso: string | null) =>
         iso ? `${iso.slice(0, 16).replace('T', ' ')} UTC` : 'unknown time';
+      const pending = health.updater.pendingVersion;
+      const title =
+        pending && health.daemon.version
+          ? `CLI update ready (v${health.daemon.version} → v${pending})`
+          : pending
+            ? `CLI update ready (v${pending})`
+            : 'CLI update ready';
       const detailParts: string[] = [];
       if (health.daemon.version) {
         detailParts.push(
@@ -836,7 +843,11 @@ export class DashboardState {
         );
       }
       if (health.updater.updatedAt) {
-        detailParts.push(`newer update written ${shortUtc(health.updater.updatedAt)}`);
+        detailParts.push(
+          pending
+            ? `v${pending} ready since ${shortUtc(health.updater.updatedAt)}`
+            : `newer update written ${shortUtc(health.updater.updatedAt)}`,
+        );
       }
       const detail =
         detailParts.length > 0
@@ -846,7 +857,7 @@ export class DashboardState {
         id: 'update-restart',
         kind: 'update',
         severity: 'low',
-        title: 'CLI update ready',
+        title,
         detail,
         href: '/system',
       });

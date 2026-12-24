@@ -31,9 +31,23 @@ describe('HealthReader Iteration 2 fixes', () => {
     writeFileSync(crashSink, '');
 
     const hr = new HealthReader(appData, join(gemini, 'config'));
-    const updater = hr.readUpdater('2026-12-23T05:17:45.000Z');
+    const updater = hr.readUpdater('2026-12-23T05:17:45.000Z', '1.6.3');
     expect(updater.appliedByRestart).toBe(true);
     expect(updater.updatedAt).toBe('2026-12-23T05:17:44.000Z');
+    expect(updater.pendingVersion).toBeNull();
+
+    // When daemon started BEFORE update_status.json and a newer cli-*.log exists, extract pendingVersion
+    mkdirSync(join(appData, 'log'), { recursive: true });
+    const postUpdateLog = join(appData, 'log', 'cli-20261224_160540.log');
+    writeFileSync(
+      postUpdateLog,
+      'I1224 16:05:40.193715 35 server.go:4195] Language server version: 1.6.4\n',
+    );
+    const newerTime = new Date('2026-12-24T16:05:42Z');
+    utimesSync(postUpdateLog, newerTime, newerTime);
+    const pendingUpd = hr.readUpdater('2026-12-22T00:00:00.000Z', '1.6.3');
+    expect(pendingUpd.appliedByRestart).toBe(false);
+    expect(pendingUpd.pendingVersion).toBe('1.6.4');
 
     const crashes = hr.readCrashes(7);
     expect(crashes).toHaveLength(1);

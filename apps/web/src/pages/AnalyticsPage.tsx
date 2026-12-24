@@ -26,8 +26,8 @@ import { ModelsPricingTab } from '../components/ModelsPricingTab';
 import { QuotaCalculatorTab } from '../components/QuotaCalculatorTab';
 import { apiFetchSWR, getCached } from '../lib/api';
 import {
+  formatDurationMs,
   formatLocalBucketLabel,
-  formatRelativeTime,
   formatShortDateTime,
   formatTokens,
   formatUsd,
@@ -297,8 +297,16 @@ export function AnalyticsPage({ streamVersion }: AnalyticsPageProps) {
               </span>
               {data.velocity.nextDropAt ? (
                 <span className="tabular-nums" style={{ color: 'var(--agy-fg-muted)' }}>
-                  Next 5h chunk (~{formatTokens(data.velocity.tokensReleasing)} · {formatUsd(data.velocity.usdReleasing)}) rolls off{' '}
-                  <strong>{formatRelativeTime(data.velocity.nextDropAt)}</strong> ({formatShortDateTime(data.velocity.nextDropAt)})
+                  {(() => {
+                    const remMs = Math.max(0, Date.parse(data.velocity.nextDropAt) - Date.now());
+                    const remLbl = remMs < 60_000 ? 'soon' : `in ${formatDurationMs(remMs)}`;
+                    return (
+                      <>
+                        Next 5h burst (~{formatTokens(data.velocity.tokensReleasing)} · {formatUsd(data.velocity.usdReleasing)}) ages out{' '}
+                        <strong>{remLbl}</strong> (at {formatShortDateTime(data.velocity.nextDropAt)})
+                      </>
+                    );
+                  })()}
                 </span>
               ) : (
                 <span style={{ color: 'var(--agy-fg-faint)' }}>No 5h rolling burn pending drop-off</span>

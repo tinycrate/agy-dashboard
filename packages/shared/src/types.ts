@@ -600,6 +600,7 @@ export interface SystemHealthResponse {
     message: string | null;
     updatedAt: string | null;
     appliedByRestart: boolean;
+    pendingVersion: string | null;
   };
   presenceCount: number;
   crashes: CrashFileInfo[];

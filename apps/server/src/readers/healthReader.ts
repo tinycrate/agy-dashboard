@@ -148,6 +148,8 @@ export class HealthReader {
   private envWarnings = new Map<string, EnvironmentWarning>();
   private rawTail: string[] = [];
   private lastEventAt: string | null = null;
+  private cachedPendingVersionKey = '';
+  private cachedPendingVersion: string | null = null;
 
   constructor(appDataDir: string, configDir: string) {
     this.appDataDir = appDataDir;
@@ -466,23 +468,77 @@ export class HealthReader {
     }
   }
 
-  readUpdater(daemonStartedAt?: string | null): SystemHealthResponse['updater'] {
+  private detectPendingVersion(updateMtimeMs: number, daemonVersion: string | null): string | null {
+    const logDir = join(this.appDataDir, 'log');
+    if (!existsSync(logDir)) return null;
+    try {
+      const candidates = readdirSync(logDir)
+        .filter((f) => /^cli-.*\.log$/.test(f))
+        .map((f) => {
+          const abs = join(logDir, f);
+          try {
+            const st = statSync(abs);
+            return { name: f, abs, mtimeMs: st.mtimeMs };
+          } catch {
+            return null;
+          }
+        })
+        .filter((x): x is NonNullable<typeof x> => Boolean(x) && x!.mtimeMs >= updateMtimeMs - 5000)
+        .sort((a, b) => b.mtimeMs - a.mtimeMs)
+        .slice(0, 8);
+
+      const sig = `${updateMtimeMs}|${daemonVersion ?? ''}|${candidates[0]?.name ?? ''}:${candidates[0]?.mtimeMs ?? 0}`;
+      if (sig === this.cachedPendingVersionKey) {
+        return this.cachedPendingVersion;
+      }
+
+      let found: string | null = null;
+      for (const c of candidates) {
+        const head = readHeadBytes(c.abs, 1024);
+        const vm = /Language server version:\s*([0-9][^\s]*)/i.exec(head);
+        const ver = vm?.[1]?.trim();
+        if (ver && (!daemonVersion || ver !== daemonVersion)) {
+          found = ver;
+          break;
+        }
+      }
+      this.cachedPendingVersionKey = sig;
+      this.cachedPendingVersion = found;
+      return found;
+    } catch {
+      return null;
+    }
+  }
+
+  readUpdater(
+    daemonStartedAt?: string | null,
+    daemonVersion?: string | null,
+  ): SystemHealthResponse['updater'] {
     const p = join(this.appDataDir, 'updater', 'update_status.json');
-    if (!existsSync(p)) return { success: null, message: null, updatedAt: null, appliedByRestart: false };
+    if (!existsSync(p)) {
+      return { success: null, message: null, updatedAt: null, appliedByRestart: false, pendingVersion: null };
+    }
     try {
       const st = statSync(p);
       const updatedAt = st.mtime.toISOString();
       const raw = JSON.parse(readFileSync(p, 'utf-8')) as { success?: boolean; message?: string };
+      const success = typeof raw.success === 'boolean' ? raw.success : null;
+      const message = typeof raw.message === 'string' ? raw.message : null;
       const daemonMs = daemonStartedAt ? Date.parse(daemonStartedAt) : NaN;
       const appliedByRestart = Number.isFinite(daemonMs) && daemonMs >= st.mtimeMs;
+      const pendingVersion =
+        success === true && !appliedByRestart
+          ? this.detectPendingVersion(st.mtimeMs, daemonVersion ?? null)
+          : null;
       return {
-        success: typeof raw.success === 'boolean' ? raw.success : null,
-        message: typeof raw.message === 'string' ? raw.message : null,
+        success,
+        message,
         updatedAt,
         appliedByRestart,
+        pendingVersion,
       };
     } catch {
-      return { success: null, message: null, updatedAt: null, appliedByRestart: false };
+      return { success: null, message: null, updatedAt: null, appliedByRestart: false, pendingVersion: null };
     }
   }
 

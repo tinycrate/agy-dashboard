@@ -78,16 +78,20 @@ export function SystemPage({ streamVersion }: SystemPageProps) {
             <dt style={{ color: 'var(--agy-fg-muted)' }}>Presence locks</dt><dd className="text-right tabular-nums">{data.presenceCount}</dd>
           </dl>
 
-          {/* Bug #1: Show update_status.json timestamp & applied-since-restart status */}
+          {/* Bug #1: Show update_status.json timestamp & applied-since-restart / pendingVersion badge */}
           {data.updater.message && (
-            <div className="pt-2 border-t text-[11.5px] space-y-0.5" style={{ borderColor: 'var(--agy-border)', color: 'var(--agy-fg-muted)' }}>
-              <div>
-                Updater: {data.updater.message}{' '}
-                {data.updater.appliedByRestart && (
+            <div className="pt-2 border-t text-[11.5px] space-y-1" style={{ borderColor: 'var(--agy-border)', color: 'var(--agy-fg-muted)' }}>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span>Updater: {data.updater.message}</span>
+                {data.updater.appliedByRestart ? (
                   <span className="px-1.5 py-0.5 rounded text-[10px] font-medium" style={{ background: 'var(--agy-success-soft)', color: 'var(--agy-success)' }}>
                     applied since restart
                   </span>
-                )}
+                ) : data.updater.pendingVersion ? (
+                  <span className="px-1.5 py-0.5 rounded text-[10px] font-medium font-mono" style={{ background: 'var(--agy-warning-soft)', color: 'var(--agy-warning)' }}>
+                    v{data.daemon.version ?? '?'} → v{data.updater.pendingVersion} pending restart
+                  </span>
+                ) : null}
               </div>
               {data.updater.updatedAt && (
                 <div className="text-[10.5px] tabular-nums" style={{ color: 'var(--agy-fg-faint)' }}>
