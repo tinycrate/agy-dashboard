@@ -674,14 +674,7 @@ export function AnalyticsPage({ streamVersion }: AnalyticsPageProps) {
                         title={`Gemini ${formatUsd(p.estimatedUsdGemini)} · 3P ${formatUsd(p.estimatedUsd3p)} · ${p.cacheHitPct.toFixed(1)}% cache hit`}
                       >
                         <div className="flex items-baseline justify-between gap-2 text-[12.5px]">
-                          <div className="min-w-0">
-                            <div className="font-medium truncate">{p.label}</div>
-                            {p.estimatedUsd3p > 0 && (
-                              <div className="text-[10.5px] tabular-nums" style={{ color: 'var(--agy-fg-faint)' }}>
-                                Gemini {formatUsd(p.estimatedUsdGemini)} · 3P {formatUsd(p.estimatedUsd3p)}
-                              </div>
-                            )}
-                          </div>
+                          <span className="font-medium truncate">{p.label}</span>
                           <span className="tabular-nums shrink-0 text-[11.5px]" style={{ color: 'var(--agy-fg-muted)' }}>
                             <strong className="font-medium" style={{ color: 'var(--agy-fg)' }}>
                               {formatMetric(v, metric)}
