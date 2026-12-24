@@ -159,7 +159,11 @@ describe('computeUsageAnalytics, Cache TTL, Velocity & Quota Attribution', () =>
 
     const vel = compute5hVelocityAndRollOff(tr, now);
     expect(vel.burnVelocity15mPerMin).toBeGreaterThan(0);
-    expect(vel.nextDropAt).not.toBeNull();
+    expect(vel.next1hTokens).toBe(1_100_000);
+    expect(vel.rollOffStartsAt).toBe(new Date(now - 4 * 3600_000 + 5 * 3600_000).toISOString());
+    expect(vel.firstHourTokens).toBe(1_100_000);
+    expect(vel.peakHourTokens).toBe(1_100_000);
+    expect(vel.peakHourEndDropAt).toBe(new Date(now - 4 * 3600_000 + 5 * 3600_000).toISOString());
 
     const attr = computeQuotaAttribution(convs, tr, {
       pool: 'gemini',
@@ -172,5 +176,60 @@ describe('computeUsageAnalytics, Cache TTL, Velocity & Quota Attribution', () =>
     // Only Gemini tokens counted in gemini pool: 1.03M * $3 + 0.1M * $15 = $4.59
     expect(attr.localUsd).toBeCloseTo(4.59, 2);
     expect(attr.impliedPoolUsd).toBeCloseTo(9.18, 2);
+  });
+
+  it('handles next1h without skipping small earlier turns, fresh <4h sessions, and empty ledgers', () => {
+    const now = Date.parse('2026-12-24T12:00:00Z');
+
+    // 1. Small earlier turns (4.5h ago), mid turn (3h ago), heavy 1h peak (2h & 1.5h ago)
+    const trMixed = new Map<string, TranscriptStats>();
+    trMixed.set('c1', {
+      turnLedger: [
+        { stepIndex: 1, tsMs: now - 4.5 * 3600_000, model: 'gemini-4-neon-high', inputTokens: 20_000, cacheReadTokens: 0, outputTokens: 5_000, isCheckpoint: false, isQuotaError: false },
+        { stepIndex: 2, tsMs: now - 4.2 * 3600_000, model: 'gemini-4-neon-high', inputTokens: 15_000, cacheReadTokens: 0, outputTokens: 0, isCheckpoint: false, isQuotaError: false },
+        { stepIndex: 3, tsMs: now - 3 * 3600_000, model: 'gemini-4-neon-high', inputTokens: 100_000, cacheReadTokens: 0, outputTokens: 0, isCheckpoint: false, isQuotaError: false },
+        { stepIndex: 4, tsMs: now - 2 * 3600_000, model: 'gemini-4-neon-high', inputTokens: 600_000, cacheReadTokens: 0, outputTokens: 50_000, isCheckpoint: false, isQuotaError: false },
+        { stepIndex: 5, tsMs: now - 1.5 * 3600_000, model: 'gemini-4-neon-high', inputTokens: 400_000, cacheReadTokens: 0, outputTokens: 50_000, isCheckpoint: false, isQuotaError: false },
+      ],
+      quotaHits: [],
+    } as unknown as TranscriptStats);
+    const mixed = compute5hVelocityAndRollOff(trMixed, now);
+    expect(mixed.next1hTokens).toBe(40_000);
+    expect(mixed.rollOffStartsAt).toBe(new Date(now - 4.5 * 3600_000 + 5 * 3600_000).toISOString());
+    expect(mixed.firstHourTokens).toBe(40_000);
+    expect(mixed.peakHourTokens).toBe(1_100_000);
+    expect(mixed.peakHourStartDropAt).toBe(new Date(now - 2 * 3600_000 + 5 * 3600_000).toISOString());
+    expect(mixed.peakHourEndDropAt).toBe(new Date(now - 1.5 * 3600_000 + 5 * 3600_000).toISOString());
+
+    // 2. Fresh session: all turns < 4h old
+    const trFresh = new Map<string, TranscriptStats>();
+    trFresh.set('c1', {
+      turnLedger: [
+        { stepIndex: 1, tsMs: now - 3 * 3600_000, model: 'gemini-4-neon-high', inputTokens: 120_000, cacheReadTokens: 0, outputTokens: 10_000, isCheckpoint: false, isQuotaError: false },
+        { stepIndex: 2, tsMs: now - 2.5 * 3600_000, model: 'gemini-4-neon-high', inputTokens: 80_000, cacheReadTokens: 0, outputTokens: 0, isCheckpoint: false, isQuotaError: false },
+      ],
+      quotaHits: [],
+    } as unknown as TranscriptStats);
+    const fresh = compute5hVelocityAndRollOff(trFresh, now);
+    expect(fresh.next1hTokens).toBe(0);
+    expect(fresh.rollOffStartsAt).toBe(new Date(now - 3 * 3600_000 + 5 * 3600_000).toISOString());
+    expect(fresh.firstHourTokens).toBe(210_000);
+    expect(fresh.peakHourTokens).toBe(210_000);
+
+    // 3. Empty ledger
+    const empty = compute5hVelocityAndRollOff(new Map(), now);
+    expect(empty).toEqual({
+      burnVelocity15mPerMin: 0,
+      burnVelocity15mUsdPerHr: 0,
+      next1hTokens: 0,
+      next1hUsd: 0,
+      rollOffStartsAt: null,
+      firstHourTokens: 0,
+      firstHourUsd: 0,
+      peakHourStartDropAt: null,
+      peakHourEndDropAt: null,
+      peakHourTokens: 0,
+      peakHourUsd: 0,
+    });
   });
 });

@@ -26,7 +26,7 @@ import { ModelsPricingTab } from '../components/ModelsPricingTab';
 import { QuotaCalculatorTab } from '../components/QuotaCalculatorTab';
 import { apiFetchSWR, getCached } from '../lib/api';
 import {
-  formatDurationMs,
+  formatCountdownMs,
   formatLocalBucketLabel,
   formatShortDateTime,
   formatTokens,
@@ -295,22 +295,64 @@ export function AnalyticsPage({ streamVersion }: AnalyticsPageProps) {
               <span className="tabular-nums" style={{ color: 'var(--agy-fg-2)' }}>
                 <strong>15m burn velocity:</strong> {formatTokens(data.velocity.burnVelocity15mPerMin)}/min ({formatUsd(data.velocity.burnVelocity15mUsdPerHr)}/hr)
               </span>
-              {data.velocity.nextDropAt ? (
-                <span className="tabular-nums" style={{ color: 'var(--agy-fg-muted)' }}>
-                  {(() => {
-                    const remMs = Math.max(0, Date.parse(data.velocity.nextDropAt) - Date.now());
-                    const remLbl = remMs < 60_000 ? 'soon' : `in ${formatDurationMs(remMs)}`;
-                    return (
-                      <>
-                        Next 5h burst (~{formatTokens(data.velocity.tokensReleasing)} · {formatUsd(data.velocity.usdReleasing)}) ages out{' '}
-                        <strong>{remLbl}</strong> (at {formatShortDateTime(data.velocity.nextDropAt)})
-                      </>
-                    );
-                  })()}
-                </span>
-              ) : (
-                <span style={{ color: 'var(--agy-fg-faint)' }}>No 5h rolling burn pending drop-off</span>
-              )}
+              {(() => {
+                const v = data.velocity;
+                const nowMs = Date.now();
+                const peakRemMs = v.peakHourEndDropAt ? Math.max(0, Date.parse(v.peakHourEndDropAt) - nowMs) : null;
+                const bannerTitle =
+                  'Computed from the local 5h rolling transcript window. Antigravity server-side 5h quota may refresh as a single window — use Quota Calculator for exact server reset.';
+                if (v.next1hTokens > 0) {
+                  const showPeak =
+                    peakRemMs !== null &&
+                    peakRemMs > 65 * 60_000 &&
+                    v.peakHourTokens > v.next1hTokens * 1.15;
+                  return (
+                    <span
+                      className="flex flex-wrap items-center gap-x-2.5 gap-y-1 tabular-nums cursor-help"
+                      style={{ color: 'var(--agy-fg-muted)' }}
+                      title={bannerTitle}
+                    >
+                      <span>
+                        Next 1h roll-off: <strong>{formatTokens(v.next1hTokens)}</strong> ({formatUsd(v.next1hUsd)})
+                      </span>
+                      {showPeak && v.peakHourEndDropAt && (
+                        <span>
+                          · Peak 1h ({formatTokens(v.peakHourTokens)} · {formatUsd(v.peakHourUsd)}) clears{' '}
+                          <strong>{formatCountdownMs(peakRemMs)}</strong> ({formatShortDateTime(v.peakHourEndDropAt)})
+                        </span>
+                      )}
+                    </span>
+                  );
+                }
+                if (v.rollOffStartsAt) {
+                  const startRemMs = Math.max(0, Date.parse(v.rollOffStartsAt) - nowMs);
+                  const showPeak =
+                    peakRemMs !== null &&
+                    v.peakHourEndDropAt !== null &&
+                    Date.parse(v.peakHourEndDropAt) - Date.parse(v.rollOffStartsAt) > 65 * 60_000 &&
+                    v.peakHourTokens > v.firstHourTokens * 1.15;
+                  return (
+                    <span
+                      className="flex flex-wrap items-center gap-x-2.5 gap-y-1 tabular-nums cursor-help"
+                      style={{ color: 'var(--agy-fg-muted)' }}
+                      title={bannerTitle}
+                    >
+                      <span>
+                        Roll-off starts <strong>{formatCountdownMs(startRemMs)}</strong> ({formatShortDateTime(v.rollOffStartsAt)})
+                      </span>
+                      <span>
+                        · First 1h: <strong>{formatTokens(v.firstHourTokens)}</strong> ({formatUsd(v.firstHourUsd)})
+                      </span>
+                      {showPeak && (
+                        <span>
+                          · Peak 1h ({formatTokens(v.peakHourTokens)}) clears <strong>{formatCountdownMs(peakRemMs)}</strong>
+                        </span>
+                      )}
+                    </span>
+                  );
+                }
+                return <span style={{ color: 'var(--agy-fg-faint)' }}>No 5h rolling burn pending drop-off</span>;
+              })()}
             </div>
           )}
 

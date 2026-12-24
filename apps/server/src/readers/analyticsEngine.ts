@@ -319,12 +319,16 @@ export function compute5hVelocityAndRollOff(
 ): RollOffEstimate {
   const win15Start = nowMs - 15 * 60_000;
   const win5Start = nowMs - 5 * 3600_000;
+  const next1hCutoff = nowMs - 4 * 3600_000;
   const clusterMs = 5 * 60_000;
 
   let tokens15m = 0;
   let usd15m = 0;
-  let total5h = 0;
-  const clusters = new Map<number, { tokens: number; usd: number }>();
+  let next1hTokens = 0;
+  let next1hUsd = 0;
+  let oldestTurnMs = Infinity;
+  const entries: Array<{ tsMs: number; tokens: number; usd: number }> = [];
+  const clusters = new Map<number, { tokens: number; usd: number; minTs: number; maxTs: number }>();
 
   for (const stats of transcripts.values()) {
     if (!stats?.turnLedger) continue;
@@ -333,39 +337,96 @@ export function compute5hVelocityAndRollOff(
       const nco = entry.inputTokens + entry.outputTokens;
       if (nco <= 0) continue;
       const usd = estimateTokenCostUsd(entry.model, entry.inputTokens, entry.cacheReadTokens, entry.outputTokens);
-      total5h += nco;
-      const bucket = Math.floor(entry.tsMs / clusterMs) * clusterMs;
-      const prev = clusters.get(bucket) ?? { tokens: 0, usd: 0 };
-      prev.tokens += nco;
-      prev.usd += usd;
-      clusters.set(bucket, prev);
 
       if (entry.tsMs >= win15Start) {
         tokens15m += nco;
         usd15m += usd;
       }
+      if (entry.tsMs <= next1hCutoff) {
+        next1hTokens += nco;
+        next1hUsd += usd;
+      }
+      if (entry.tsMs < oldestTurnMs) {
+        oldestTurnMs = entry.tsMs;
+      }
+      entries.push({ tsMs: entry.tsMs, tokens: nco, usd });
+
+      const bucket = Math.floor(entry.tsMs / clusterMs) * clusterMs;
+      const prev = clusters.get(bucket);
+      if (prev) {
+        prev.tokens += nco;
+        prev.usd += usd;
+        if (entry.tsMs < prev.minTs) prev.minTs = entry.tsMs;
+        if (entry.tsMs > prev.maxTs) prev.maxTs = entry.tsMs;
+      } else {
+        clusters.set(bucket, { tokens: nco, usd, minTs: entry.tsMs, maxTs: entry.tsMs });
+      }
     }
   }
 
-  let nextDropAt: string | null = null;
-  let tokensReleasing = 0;
-  let usdReleasing = 0;
+  if (entries.length === 0) {
+    return {
+      burnVelocity15mPerMin: 0,
+      burnVelocity15mUsdPerHr: 0,
+      next1hTokens: 0,
+      next1hUsd: 0,
+      rollOffStartsAt: null,
+      firstHourTokens: 0,
+      firstHourUsd: 0,
+      peakHourStartDropAt: null,
+      peakHourEndDropAt: null,
+      peakHourTokens: 0,
+      peakHourUsd: 0,
+    };
+  }
 
-  const sortedClusters = [...clusters.entries()].sort((a, b) => a[0] - b[0]);
-  const heavyThreshold = Math.max(10_000, total5h * 0.03);
-  const picked = sortedClusters.find(([, v]) => v.tokens >= heavyThreshold) ?? sortedClusters[0];
-  if (picked) {
-    nextDropAt = new Date(picked[0] + 5 * 3600_000).toISOString();
-    tokensReleasing = picked[1].tokens;
-    usdReleasing = picked[1].usd;
+  const rollOffStartsAt = new Date(oldestTurnMs + 5 * 3600_000).toISOString();
+  const firstHourEndMs = oldestTurnMs + 3600_000;
+  let firstHourTokens = 0;
+  let firstHourUsd = 0;
+  for (const t of entries) {
+    if (t.tsMs >= oldestTurnMs && t.tsMs < firstHourEndMs) {
+      firstHourTokens += t.tokens;
+      firstHourUsd += t.usd;
+    }
+  }
+
+  const sortedBuckets = [...clusters.entries()].sort((a, b) => a[0] - b[0]);
+  let best: { tokens: number; usd: number; minTs: number; maxTs: number } | null = null;
+  for (let i = 0; i < sortedBuckets.length; i++) {
+    const startEntry = sortedBuckets[i];
+    if (!startEntry) continue;
+    const windowEnd = startEntry[0] + 3600_000;
+    let sumTokens = 0;
+    let sumUsd = 0;
+    let minTs = Infinity;
+    let maxTs = -Infinity;
+    for (let j = i; j < sortedBuckets.length; j++) {
+      const bucketEntry = sortedBuckets[j];
+      if (!bucketEntry || bucketEntry[0] >= windowEnd) break;
+      const b = bucketEntry[1];
+      sumTokens += b.tokens;
+      sumUsd += b.usd;
+      if (b.minTs < minTs) minTs = b.minTs;
+      if (b.maxTs > maxTs) maxTs = b.maxTs;
+    }
+    if (!best || sumTokens > best.tokens) {
+      best = { tokens: sumTokens, usd: sumUsd, minTs, maxTs };
+    }
   }
 
   return {
     burnVelocity15mPerMin: Math.round(tokens15m / 15),
     burnVelocity15mUsdPerHr: usd15m * 4,
-    nextDropAt,
-    tokensReleasing,
-    usdReleasing,
+    next1hTokens,
+    next1hUsd,
+    rollOffStartsAt,
+    firstHourTokens,
+    firstHourUsd,
+    peakHourStartDropAt: best ? new Date(best.minTs + 5 * 3600_000).toISOString() : null,
+    peakHourEndDropAt: best ? new Date(best.maxTs + 5 * 3600_000).toISOString() : null,
+    peakHourTokens: best ? best.tokens : 0,
+    peakHourUsd: best ? best.usd : 0,
   };
 }
 

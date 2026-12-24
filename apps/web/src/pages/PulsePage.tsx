@@ -15,7 +15,7 @@ import { ContextGauge } from '../components/ContextGauge';
 import { ModelBadge } from '../components/ModelBadge';
 import { StatusDot } from '../components/StatusDot';
 import { apiFetchSWR, getCached } from '../lib/api';
-import { formatDurationMs, formatRelativeTime, formatShortDateTime, formatTokens, formatUptime, formatUsd } from '../lib/format';
+import { formatCountdownMs, formatRelativeTime, formatShortDateTime, formatTokens, formatUptime, formatUsd } from '../lib/format';
 
 interface PulsePageProps {
   streamVersion: number;
@@ -112,15 +112,40 @@ export function PulsePage({ streamVersion }: PulsePageProps) {
           : 'Transport —';
 
   const rangeLabel = range === 'all' ? 'All-Time' : range.toUpperCase();
-  const dropRemainingMs = data.velocity5h?.nextDropAt
-    ? Math.max(0, Date.parse(data.velocity5h.nextDropAt) - Date.now())
+  const v5h = data.velocity5h;
+  const nowMs = Date.now();
+  const peakRemMs = v5h?.peakHourEndDropAt
+    ? Math.max(0, Date.parse(v5h.peakHourEndDropAt) - nowMs)
     : null;
-  const dropInLabel =
-    dropRemainingMs === null
-      ? null
-      : dropRemainingMs < 60_000
-        ? 'soon'
-        : `in ${formatDurationMs(dropRemainingMs)}`;
+  let rollOffSummary: string | null = null;
+  let rollOffTooltip = '';
+  if (v5h && v5h.next1hTokens > 0) {
+    rollOffSummary = `Next 1h: ${formatTokens(v5h.next1hTokens)} rolls off`;
+    const showPeak =
+      peakRemMs !== null &&
+      peakRemMs > 65 * 60_000 &&
+      v5h.peakHourTokens > v5h.next1hTokens * 1.15;
+    rollOffTooltip =
+      `Local 5h rolling window (server reset may differ — see Analytics → Quota Calculator). ` +
+      `${formatTokens(v5h.next1hTokens)} (${formatUsd(v5h.next1hUsd)}) ages out over the next 60m.` +
+      (showPeak && v5h.peakHourEndDropAt
+        ? ` Peak 1h (${formatTokens(v5h.peakHourTokens)} · ${formatUsd(v5h.peakHourUsd)}) clears ${formatCountdownMs(peakRemMs)} (${formatShortDateTime(v5h.peakHourEndDropAt)}).`
+        : '');
+  } else if (v5h?.rollOffStartsAt) {
+    const startRemMs = Math.max(0, Date.parse(v5h.rollOffStartsAt) - nowMs);
+    rollOffSummary = `Roll-off starts ${formatCountdownMs(startRemMs)}`;
+    const showPeak =
+      peakRemMs !== null &&
+      v5h.peakHourEndDropAt !== null &&
+      Date.parse(v5h.peakHourEndDropAt) - Date.parse(v5h.rollOffStartsAt) > 65 * 60_000 &&
+      v5h.peakHourTokens > v5h.firstHourTokens * 1.15;
+    rollOffTooltip =
+      `Local 5h rolling window (server reset may differ — see Analytics → Quota Calculator). ` +
+      `Oldest activity ages out at ${formatShortDateTime(v5h.rollOffStartsAt)} (~${formatTokens(v5h.firstHourTokens)} · ${formatUsd(v5h.firstHourUsd)} in the first hour).` +
+      (showPeak && v5h.peakHourEndDropAt
+        ? ` Peak 1h (${formatTokens(v5h.peakHourTokens)} · ${formatUsd(v5h.peakHourUsd)}) clears ${formatCountdownMs(peakRemMs)} (${formatShortDateTime(v5h.peakHourEndDropAt)}).`
+        : '');
+  }
 
   return (
     <div className="p-4 md:p-6 max-w-6xl mx-auto space-y-5">
@@ -215,7 +240,7 @@ export function PulsePage({ streamVersion }: PulsePageProps) {
 
       {/* Golden Signal KPI Cards */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-        <div className="p-3.5 rounded-xl border cq-card" style={{ background: 'var(--agy-card)' }}>
+        <div className="p-3.5 rounded-xl border cq-card flex flex-col" style={{ background: 'var(--agy-card)' }}>
           <div className="flex items-center justify-between text-[12px] mb-1.5" style={{ color: 'var(--agy-fg-muted)' }}>
             <span>Running Now</span>
             <Cpu className="w-3.5 h-3.5" />
@@ -226,7 +251,7 @@ export function PulsePage({ streamVersion }: PulsePageProps) {
           </div>
         </div>
 
-        <div className="p-3.5 rounded-xl border cq-card" style={{ background: 'var(--agy-card)' }}>
+        <div className="p-3.5 rounded-xl border cq-card flex flex-col" style={{ background: 'var(--agy-card)' }}>
           <div className="flex items-center justify-between text-[12px] mb-1.5" style={{ color: 'var(--agy-fg-muted)' }}>
             <span>5h Quota Burn</span>
             <Flame className="w-3.5 h-3.5" />
@@ -239,23 +264,33 @@ export function PulsePage({ streamVersion }: PulsePageProps) {
               {formatUsd(data.window5h.estimatedUsd)}
             </span>
           </div>
-          <div className="text-[11px] mt-1 tabular-nums" style={{ color: 'var(--agy-fg-faint)' }}>
-            {data.window5h.turns}t · {data.window5h.cacheHitPct.toFixed(0)}% hit
-            {data.velocity5h.burnVelocity15mPerMin > 0
-              ? ` · ${formatTokens(data.velocity5h.burnVelocity15mPerMin)}/m`
-              : ''}
-            {dropInLabel && data.velocity5h.tokensReleasing > 0 && (
-              <span
-                title={`Rolling 5h quota window: the oldest significant burst (~${formatTokens(data.velocity5h.tokensReleasing)} / ${formatUsd(data.velocity5h.usdReleasing)}) ages out at ${formatShortDateTime(data.velocity5h.nextDropAt)}, freeing capacity.`}
-                className="underline decoration-dotted underline-offset-2 cursor-help"
-              >
-                {' · '}~{formatTokens(data.velocity5h.tokensReleasing)} frees {dropInLabel}
-              </span>
+          <div
+            className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] mt-1 tabular-nums"
+            style={{ color: 'var(--agy-fg-faint)' }}
+          >
+            <span className="whitespace-nowrap">{data.window5h.turns}t</span>
+            <span aria-hidden="true">·</span>
+            <span className="whitespace-nowrap">{data.window5h.cacheHitPct.toFixed(0)}% hit</span>
+            {data.velocity5h.burnVelocity15mPerMin > 0 && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="whitespace-nowrap">{formatTokens(data.velocity5h.burnVelocity15mPerMin)}/m</span>
+              </>
             )}
           </div>
+          {rollOffSummary && (
+            <div className="text-[11px] mt-0.5 tabular-nums truncate" style={{ color: 'var(--agy-fg-faint)' }}>
+              <span
+                title={rollOffTooltip}
+                className="underline decoration-dotted underline-offset-2 cursor-help whitespace-nowrap"
+              >
+                {rollOffSummary}
+              </span>
+            </div>
+          )}
         </div>
 
-        <div className="p-3.5 rounded-xl border cq-card" style={{ background: 'var(--agy-card)' }}>
+        <div className="p-3.5 rounded-xl border cq-card flex flex-col" style={{ background: 'var(--agy-card)' }}>
           <div className="flex items-center justify-between text-[12px] mb-1.5" style={{ color: 'var(--agy-fg-muted)' }}>
             <span>{rangeLabel} Non-Cached + Out</span>
             <Zap className="w-3.5 h-3.5" />
@@ -273,7 +308,7 @@ export function PulsePage({ streamVersion }: PulsePageProps) {
           </div>
         </div>
 
-        <div className="p-3.5 rounded-xl border cq-card" style={{ background: 'var(--agy-card)' }}>
+        <div className="p-3.5 rounded-xl border cq-card flex flex-col" style={{ background: 'var(--agy-card)' }}>
           <div className="flex items-center justify-between text-[12px] mb-1.5" style={{ color: 'var(--agy-fg-muted)' }}>
             <span>Swarms ({rangeLabel})</span>
             <Network className="w-3.5 h-3.5" />

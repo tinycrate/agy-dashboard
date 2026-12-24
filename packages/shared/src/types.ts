@@ -437,9 +437,19 @@ export interface CacheTtlInsights {
 export interface RollOffEstimate {
   burnVelocity15mPerMin: number;
   burnVelocity15mUsdPerHr: number;
-  nextDropAt: string | null;
-  tokensReleasing: number;
-  usdReleasing: number;
+  /** Exact non-cached + output tokens aging out of the local 5h rolling window in the next 60 minutes. */
+  next1hTokens: number;
+  next1hUsd: number;
+  /** ISO timestamp when the oldest turn in the 5h window ages out (oldestTurnMs + 5h). */
+  rollOffStartsAt: string | null;
+  /** Cumulative tokens aging out during the first 60 minutes starting at rollOffStartsAt. */
+  firstHourTokens: number;
+  firstHourUsd: number;
+  /** Sliding 60-minute window within the last 5h with the highest non-cached + output burn. */
+  peakHourStartDropAt: string | null;
+  peakHourEndDropAt: string | null;
+  peakHourTokens: number;
+  peakHourUsd: number;
 }
 
 export interface UsageAnalyticsKpis {

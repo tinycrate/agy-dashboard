@@ -1,6 +1,19 @@
 import { normalizeUtcIso } from '@agy-dashboard/shared';
 
-const rtf = new Intl.RelativeTimeFormat(undefined, { numeric: 'auto' });
+const UI_LOCALE = 'en-US';
+const rtf = new Intl.RelativeTimeFormat(UI_LOCALE, { numeric: 'auto', style: 'narrow' });
+const shortDateFmt = new Intl.DateTimeFormat(UI_LOCALE, {
+  month: 'short',
+  day: 'numeric',
+  year: 'numeric',
+});
+const shortDateTimeFmt = new Intl.DateTimeFormat(UI_LOCALE, {
+  month: 'short',
+  day: 'numeric',
+  hour: '2-digit',
+  minute: '2-digit',
+  hour12: false,
+});
 
 export function parseTimestampMs(raw: string | null | undefined): number {
   const iso = normalizeUtcIso(raw);
@@ -22,7 +35,7 @@ export function formatUsd(n: number | null | undefined): string {
   if (v < 0.01) return `<$0.01`;
   if (v < 10) return `$${v.toFixed(2)}`;
   if (v < 100) return `$${v.toFixed(1)}`;
-  return `$${Math.round(v).toLocaleString()}`;
+  return `$${Math.round(v).toLocaleString(UI_LOCALE)}`;
 }
 
 export function formatDurationMs(ms: number | null | undefined): string {
@@ -54,27 +67,28 @@ export function formatUptime(sec: number | null | undefined): string {
   return `${sec}s`;
 }
 
+export function formatCountdownMs(ms: number | null | undefined): string {
+  if (ms === null || ms === undefined || !Number.isFinite(ms) || ms < 0) return '';
+  if (ms < 60_000) return 'in <1m';
+  return `in ${formatDurationMs(ms)}`;
+}
+
 export function formatRelativeTime(iso: string | null | undefined): string {
   const ms = parseTimestampMs(iso);
   if (!Number.isFinite(ms) || ms <= 0) return '—';
   const diffSec = Math.round((ms - Date.now()) / 1000);
   const abs = Math.abs(diffSec);
-  if (abs < 45) return diffSec <= 0 ? 'just now' : 'in a moment';
+  if (abs < 45) return diffSec <= 0 ? 'just now' : 'in <1m';
   if (abs < 3600) return rtf.format(Math.round(diffSec / 60), 'minute');
   if (abs < 86400) return rtf.format(Math.round(diffSec / 3600), 'hour');
   if (abs < 86400 * 30) return rtf.format(Math.round(diffSec / 86400), 'day');
-  return new Date(ms).toLocaleDateString();
+  return shortDateFmt.format(new Date(ms));
 }
 
 export function formatShortDateTime(iso: string | null | undefined): string {
   const ms = parseTimestampMs(iso);
   if (!Number.isFinite(ms) || ms <= 0) return '—';
-  return new Date(ms).toLocaleString(undefined, {
-    month: 'short',
-    day: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-  });
+  return shortDateTimeFmt.format(new Date(ms));
 }
 
 export function formatLocalBucketLabel(isoKey: string, hourly: boolean): string {
