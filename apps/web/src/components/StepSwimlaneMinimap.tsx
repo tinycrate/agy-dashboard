@@ -1,5 +1,6 @@
 import type { ConversationSummary, StepMinimapItem } from '@agy-dashboard/shared';
 import { getModelInfo, getShortModelLabel } from '@agy-dashboard/shared';
+import { ChevronDown, ChevronUp } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { formatDurationMs } from '../lib/format';
 import { useModelCatalog } from '../lib/modelCatalog';
@@ -20,6 +21,7 @@ export function StepSwimlaneMinimap({
   useModelCatalog();
   const [widthMode, setWidthMode] = useState<'steps' | 'duration'>('steps');
   const [hovered, setHovered] = useState<StepMinimapItem | null>(null);
+  const [collapsed, setCollapsed] = useState(false);
 
   const subcallByStep = useMemo(() => {
     const m = new Map<number, ConversationSummary[]>();
@@ -92,10 +94,20 @@ export function StepSwimlaneMinimap({
               Duration
             </button>
           </div>
+          <button
+            type="button"
+            onClick={() => setCollapsed((v) => !v)}
+            className="p-0.5 rounded border cursor-pointer"
+            style={{ background: 'var(--agy-bg)', borderColor: 'var(--agy-border)', color: 'var(--agy-fg-muted)' }}
+            aria-label={collapsed ? 'Expand minimap tracks' : 'Collapse minimap tracks'}
+            title={collapsed ? 'Expand minimap tracks' : 'Collapse minimap tracks'}
+          >
+            {collapsed ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronUp className="w-3.5 h-3.5" />}
+          </button>
         </div>
       </div>
 
-      <div className="space-y-1">
+      {!collapsed && <div className="space-y-1">
         {/* Track 1: Input / System / Checkpoint */}
         <div className="flex items-center gap-2">
           <span className="w-14 text-[10px] font-mono shrink-0" style={{ color: 'var(--agy-fg-faint)' }}>Input</span>
@@ -219,7 +231,7 @@ export function StepSwimlaneMinimap({
             </div>
           </div>
         )}
-      </div>
+      </div>}
     </div>
   );
 }

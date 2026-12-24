@@ -50,6 +50,8 @@ export function SystemPage({ streamVersion }: SystemPageProps) {
   }
 
   const realCrashCount = data.crashes.filter((c) => !c.isEmptySink && c.sizeBytes > 0).length;
+  const activeMcp = data.mcpServers.filter((m) => m.status === 'active');
+  const staleMcp = data.mcpServers.filter((m) => m.status !== 'active');
 
   return (
     <div className="p-4 md:p-6 max-w-6xl mx-auto space-y-5">
@@ -293,26 +295,23 @@ export function SystemPage({ streamVersion }: SystemPageProps) {
           )}
         </section>
 
-        {/* Bug #14: Active vs Cached-only MCP Servers with scope, transport & cache mtime */}
+        {/* Bug #14: Active MCP Servers in main list; removed cache_only leftovers tucked behind collapsed disclosure */}
         <section className="p-4 rounded-xl border space-y-2.5" style={{ background: 'var(--agy-card)' }}>
-          <h2 className="text-[14px] font-semibold flex items-center gap-1.5"><Plug className="w-4 h-4" /> MCP Servers ({data.mcpServers.length})</h2>
+          <h2 className="text-[14px] font-semibold flex items-center gap-1.5"><Plug className="w-4 h-4" /> MCP Servers ({activeMcp.length})</h2>
           <div className="space-y-2">
-            {data.mcpServers.length === 0 && (
-              <div className="text-[12.5px]" style={{ color: 'var(--agy-fg-faint)' }}>No MCP servers configured or cached.</div>
+            {activeMcp.length === 0 && (
+              <div className="text-[12.5px]" style={{ color: 'var(--agy-fg-faint)' }}>No active MCP servers configured.</div>
             )}
-            {data.mcpServers.map((m) => (
+            {activeMcp.map((m) => (
               <details key={m.name} className="p-2.5 rounded-lg" style={{ background: 'var(--agy-bg)' }}>
                 <summary className="cursor-pointer space-y-1">
                   <div className="flex items-center justify-between gap-2 text-[12.5px] font-medium">
                     <span className="truncate font-mono">{m.name}</span>
                     <span
                       className="px-1.5 py-0.5 rounded text-[10px] font-medium shrink-0"
-                      style={{
-                        background: m.status === 'active' ? 'var(--agy-success-soft)' : 'var(--agy-elevated)',
-                        color: m.status === 'active' ? 'var(--agy-success)' : 'var(--agy-fg-faint)',
-                      }}
+                      style={{ background: 'var(--agy-success-soft)', color: 'var(--agy-success)' }}
                     >
-                      {m.status === 'active' ? 'Active' : 'Cached only'}
+                      Active
                     </span>
                   </div>
                   <div className="text-[10.5px] flex items-center justify-between gap-2 flex-wrap" style={{ color: 'var(--agy-fg-faint)' }}>
@@ -339,6 +338,45 @@ export function SystemPage({ streamVersion }: SystemPageProps) {
                 )}
               </details>
             ))}
+
+            {staleMcp.length > 0 && (
+              <details className="pt-2 border-t" style={{ borderColor: 'var(--agy-border)' }}>
+                <summary className="cursor-pointer text-[11.5px] select-none" style={{ color: 'var(--agy-fg-faint)' }}>
+                  {staleMcp.length} leftover schema cache(s) from removed servers
+                </summary>
+                <div className="mt-2 space-y-2">
+                  {staleMcp.map((m) => (
+                    <details key={m.name} className="p-2.5 rounded-lg" style={{ background: 'var(--agy-bg)' }}>
+                      <summary className="cursor-pointer space-y-1">
+                        <div className="flex items-center justify-between gap-2 text-[12px] font-medium">
+                          <span className="truncate font-mono" style={{ color: 'var(--agy-fg-muted)' }}>{m.name}</span>
+                          <span
+                            className="px-1.5 py-0.5 rounded text-[10px] font-medium shrink-0"
+                            style={{ background: 'var(--agy-elevated)', color: 'var(--agy-fg-faint)' }}
+                          >
+                            Removed / cache only
+                          </span>
+                        </div>
+                        <div className="text-[10.5px] flex items-center justify-between gap-2" style={{ color: 'var(--agy-fg-faint)' }}>
+                          <span>cached schemas only</span>
+                          <span className="tabular-nums">
+                            {m.toolCount} tools{m.cacheMtime ? ` · ${formatRelativeTime(m.cacheMtime)}` : ''}
+                          </span>
+                        </div>
+                      </summary>
+                      {m.tools.length > 0 && (
+                        <div className="mt-2 flex flex-wrap gap-1">
+                          {m.tools.map((t) => (
+                            <span key={t} className="text-[10.5px] px-1.5 py-0.5 rounded font-mono" style={{ background: 'var(--agy-elevated)' }}>{t}</span>
+                          ))}
+                        </div>
+                      )}
+                    </details>
+                  ))}
+                </div>
+              </details>
+            )}
+
             {data.mcpMeta.unmountedWorkspaces.length > 0 && (
               <div className="text-[10.5px] pt-1" style={{ color: 'var(--agy-fg-faint)' }}>
                 Skipped {data.mcpMeta.unmountedWorkspaces.length} unmounted workspace(s) in read-only mode.

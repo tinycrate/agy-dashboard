@@ -314,3 +314,74 @@ dialog.lightbox-dialog {
   content-visibility: auto;
   contain-intrinsic-size: auto 96px;
 }
+
+/* State-aware sticky inspector header (Modern Web Guidance) */
+.inspector-sticky-parent {
+  overflow-anchor: none;
+}
+
+.inspector-sticky-wrap {
+  position: sticky;
+  top: 49px;
+  z-index: 15;
+  container-type: scroll-state;
+  container-name: inspector-sticky;
+}
+
+@media (min-width: 768px) {
+  .inspector-sticky-wrap {
+    top: 0;
+  }
+}
+
+.inspector-sticky-inner {
+  background: color-mix(in srgb, var(--agy-bg) 94%, transparent);
+  backdrop-filter: blur(8px);
+  border-bottom: 1px solid var(--agy-border);
+  padding-top: 0.35rem;
+  padding-bottom: 0.5rem;
+  margin-inline: -1rem;
+  padding-inline: 1rem;
+  transition: box-shadow 0.2s ease, border-color 0.2s ease;
+}
+
+@media (min-width: 768px) {
+  .inspector-sticky-inner {
+    margin-inline: -1.5rem;
+    padding-inline: 1.5rem;
+  }
+}
+
+@container inspector-sticky scroll-state(stuck: top) {
+  .inspector-sticky-inner {
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+    border-bottom-color: var(--agy-border-strong);
+  }
+}
+
+/* Post-scroll card jump highlight animation (static ring for reduced motion) */
+@keyframes agy-jump-flash {
+  0% {
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--agy-primary) 55%, transparent);
+    background-color: color-mix(in srgb, var(--agy-primary) 16%, var(--agy-card));
+  }
+  55% {
+    box-shadow: 0 0 0 5px color-mix(in srgb, var(--agy-primary) 24%, transparent);
+    background-color: color-mix(in srgb, var(--agy-primary) 8%, var(--agy-card));
+  }
+  100% {
+    box-shadow: 0 0 0 0 transparent;
+    background-color: var(--agy-card);
+  }
+}
+
+.step-jump-flash {
+  outline: 2px solid var(--agy-primary);
+  outline-offset: 1px;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .step-jump-flash {
+    animation: agy-jump-flash 1.4s ease-out 1;
+  }
+}

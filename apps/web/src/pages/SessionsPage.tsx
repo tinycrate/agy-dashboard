@@ -80,6 +80,38 @@ function formatCompactArgs(args: Record<string, unknown> | undefined): string {
   return first ? `${first[0]}=${String(first[1]).slice(0, 40)}` : '';
 }
 
+/**
+ * Awaits the native Promise returned by scrollIntoView() where supported
+ * (Chrome 150+/Edge 150+), falling back to scrollend + 100ms scroll-idle timer
+ * per Modern Web Guidance.
+ */
+function scrollIntoViewAsync(
+  element: HTMLElement,
+  options: ScrollIntoViewOptions,
+  scroller: HTMLElement | Window,
+): Promise<void> {
+  const result = element.scrollIntoView(options) as unknown;
+  if (result instanceof Promise) {
+    return result;
+  }
+  return new Promise((resolve) => {
+    let timeoutId = 0;
+    const finish = () => {
+      window.clearTimeout(timeoutId);
+      scroller.removeEventListener('scrollend', finish);
+      scroller.removeEventListener('scroll', onScroll);
+      resolve();
+    };
+    const onScroll = () => {
+      window.clearTimeout(timeoutId);
+      timeoutId = window.setTimeout(finish, 100);
+    };
+    scroller.addEventListener('scrollend', finish, { once: true });
+    scroller.addEventListener('scroll', onScroll, { passive: true });
+    timeoutId = window.setTimeout(finish, 100);
+  });
+}
+
 export function SessionsPage({ streamVersion }: SessionsPageProps) {
   const { id: selectedId } = useParams();
   const navigate = useNavigate();
@@ -122,6 +154,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
     const s = searchParams.get('step');
     return s !== null && /^\d+$/.test(s) ? Number.parseInt(s, 10) : null;
   });
+  const [jumpFlash, setJumpFlash] = useState<{ stepIndex: number; seq: number } | null>(null);
   const [expandedStepFull, setExpandedStepFull] = useState<Record<number, string>>({});
 
   const [tasks, setTasks] = useState<TaskLogSummary[] | null>(null);
@@ -133,6 +166,53 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
   const [errorsOpen, setErrorsOpen] = useState(false);
 
   const pendingScrollStepRef = useRef<number | null>(highlightedStep);
+  const rightPaneRef = useRef<HTMLDivElement>(null);
+  const pinnedHeaderRef = useRef<HTMLDivElement>(null);
+  const scrollTokenRef = useRef(0);
+  const flashTimerRef = useRef<number | null>(null);
+
+  const [stickyPadPx, setStickyPadPx] = useState(220);
+
+  // Measure pinned header height so scroll-padding-top & scroll-margin-top keep jumped cards un-obscured
+  useEffect(() => {
+    const el = pinnedHeaderRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const update = () => {
+      const h = Math.ceil(el.getBoundingClientRect().height);
+      if (h > 0) setStickyPadPx(h + 12);
+    };
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [detail?.id, tab, minimap.length]);
+
+  useEffect(() => {
+    return () => {
+      if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current);
+    };
+  }, []);
+
+  const scrollAndFlashStep = async (stepIndex: number) => {
+    const el = document.getElementById(`step-${stepIndex}`);
+    if (!el) return;
+    const token = ++scrollTokenRef.current;
+    const scrollerEl = rightPaneRef.current;
+    const isDesktopScroll = scrollerEl && scrollerEl.scrollHeight > scrollerEl.clientHeight && getComputedStyle(scrollerEl).overflowY === 'auto';
+    const scroller: HTMLElement | Window = isDesktopScroll ? scrollerEl : window;
+
+    setHighlightedStep(stepIndex);
+    setJumpFlash(null);
+    await scrollIntoViewAsync(el, { behavior: 'smooth', block: 'start' }, scroller);
+    if (token !== scrollTokenRef.current) return;
+
+    el.focus({ preventScroll: true });
+    setJumpFlash({ stepIndex, seq: token });
+    if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current);
+    flashTimerRef.current = window.setTimeout(() => {
+      setJumpFlash((cur) => (cur?.seq === token ? null : cur));
+    }, 1800);
+  };
 
   useEffect(() => {
     let active = true;
@@ -231,10 +311,11 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
           if (pendingScrollStepRef.current !== null) {
             const target = pendingScrollStepRef.current;
             pendingScrollStepRef.current = null;
-            window.setTimeout(() => {
-              const el = document.getElementById(`step-${target}`);
-              el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-            }, 60);
+            window.requestAnimationFrame(() => {
+              window.requestAnimationFrame(() => {
+                void scrollAndFlashStep(target);
+              });
+            });
           }
         })
         .catch(() => {});
@@ -330,9 +411,8 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
 
     const alreadyVisible = stepsData?.steps.some((s) => s.stepIndex === stepIndex) && !forceErrorsOnly;
     if (alreadyVisible) {
-      window.setTimeout(() => {
-        document.getElementById(`step-${stepIndex}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      }, 40);
+      pendingScrollStepRef.current = null;
+      void scrollAndFlashStep(stepIndex);
       return;
     }
 
@@ -577,7 +657,11 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
       </div>
 
       {/* Right Detail & Inspector Pane */}
-      <div className={`${showListOnMobile ? 'hidden md:flex' : 'flex'} flex-1 flex-col min-w-0 md:h-dvh md:overflow-y-auto`}>
+      <div
+        ref={rightPaneRef}
+        className={`${showListOnMobile ? 'hidden md:flex' : 'flex'} flex-1 flex-col min-w-0 md:h-dvh md:overflow-y-auto`}
+        style={{ scrollPaddingTop: `${stickyPadPx}px`, ['--inspector-sticky-h' as string]: `${stickyPadPx}px` }}
+      >
         {selectedId && !detailLoaded ? (
           <div className="p-6 max-w-5xl w-full mx-auto space-y-4">
             <div className="h-24 rounded-xl animate-pulse" style={{ background: 'var(--agy-card)' }} />
@@ -594,7 +678,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
             </div>
           </div>
         ) : (
-          <div className="p-4 md:p-6 max-w-5xl w-full mx-auto space-y-4">
+          <div className="p-4 md:p-6 max-w-5xl w-full mx-auto space-y-4 inspector-sticky-parent">
             {/* Mobile back button */}
             <button
               type="button"
@@ -696,34 +780,153 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
               </button>
             </div>
 
-            {/* Tabs */}
-            <div role="tablist" aria-label="Session inspector sections" className="border-b pb-0.5" style={{ borderColor: 'var(--agy-border)' }}>
-              {([
-                ['overview', 'Overview', Layers],
-                ['timeline', 'Timeline', FileText],
-                ['tasks', 'Task Logs', Terminal],
-                ['messages', 'Messages', Mail],
-                ['files', `Files (${detail.touchedFiles.length})`, FileCode2],
-                ['artifacts', 'Artifacts', ImageIcon],
-              ] as const).map(([key, label, Icon]) => {
-                const active = tab === key;
-                return (
-                  <button
-                    key={key}
-                    type="button"
-                    role="tab"
-                    aria-selected={active}
-                    onClick={() => setTab(key)}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-t-lg text-[12.5px] font-medium whitespace-nowrap cursor-pointer"
-                    style={{
-                      color: active ? 'var(--agy-primary)' : 'var(--agy-fg-muted)',
-                    }}
-                  >
-                    <Icon className="w-3.5 h-3.5" />
-                    <span>{label}</span>
-                  </button>
-                );
-              })}
+            {/* Parked / Pinned Inspector Tabs + Timeline Minimap & Toolbar (state-aware sticky) */}
+            <div ref={pinnedHeaderRef} className="inspector-sticky-wrap">
+              <div className="inspector-sticky-inner space-y-2.5">
+                <div role="tablist" aria-label="Session inspector sections" className="border-b pb-0.5" style={{ borderColor: 'var(--agy-border)' }}>
+                  {([
+                    ['overview', 'Overview', Layers],
+                    ['timeline', 'Timeline', FileText],
+                    ['tasks', 'Task Logs', Terminal],
+                    ['messages', 'Messages', Mail],
+                    ['files', `Files (${detail.touchedFiles.length})`, FileCode2],
+                    ['artifacts', 'Artifacts', ImageIcon],
+                  ] as const).map(([key, label, Icon]) => {
+                    const active = tab === key;
+                    return (
+                      <button
+                        key={key}
+                        type="button"
+                        role="tab"
+                        aria-selected={active}
+                        onClick={() => setTab(key)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-t-lg text-[12.5px] font-medium whitespace-nowrap cursor-pointer"
+                        style={{
+                          color: active ? 'var(--agy-primary)' : 'var(--agy-fg-muted)',
+                        }}
+                      >
+                        <Icon className="w-3.5 h-3.5" />
+                        <span>{label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {tab === 'timeline' && (
+                  <div className="space-y-2">
+                    {minimap.length > 0 && (
+                      <StepSwimlaneMinimap
+                        minimap={minimap}
+                        childrenList={[...detail.children, ...detail.sideQuestions]}
+                        onJumpToStep={(idx) => jumpToStep(idx, false)}
+                        activeStepIndex={highlightedStep}
+                      />
+                    )}
+
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        {['', 'USER_INPUT', 'PLANNER_RESPONSE', 'GENERIC', 'SYSTEM_MESSAGE', 'CHECKPOINT'].map((t) => (
+                          <button
+                            key={t || 'all'}
+                            type="button"
+                            onClick={() => {
+                              setStepTypeFilter(t);
+                              setStepOffset(undefined);
+                            }}
+                            className="px-2 py-1 rounded-md text-[11px] border cursor-pointer"
+                            style={{
+                              background: stepTypeFilter === t && !errorsOnly ? 'var(--agy-primary-soft)' : 'var(--agy-card)',
+                              borderColor: stepTypeFilter === t && !errorsOnly ? 'var(--agy-primary)' : 'var(--agy-border)',
+                              color: stepTypeFilter === t && !errorsOnly ? 'var(--agy-primary)' : 'var(--agy-fg-muted)',
+                            }}
+                          >
+                            {t || 'All'}
+                          </button>
+                        ))}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setErrorsOnly((v) => !v);
+                            setStepOffset(0);
+                          }}
+                          className="px-2 py-1 rounded-md text-[11px] border cursor-pointer font-medium"
+                          style={{
+                            background: errorsOnly ? 'var(--agy-error-soft)' : 'var(--agy-card)',
+                            borderColor: errorsOnly ? 'var(--agy-error)' : 'var(--agy-border)',
+                            color: errorsOnly ? 'var(--agy-error)' : 'var(--agy-fg-muted)',
+                          }}
+                        >
+                          Errors ({detail.errorCount})
+                        </button>
+                      </div>
+
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <input
+                          type="search"
+                          value={stepSearch}
+                          onChange={(e) => {
+                            setStepSearch(e.target.value);
+                            setStepOffset(undefined);
+                          }}
+                          placeholder="Search steps…"
+                          className="px-2 py-1 rounded-md text-[11.5px] border w-36"
+                          style={{ background: 'var(--agy-card)', borderColor: 'var(--agy-border)', color: 'var(--agy-fg)' }}
+                        />
+                        <button
+                          type="button"
+                          onClick={toggleSortOrder}
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] border cursor-pointer"
+                          style={{ background: 'var(--agy-card)', borderColor: 'var(--agy-border)', color: 'var(--agy-fg-2)' }}
+                        >
+                          <ArrowDownUp className="w-3 h-3" />
+                          {stepOrder === 'desc' ? 'Newest first' : 'Oldest first'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={toggleCompact}
+                          className="px-2 py-1 rounded-md text-[11px] border cursor-pointer"
+                          style={{
+                            background: compactMode ? 'var(--agy-primary-soft)' : 'var(--agy-card)',
+                            borderColor: compactMode ? 'var(--agy-primary)' : 'var(--agy-border)',
+                            color: compactMode ? 'var(--agy-primary)' : 'var(--agy-fg-2)',
+                          }}
+                        >
+                          {compactMode ? 'Compact' : 'Expanded'}
+                        </button>
+                      </div>
+                    </div>
+
+                    {stepsData && (
+                      <div className="flex items-center justify-between gap-2 text-[11.5px] tabular-nums" style={{ color: 'var(--agy-fg-faint)' }}>
+                        <span>
+                          Showing {stepsData.steps.length === 0 ? 0 : currentOffset + 1}–{currentOffset + stepsData.steps.length} of {stepsData.totalSteps} ({stepOrder === 'desc' ? 'newest first' : 'oldest first'})
+                          {totalPages > 1 ? ` · page ${Math.floor(currentOffset / stepsData.limit) + 1}/${totalPages}` : ''}
+                        </span>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={!hasPrevPage}
+                            onClick={() => setStepOffset(Math.max(0, currentOffset - STEP_PAGE_LIMIT))}
+                            className="px-2 py-0.5 rounded border cursor-pointer disabled:opacity-40 disabled:cursor-default"
+                            style={{ background: 'var(--agy-card)', borderColor: 'var(--agy-border)', color: 'var(--agy-fg-2)' }}
+                          >
+                            {stepOrder === 'desc' ? '← Newer' : '← Older'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={!hasNextPage}
+                            onClick={() => setStepOffset(currentOffset + STEP_PAGE_LIMIT)}
+                            className="px-2 py-0.5 rounded border cursor-pointer disabled:opacity-40 disabled:cursor-default"
+                            style={{ background: 'var(--agy-card)', borderColor: 'var(--agy-border)', color: 'var(--agy-fg-2)' }}
+                          >
+                            {stepOrder === 'desc' ? 'Older →' : 'Newer →'}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
             </div>
 
             {/* Tab: Overview */}
@@ -895,123 +1098,9 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
               </div>
             )}
 
-            {/* Tab: On-demand Timeline (Bug #13 + FR #10) */}
+            {/* Tab: On-demand Timeline cards (controls & minimap are parked/pinned above) */}
             {tab === 'timeline' && (
               <div className="space-y-3">
-                {/* 3/4-track Swimlane Minimap */}
-                {minimap.length > 0 && (
-                  <StepSwimlaneMinimap
-                    minimap={minimap}
-                    childrenList={[...detail.children, ...detail.sideQuestions]}
-                    onJumpToStep={(idx) => jumpToStep(idx, false)}
-                    activeStepIndex={highlightedStep}
-                  />
-                )}
-
-                {/* Toolbar */}
-                <div className="flex items-center justify-between gap-2 flex-wrap">
-                  <div className="flex items-center gap-1.5 flex-wrap">
-                    {['', 'USER_INPUT', 'PLANNER_RESPONSE', 'GENERIC', 'SYSTEM_MESSAGE', 'CHECKPOINT'].map((t) => (
-                      <button
-                        key={t || 'all'}
-                        type="button"
-                        onClick={() => {
-                          setStepTypeFilter(t);
-                          setStepOffset(undefined);
-                        }}
-                        className="px-2 py-1 rounded-md text-[11px] border cursor-pointer"
-                        style={{
-                          background: stepTypeFilter === t && !errorsOnly ? 'var(--agy-primary-soft)' : 'var(--agy-card)',
-                          borderColor: stepTypeFilter === t && !errorsOnly ? 'var(--agy-primary)' : 'var(--agy-border)',
-                          color: stepTypeFilter === t && !errorsOnly ? 'var(--agy-primary)' : 'var(--agy-fg-muted)',
-                        }}
-                      >
-                        {t || 'All'}
-                      </button>
-                    ))}
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setErrorsOnly((v) => !v);
-                        setStepOffset(0);
-                      }}
-                      className="px-2 py-1 rounded-md text-[11px] border cursor-pointer font-medium"
-                      style={{
-                        background: errorsOnly ? 'var(--agy-error-soft)' : 'var(--agy-card)',
-                        borderColor: errorsOnly ? 'var(--agy-error)' : 'var(--agy-border)',
-                        color: errorsOnly ? 'var(--agy-error)' : 'var(--agy-fg-muted)',
-                      }}
-                    >
-                      Errors ({detail.errorCount})
-                    </button>
-                  </div>
-
-                  <div className="flex items-center gap-1.5 flex-wrap">
-                    <input
-                      type="search"
-                      value={stepSearch}
-                      onChange={(e) => {
-                        setStepSearch(e.target.value);
-                        setStepOffset(undefined);
-                      }}
-                      placeholder="Search steps…"
-                      className="px-2 py-1 rounded-md text-[11.5px] border w-36"
-                      style={{ background: 'var(--agy-card)', borderColor: 'var(--agy-border)', color: 'var(--agy-fg)' }}
-                    />
-                    <button
-                      type="button"
-                      onClick={toggleSortOrder}
-                      className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] border cursor-pointer"
-                      style={{ background: 'var(--agy-card)', borderColor: 'var(--agy-border)', color: 'var(--agy-fg-2)' }}
-                    >
-                      <ArrowDownUp className="w-3 h-3" />
-                      {stepOrder === 'desc' ? 'Newest first' : 'Oldest first'}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={toggleCompact}
-                      className="px-2 py-1 rounded-md text-[11px] border cursor-pointer"
-                      style={{
-                        background: compactMode ? 'var(--agy-primary-soft)' : 'var(--agy-card)',
-                        borderColor: compactMode ? 'var(--agy-primary)' : 'var(--agy-border)',
-                        color: compactMode ? 'var(--agy-primary)' : 'var(--agy-fg-2)',
-                      }}
-                    >
-                      {compactMode ? 'Compact' : 'Expanded'}
-                    </button>
-                  </div>
-                </div>
-
-                {/* Pagination bar */}
-                {stepsData && (
-                  <div className="flex items-center justify-between gap-2 text-[11.5px] tabular-nums" style={{ color: 'var(--agy-fg-faint)' }}>
-                    <span>
-                      Showing {stepsData.steps.length === 0 ? 0 : currentOffset + 1}–{currentOffset + stepsData.steps.length} of {stepsData.totalSteps} ({stepOrder === 'desc' ? 'newest first' : 'oldest first'})
-                      {totalPages > 1 ? ` · page ${Math.floor(currentOffset / stepsData.limit) + 1}/${totalPages}` : ''}
-                    </span>
-                    <div className="flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        disabled={!hasPrevPage}
-                        onClick={() => setStepOffset(Math.max(0, currentOffset - STEP_PAGE_LIMIT))}
-                        className="px-2 py-0.5 rounded border cursor-pointer disabled:opacity-40 disabled:cursor-default"
-                        style={{ background: 'var(--agy-card)', borderColor: 'var(--agy-border)', color: 'var(--agy-fg-2)' }}
-                      >
-                        {stepOrder === 'desc' ? '← Newer' : '← Older'}
-                      </button>
-                      <button
-                        type="button"
-                        disabled={!hasNextPage}
-                        onClick={() => setStepOffset(currentOffset + STEP_PAGE_LIMIT)}
-                        className="px-2 py-0.5 rounded border cursor-pointer disabled:opacity-40 disabled:cursor-default"
-                        style={{ background: 'var(--agy-card)', borderColor: 'var(--agy-border)', color: 'var(--agy-fg-2)' }}
-                      >
-                        {stepOrder === 'desc' ? 'Older →' : 'Newer →'}
-                      </button>
-                    </div>
-                  </div>
-                )}
-
                 {!stepsData ? (
                   <div className="p-6 text-center text-[13px]" style={{ color: 'var(--agy-fg-muted)' }}>Loading steps…</div>
                 ) : stepsData.steps.length === 0 ? (
@@ -1026,6 +1115,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                         prevStep && s.model && prevStep.model && s.model !== prevStep.model;
                       const isHandoff = s.toolCalls.some((tc) => tc.name === 'exit_plan_mode' || tc.name === 'enter_plan_mode');
                       const isHighlighted = highlightedStep === s.stepIndex;
+                      const isFlashing = jumpFlash?.stepIndex === s.stepIndex;
                       const isExpandedCompact = expandedCompactSteps.has(s.stepIndex);
                       const hasErr = Boolean(s.error || s.status === 'ERROR' || (s.exitCode !== null && s.exitCode !== 0));
 
@@ -1037,8 +1127,9 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                             : (s.error || s.content || '').replace(/\s+/g, ' ').slice(0, 120);
                         return (
                           <button
-                            key={s.stepIndex}
+                            key={isFlashing ? `${s.stepIndex}-${jumpFlash.seq}` : s.stepIndex}
                             id={`step-${s.stepIndex}`}
+                            tabIndex={-1}
                             type="button"
                             onClick={() =>
                               setExpandedCompactSteps((prev) => {
@@ -1047,9 +1138,10 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                                 return next;
                               })
                             }
-                            className="w-full h-9 px-3 flex items-center gap-2 text-left text-[11.5px] hover:opacity-90 cursor-pointer"
+                            className={`w-full h-9 px-3 flex items-center gap-2 text-left text-[11.5px] hover:opacity-90 cursor-pointer ${isFlashing ? 'step-jump-flash' : ''}`}
                             style={{
                               background: isHighlighted ? 'var(--agy-primary-soft)' : hasErr ? 'var(--agy-error-soft)' : 'transparent',
+                              scrollMarginTop: 'var(--inspector-sticky-h, 220px)',
                             }}
                           >
                             <span className="font-mono text-[10.5px] w-10 shrink-0 tabular-nums" style={{ color: 'var(--agy-fg-faint)' }}>
@@ -1085,11 +1177,14 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                             </div>
                           )}
                           <div
+                            key={isFlashing ? `card-${s.stepIndex}-${jumpFlash.seq}` : `card-${s.stepIndex}`}
                             id={`step-${s.stepIndex}`}
-                            className="step-item-cv p-3 rounded-xl border space-y-2"
+                            tabIndex={-1}
+                            className={`step-item-cv p-3 rounded-xl border space-y-2 focus:outline-none ${isFlashing ? 'step-jump-flash' : ''}`}
                             style={{
                               background: 'var(--agy-card)',
                               borderColor: isHighlighted ? 'var(--agy-primary)' : hasErr ? 'var(--agy-error)' : 'var(--agy-border)',
+                              scrollMarginTop: 'var(--inspector-sticky-h, 220px)',
                             }}
                           >
                             <div className="flex items-center justify-between gap-2 flex-wrap">

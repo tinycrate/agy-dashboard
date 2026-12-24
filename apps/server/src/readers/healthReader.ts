@@ -173,6 +173,28 @@ export class HealthReader {
     }
 
     const logDir = join(this.appDataDir, 'log');
+    // Primary source: logFile from daemon/cli-server.json (validated strictly inside logDir; never exposes secrets)
+    if (daemon?.online && existsSync(logDir)) {
+      const daemonPath = join(this.appDataDir, 'daemon', 'cli-server.json');
+      if (existsSync(daemonPath)) {
+        try {
+          const raw = JSON.parse(readFileSync(daemonPath, 'utf-8')) as { logFile?: unknown };
+          if (typeof raw.logFile === 'string' && raw.logFile.trim()) {
+            const logRootReal = realpathSync(logDir);
+            const prefix = logRootReal.endsWith(sep) ? logRootReal : logRootReal + sep;
+            const targetReal = realpathSync(raw.logFile.trim());
+            if (targetReal.startsWith(prefix)) {
+              this.cachedDaemonKey = daemonKey;
+              this.cachedDaemonLogPath = targetReal;
+              return targetReal;
+            }
+          }
+        } catch {
+          // fall through to PID scan
+        }
+      }
+    }
+
     if (existsSync(logDir)) {
       try {
         const candidates = readdirSync(logDir)

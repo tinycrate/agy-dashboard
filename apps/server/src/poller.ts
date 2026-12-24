@@ -827,12 +827,27 @@ export class DashboardState {
       /restart/i.test(health.updater.message ?? '') &&
       !health.updater.appliedByRestart
     ) {
+      const shortUtc = (iso: string | null) =>
+        iso ? `${iso.slice(0, 16).replace('T', ' ')} UTC` : 'unknown time';
+      const detailParts: string[] = [];
+      if (health.daemon.version) {
+        detailParts.push(
+          `Running v${health.daemon.version}${health.daemon.startedAt ? ` (started ${shortUtc(health.daemon.startedAt)})` : ''}`,
+        );
+      }
+      if (health.updater.updatedAt) {
+        detailParts.push(`newer update written ${shortUtc(health.updater.updatedAt)}`);
+      }
+      const detail =
+        detailParts.length > 0
+          ? `${detailParts.join(' · ')} — restart CLI to apply.`
+          : health.updater.message || 'Restart CLI to apply update.';
       alerts.push({
         id: 'update-restart',
         kind: 'update',
         severity: 'low',
         title: 'CLI update ready',
-        detail: health.updater.message || 'Restart CLI to apply update.',
+        detail,
         href: '/system',
       });
     }

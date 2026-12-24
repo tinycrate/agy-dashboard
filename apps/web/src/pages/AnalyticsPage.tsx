@@ -20,8 +20,6 @@ import { CacheTtlTab } from '../components/CacheTtlTab';
 import {
   BAR_CHART_CURSOR,
   CHART_TOOLTIP_CONTENT_STYLE,
-  CHART_TOOLTIP_ITEM_STYLE,
-  CHART_TOOLTIP_LABEL_STYLE,
 } from '../components/ChartTooltip';
 import { ModelBadge } from '../components/ModelBadge';
 import { ModelsPricingTab } from '../components/ModelsPricingTab';
@@ -81,6 +79,8 @@ export function AnalyticsPage({ streamVersion }: AnalyticsPageProps) {
   const [subTab, setSubTab] = useState<AnalyticsSubTab>('usage');
   const [windowKey, setWindowKey] = useState<AnalyticsWindow>(readInitialWindow);
   const [metric, setMetric] = useState<MetricKey>('nonCachedAndOutput');
+  const [hoveredModelKey, setHoveredModelKey] = useState<string | null>(null);
+  const [hoveredFamilyKey, setHoveredFamilyKey] = useState<string | null>(null);
 
   const tzOffsetMin = useMemo(() => new Date().getTimezoneOffset(), []);
   const endpoint = `/api/analytics?window=${windowKey}&tzOffsetMin=${tzOffsetMin}`;
@@ -364,24 +364,69 @@ export function AnalyticsPage({ streamVersion }: AnalyticsPageProps) {
                           outerRadius={76}
                           paddingAngle={2}
                           isAnimationActive={false}
+                          onMouseEnter={(_entry, idx) => setHoveredModelKey(data.byModel[idx]?.key ?? null)}
+                          onMouseLeave={() => setHoveredModelKey(null)}
                         >
-                          {data.byModel.map((m) => <Cell key={m.key} fill={m.color} stroke="var(--agy-card)" strokeWidth={2} />)}
+                          {data.byModel.map((m) => (
+                            <Cell
+                              key={m.key}
+                              fill={m.color}
+                              fillOpacity={hoveredModelKey && hoveredModelKey !== m.key ? 0.35 : 1}
+                              stroke="var(--agy-card)"
+                              strokeWidth={hoveredModelKey === m.key ? 3 : 2}
+                            />
+                          ))}
                         </Pie>
                         <Tooltip
-                          contentStyle={CHART_TOOLTIP_CONTENT_STYLE}
-                          itemStyle={CHART_TOOLTIP_ITEM_STYLE}
-                          labelStyle={CHART_TOOLTIP_LABEL_STYLE}
-                          formatter={(val: number) => [formatMetric(val, metric), METRIC_LABELS[metric]]}
+                          content={({ active, payload }) => {
+                            if (!active || !payload?.length) return null;
+                            const entry = payload[0]?.payload as (UsageBreakdownItem & { val: number }) | undefined;
+                            if (!entry) return null;
+                            const share = modelTotal > 0 ? (entry.val / modelTotal) * 100 : 0;
+                            return (
+                              <div style={{ ...CHART_TOOLTIP_CONTENT_STYLE, padding: '8px 10px', maxWidth: 260 }}>
+                                <div className="flex items-center gap-2 font-semibold mb-1" style={{ color: 'var(--agy-fg)' }}>
+                                  <span className="w-2.5 h-2.5 rounded-full shrink-0" style={{ background: entry.color }} />
+                                  <span className="truncate">{entry.label}</span>
+                                </div>
+                                <div className="text-[11.5px] tabular-nums space-y-0.5" style={{ color: 'var(--agy-fg-2)' }}>
+                                  <div>
+                                    {METRIC_LABELS[metric]}:{' '}
+                                    <strong style={{ color: 'var(--agy-fg)' }}>{formatMetric(entry.val, metric)}</strong>{' '}
+                                    <span style={{ color: 'var(--agy-fg-muted)' }}>({share.toFixed(1)}%)</span>
+                                  </div>
+                                  <div style={{ color: 'var(--agy-fg-muted)' }}>
+                                    {entry.turns.toLocaleString()} turns ·{' '}
+                                    <span style={{ color: hitRateColor(entry.cacheHitPct) }}>
+                                      {entry.cacheHitPct.toFixed(1)}% hit
+                                    </span>
+                                  </div>
+                                </div>
+                              </div>
+                            );
+                          }}
                         />
                       </PieChart>
                     </ResponsiveContainer>
                   </div>
-                  <div className="sm:col-span-7 space-y-2 max-h-60 overflow-y-auto pr-1">
+                  <div className="sm:col-span-7 space-y-1.5 max-h-60 overflow-y-auto pr-1">
                     {data.byModel.map((m) => {
                       const val = valueOf(m, metric);
                       const pct = modelTotal > 0 ? (val / modelTotal) * 100 : 0;
+                      const isHovered = hoveredModelKey === m.key;
+                      const dimmed = hoveredModelKey !== null && !isHovered;
                       return (
-                        <div key={m.key} className="space-y-0.5 text-[11.5px]">
+                        <div
+                          key={m.key}
+                          onMouseEnter={() => setHoveredModelKey(m.key)}
+                          onMouseLeave={() => setHoveredModelKey(null)}
+                          className="space-y-0.5 text-[11.5px] px-2 py-1 rounded-md border-l-2 transition-colors"
+                          style={{
+                            background: isHovered ? 'var(--agy-hover)' : 'transparent',
+                            borderLeftColor: isHovered ? m.color : 'transparent',
+                            opacity: dimmed ? 0.45 : 1,
+                          }}
+                        >
                           <div className="flex items-center justify-between gap-2">
                             <ModelBadge model={m.key} />
                             <div className="flex items-center gap-1.5 shrink-0 tabular-nums">
@@ -451,6 +496,34 @@ export function AnalyticsPage({ streamVersion }: AnalyticsPageProps) {
                 </span>
               )}
             </div>
+            {(metric === 'nonCachedAndOutput' || metric === 'estimatedUsd') && data.families.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5 text-[11.5px]">
+                {data.families.map((fam) => {
+                  const active = hoveredFamilyKey === fam.key;
+                  const dimmed = hoveredFamilyKey !== null && !active;
+                  return (
+                    <button
+                      key={fam.key}
+                      type="button"
+                      onMouseEnter={() => setHoveredFamilyKey(fam.key)}
+                      onMouseLeave={() => setHoveredFamilyKey(null)}
+                      onFocus={() => setHoveredFamilyKey(fam.key)}
+                      onBlur={() => setHoveredFamilyKey(null)}
+                      className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border cursor-default transition-opacity"
+                      style={{
+                        background: active ? `color-mix(in srgb, ${fam.color} 16%, transparent)` : 'var(--agy-bg)',
+                        borderColor: active ? fam.color : 'var(--agy-border)',
+                        color: 'var(--agy-fg-2)',
+                        opacity: dimmed ? 0.45 : 1,
+                      }}
+                    >
+                      <span className="w-2 h-2 rounded-full shrink-0" style={{ background: fam.color }} />
+                      <span>{fam.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
             {chartData.length === 0 ? (
               <div className="py-12 text-center text-[13px]" style={{ color: 'var(--agy-fg-faint)' }}>No timeline buckets in this window.</div>
             ) : (
@@ -467,17 +540,62 @@ export function AnalyticsPage({ streamVersion }: AnalyticsPageProps) {
                     />
                     <Tooltip
                       cursor={BAR_CHART_CURSOR}
-                      contentStyle={CHART_TOOLTIP_CONTENT_STYLE}
-                      itemStyle={CHART_TOOLTIP_ITEM_STYLE}
-                      labelStyle={CHART_TOOLTIP_LABEL_STYLE}
-                      formatter={(val: number, name: string) => [formatMetric(val, metric), name]}
+                      content={({ active, payload, label }) => {
+                        if (!active || !payload?.length) return null;
+                        const row = payload[0]?.payload as { quotaHits?: number } | undefined;
+                        const nonZero = payload
+                          .filter((p) => Number(p.value ?? 0) > 0)
+                          .sort((a, b) => Number(b.value ?? 0) - Number(a.value ?? 0));
+                        const total = nonZero.reduce((acc, p) => acc + Number(p.value ?? 0), 0);
+                        return (
+                          <div style={{ ...CHART_TOOLTIP_CONTENT_STYLE, padding: '8px 10px', minWidth: 190, maxWidth: 280 }}>
+                            <div className="flex items-center justify-between gap-3 mb-1.5 pb-1 border-b" style={{ borderColor: 'var(--agy-border)' }}>
+                              <span className="font-semibold" style={{ color: 'var(--agy-fg)' }}>{label}</span>
+                              {row?.quotaHits ? (
+                                <span className="px-1.5 py-0.5 rounded text-[10px] font-medium" style={{ background: 'var(--agy-error-soft)', color: 'var(--agy-error)' }}>
+                                  {row.quotaHits}× 429
+                                </span>
+                              ) : null}
+                            </div>
+                            {nonZero.length === 0 ? (
+                              <div className="text-[11.5px]" style={{ color: 'var(--agy-fg-faint)' }}>No activity</div>
+                            ) : (
+                              <div className="space-y-1 text-[11.5px] tabular-nums">
+                                {nonZero.map((p) => (
+                                  <div key={String(p.dataKey)} className="flex items-center justify-between gap-3">
+                                    <span className="inline-flex items-center gap-1.5 min-w-0">
+                                      <span className="w-2.5 h-2.5 rounded-sm shrink-0" style={{ background: p.color || 'var(--agy-primary)' }} />
+                                      <span className="truncate" style={{ color: 'var(--agy-fg-2)' }}>{p.name}</span>
+                                    </span>
+                                    <strong style={{ color: 'var(--agy-fg)' }}>{formatMetric(Number(p.value ?? 0), metric)}</strong>
+                                  </div>
+                                ))}
+                                {nonZero.length > 1 && (
+                                  <div className="flex items-center justify-between gap-3 pt-1 mt-1 border-t" style={{ borderColor: 'var(--agy-border)' }}>
+                                    <span style={{ color: 'var(--agy-fg-muted)' }}>Total</span>
+                                    <strong style={{ color: 'var(--agy-fg)' }}>{formatMetric(total, metric)}</strong>
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      }}
                     />
                     {quotaMarkerLabels.map((lbl) => (
                       <ReferenceLine key={lbl} x={lbl} stroke="var(--agy-error)" strokeWidth={2} strokeDasharray="3 3" />
                     ))}
                     {metric === 'nonCachedAndOutput' || metric === 'estimatedUsd'
                       ? data.families.map((fam) => (
-                          <Bar key={fam.key} dataKey={fam.key} stackId="a" fill={fam.color} name={fam.label} isAnimationActive={false} />
+                          <Bar
+                            key={fam.key}
+                            dataKey={fam.key}
+                            stackId="a"
+                            fill={fam.color}
+                            fillOpacity={hoveredFamilyKey && hoveredFamilyKey !== fam.key ? 0.25 : 1}
+                            name={fam.label}
+                            isAnimationActive={false}
+                          />
                         ))
                       : (
                           <Bar
