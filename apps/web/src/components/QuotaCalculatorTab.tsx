@@ -1,104 +1,97 @@
-import type {
-  QuotaAttributionResponse,
-  QuotaPool,
-  UsageSnapshotResponse,
+import {
+  type ParsedQuotaBucket,
+  type QuotaAttributionResponse,
+  type QuotaPool,
+  type UsageSnapshotResponse,
+  parseAgyUsageOutput,
 } from '@agy-dashboard/shared';
-import { RefreshCw } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { RefreshCw, X } from 'lucide-react';
+import { type ClipboardEvent, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { apiFetch, apiMutate } from '../lib/api';
-import { formatUsd } from '../lib/format';
+import { formatDurationMs, formatShortDateTime, formatUsd } from '../lib/format';
 import { ModelBadge } from './ModelBadge';
 
-const STORAGE_KEY = 'agy-quota-calc-v1';
+const STORAGE_KEY = 'agy-quota-calc-v2';
 
 interface CalcInputState {
   pool: QuotaPool;
   windowHours: number;
   remainingPct: number;
-  resetAt: string;
+  resetAtIso: string; // Always canonical UTC ISO 8601
+}
+
+interface PersistedState extends CalcInputState {
+  parsedBuckets: ParsedQuotaBucket[];
 }
 
 function defaultResetIso(hours: number): string {
-  return new Date(Date.now() + hours * 3600_000).toISOString().slice(0, 16);
+  return new Date(Date.now() + hours * 3600_000).toISOString();
 }
 
-function loadSavedState(): CalcInputState {
+function toLocalDateTimeInput(iso: string): string {
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return '';
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function fromLocalDateTimeInput(val: string): string | null {
+  if (!val) return null;
+  const d = new Date(val);
+  return Number.isFinite(d.getTime()) ? d.toISOString() : null;
+}
+
+function pickInitialBucket(buckets: ParsedQuotaBucket[]): ParsedQuotaBucket | null {
+  if (buckets.length === 0) return null;
+  // Prefer the first Gemini bucket with actual usage (< 100%), else any bucket < 100%, else first bucket
+  return (
+    buckets.find((b) => b.pool === 'gemini' && b.remainingPct < 100 && b.windowHours === 5) ??
+    buckets.find((b) => b.pool === 'gemini' && b.remainingPct < 100) ??
+    buckets.find((b) => b.remainingPct < 100) ??
+    buckets[0]!
+  );
+}
+
+function loadSavedState(): PersistedState {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (raw) {
-      const parsed = JSON.parse(raw) as Partial<CalcInputState>;
+      const parsed = JSON.parse(raw) as Partial<PersistedState>;
+      const resetAtIso =
+        typeof parsed.resetAtIso === 'string' && Number.isFinite(Date.parse(parsed.resetAtIso))
+          ? parsed.resetAtIso
+          : defaultResetIso(typeof parsed.windowHours === 'number' ? parsed.windowHours : 5);
       return {
         pool: parsed.pool === '3p' ? '3p' : 'gemini',
         windowHours: typeof parsed.windowHours === 'number' && parsed.windowHours > 0 ? parsed.windowHours : 5,
         remainingPct: typeof parsed.remainingPct === 'number' ? Math.max(0, Math.min(100, parsed.remainingPct)) : 50,
-        resetAt: typeof parsed.resetAt === 'string' && parsed.resetAt ? parsed.resetAt : defaultResetIso(5),
+        resetAtIso,
+        parsedBuckets: Array.isArray(parsed.parsedBuckets) ? parsed.parsedBuckets : [],
       };
     }
   } catch {
     // ignore
   }
-  return { pool: 'gemini', windowHours: 5, remainingPct: 50, resetAt: defaultResetIso(5) };
-}
-
-function parseAgyUsageText(text: string): Partial<CalcInputState> | null {
-  const trimmed = text.trim();
-  if (!trimmed) return null;
-  // 1. JSON format (agy usage --json)
-  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
-    try {
-      const obj = JSON.parse(trimmed) as Record<string, unknown>;
-      const list = Array.isArray(obj)
-        ? obj
-        : Array.isArray(obj.quotas)
-          ? obj.quotas
-          : Array.isArray(obj.limits)
-            ? obj.limits
-            : Array.isArray(obj.data)
-              ? obj.data
-              : [obj];
-      const first = list[0] as Record<string, unknown> | undefined;
-      if (!first) return null;
-      const pctRaw = first.remainingPct ?? first.remaining_pct ?? first.remainingPercent ?? first.remaining;
-      const pct = typeof pctRaw === 'number' ? (pctRaw <= 1 && pctRaw > 0 ? pctRaw * 100 : pctRaw) : Number.parseFloat(String(pctRaw ?? ''));
-      const resetRaw = first.resetAt ?? first.reset_at ?? first.resetsAt ?? first.resets_at;
-      const winRaw = first.windowHours ?? first.window_hours ?? first.window;
-      const groupStr = String(first.group ?? first.pool ?? first.modelGroup ?? '').toLowerCase();
-      return {
-        pool: /claude|gpt|3p|third/.test(groupStr) ? '3p' : 'gemini',
-        ...(Number.isFinite(pct) ? { remainingPct: Math.max(0, Math.min(100, pct)) } : {}),
-        ...(typeof resetRaw === 'string' && Number.isFinite(Date.parse(resetRaw))
-          ? { resetAt: new Date(Date.parse(resetRaw)).toISOString().slice(0, 16) }
-          : {}),
-        ...(typeof winRaw === 'number' && winRaw > 0
-          ? { windowHours: winRaw }
-          : typeof winRaw === 'string' && /week|7d|168/i.test(winRaw)
-            ? { windowHours: 168 }
-            : {}),
-      };
-    } catch {
-      return null;
-    }
-  }
-
-  // 2. Plain text output fallback
-  const pctMatch = /(\d{1,3}(?:\.\d+)?)\s*%\s*(?:left|remaining)?/i.exec(trimmed);
-  const resetIsoMatch = /(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?Z?)/.exec(trimmed);
-  const is3p = /claude|gpt|third.?party|3p/i.test(trimmed) && !/gemini/i.test(trimmed.slice(0, 20));
-  const isWeekly = /week|7d/i.test(trimmed);
-  if (!pctMatch && !resetIsoMatch) return null;
   return {
-    pool: is3p ? '3p' : 'gemini',
-    windowHours: isWeekly ? 168 : 5,
-    ...(pctMatch?.[1] ? { remainingPct: Math.max(0, Math.min(100, Number.parseFloat(pctMatch[1]))) } : {}),
-    ...(resetIsoMatch?.[1] && Number.isFinite(Date.parse(resetIsoMatch[1]))
-      ? { resetAt: new Date(Date.parse(resetIsoMatch[1])).toISOString().slice(0, 16) }
-      : {}),
+    pool: 'gemini',
+    windowHours: 5,
+    remainingPct: 50,
+    resetAtIso: defaultResetIso(5),
+    parsedBuckets: [],
   };
 }
 
 export function QuotaCalculatorTab() {
-  const [form, setForm] = useState<CalcInputState>(loadSavedState);
+  const [initial] = useState<PersistedState>(loadSavedState);
+  const [form, setForm] = useState<CalcInputState>({
+    pool: initial.pool,
+    windowHours: initial.windowHours,
+    remainingPct: initial.remainingPct,
+    resetAtIso: initial.resetAtIso,
+  });
+  const [parsedBuckets, setParsedBuckets] = useState<ParsedQuotaBucket[]>(initial.parsedBuckets);
   const [pasteBox, setPasteBox] = useState('');
   const [pasteNote, setPasteNote] = useState<string | null>(null);
   const [result, setResult] = useState<QuotaAttributionResponse | null>(null);
@@ -107,11 +100,12 @@ export function QuotaCalculatorTab() {
 
   useEffect(() => {
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(form));
+      const payload: PersistedState = { ...form, parsedBuckets };
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
     } catch {
       // ignore
     }
-  }, [form]);
+  }, [form, parsedBuckets]);
 
   useEffect(() => {
     apiFetch<UsageSnapshotResponse>('/api/usage-snapshot')
@@ -121,13 +115,11 @@ export function QuotaCalculatorTab() {
 
   useEffect(() => {
     const ctrl = new AbortController();
-    const resetMs = Date.parse(form.resetAt);
-    const resetParam = Number.isFinite(resetMs) ? new Date(resetMs).toISOString() : '';
     const params = new URLSearchParams({
       pool: form.pool,
       windowHours: String(form.windowHours),
       remainingPct: String(form.remainingPct),
-      ...(resetParam ? { resetAt: resetParam } : {}),
+      resetAt: form.resetAtIso,
     });
     apiFetch<QuotaAttributionResponse>(`/api/analytics/attribution?${params.toString()}`, ctrl.signal)
       .then(setResult)
@@ -135,25 +127,67 @@ export function QuotaCalculatorTab() {
     return () => ctrl.abort();
   }, [form]);
 
-  const applyPaste = () => {
-    const parsed = parseAgyUsageText(pasteBox);
-    if (!parsed) {
-      setPasteNote('Could not parse remaining % or reset time. Paste `agy usage` text or `--json` output, or enter manually below.');
-      return;
+  const selectBucket = (b: ParsedQuotaBucket) => {
+    setForm({
+      pool: b.pool,
+      windowHours: b.windowHours,
+      remainingPct: b.remainingPct,
+      resetAtIso: b.resetAt ?? defaultResetIso(b.windowHours),
+    });
+  };
+
+  const applyParsedText = (rawText: string, sourceLabel = 'pasted output'): boolean => {
+    const buckets = parseAgyUsageOutput(rawText);
+    if (buckets.length === 0) {
+      setPasteNote('Could not parse remaining % or buckets. Paste full `agy usage` text or `--json` output, or enter manually below.');
+      return false;
     }
-    setForm((prev) => ({ ...prev, ...parsed }));
-    setPasteNote('Parsed and applied to calculator inputs.');
+    setParsedBuckets(buckets);
+    const chosen = pickInitialBucket(buckets);
+    if (chosen) selectBucket(chosen);
+    setPasteNote(`Parsed ${buckets.length} bucket${buckets.length > 1 ? 's' : ''} from ${sourceLabel} — pick any card below to switch view.`);
+    return true;
+  };
+
+  const handlePasteEvent = (e: ClipboardEvent<HTMLTextAreaElement>) => {
+    const pasted = e.clipboardData.getData('text');
+    if (pasted && (pasted.includes('%') || pasted.trim().startsWith('{'))) {
+      window.setTimeout(() => {
+        applyParsedText(pasted, 'clipboard');
+      }, 0);
+    }
+  };
+
+  const handlePoolChange = (nextPool: QuotaPool) => {
+    const match = parsedBuckets.find((b) => b.pool === nextPool && b.windowHours === form.windowHours)
+      ?? parsedBuckets.find((b) => b.pool === nextPool);
+    if (match) {
+      selectBucket(match);
+    } else {
+      setForm((p) => ({ ...p, pool: nextPool }));
+    }
+  };
+
+  const handleWindowChange = (nextHours: number) => {
+    const match = parsedBuckets.find((b) => b.pool === form.pool && b.windowHours === nextHours);
+    if (match) {
+      selectBucket(match);
+    } else {
+      setForm((p) => ({ ...p, windowHours: nextHours, resetAtIso: defaultResetIso(nextHours) }));
+    }
+  };
+
+  const clearSnapshot = () => {
+    setParsedBuckets([]);
+    setPasteBox('');
+    setPasteNote(null);
   };
 
   const loadSnapshot = () => {
     if (!snapMeta?.raw) return;
-    const text = JSON.stringify(snapMeta.raw);
+    const text = JSON.stringify(snapMeta.raw, null, 2);
     setPasteBox(text);
-    const parsed = parseAgyUsageText(text);
-    if (parsed) {
-      setForm((prev) => ({ ...prev, ...parsed }));
-      setPasteNote('Loaded server snapshot.');
-    }
+    applyParsedText(text, 'server snapshot');
   };
 
   const syncCli = async () => {
@@ -163,9 +197,7 @@ export function QuotaCalculatorTab() {
       const res = await apiMutate<{ raw: unknown }>('/api/usage-snapshot/sync', 'POST');
       const text = JSON.stringify(res.raw, null, 2);
       setPasteBox(text);
-      const parsed = parseAgyUsageText(text);
-      if (parsed) setForm((prev) => ({ ...prev, ...parsed }));
-      setPasteNote('Synced via opt-in agy usage --json.');
+      applyParsedText(text, 'agy usage --json');
     } catch (err) {
       setPasteNote(`Sync failed: ${(err as Error).message}`);
     } finally {
@@ -178,9 +210,9 @@ export function QuotaCalculatorTab() {
       <div className="p-4 rounded-xl border space-y-3" style={{ background: 'var(--agy-card)' }}>
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h2 className="text-[14px] font-semibold">5h & Weekly Quota Attribution Calculator</h2>
+            <h2 className="text-[14px] font-semibold">5h &amp; Weekly Quota Attribution Calculator</h2>
             <p className="text-[12px]" style={{ color: 'var(--agy-fg-muted)' }}>
-              100% read-only safe: paste <code>agy usage</code> output or enter remaining % manually. Never auto-polls CLI.
+              100% read-only safe: paste your full <code>agy usage</code> or <code>agy usage --json</code> output once, then click any bucket card to inspect 5h or Weekly (7d).
             </p>
           </div>
           <span
@@ -196,20 +228,32 @@ export function QuotaCalculatorTab() {
           <textarea
             value={pasteBox}
             onChange={(e) => setPasteBox(e.target.value)}
+            onPaste={handlePasteEvent}
             rows={3}
-            placeholder="Paste output of `agy usage` or `agy usage --json`…"
+            placeholder="Paste full output of `agy usage`, `agy usage --json`, or Settings quota text…"
             className="w-full p-2.5 rounded-lg border font-mono text-[11.5px] resize-y"
             style={{ background: 'var(--agy-bg)', borderColor: 'var(--agy-border)', color: 'var(--agy-fg)' }}
           />
           <div className="flex items-center gap-2 flex-wrap">
             <button
               type="button"
-              onClick={applyPaste}
+              onClick={() => applyParsedText(pasteBox)}
               className="px-3 py-1.5 rounded-lg text-[12px] font-medium cursor-pointer"
               style={{ background: 'var(--agy-primary)', color: 'var(--agy-primary-fg)' }}
             >
               Parse pasted usage
             </button>
+            {parsedBuckets.length > 0 && (
+              <button
+                type="button"
+                onClick={clearSnapshot}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[12px] border cursor-pointer"
+                style={{ background: 'var(--agy-bg)', borderColor: 'var(--agy-border)', color: 'var(--agy-fg-muted)' }}
+              >
+                <X className="w-3.5 h-3.5" />
+                Clear
+              </button>
+            )}
             {snapMeta?.raw !== null && snapMeta?.raw !== undefined && (
               <button
                 type="button"
@@ -236,13 +280,77 @@ export function QuotaCalculatorTab() {
           </div>
         </div>
 
-        {/* Manual Inputs */}
+        {/* Interactive Parsed Bucket Picker Cards */}
+        {parsedBuckets.length > 0 && (
+          <div className="pt-2 border-t space-y-2" style={{ borderColor: 'var(--agy-border)' }}>
+            <div className="text-[11.5px] font-medium" style={{ color: 'var(--agy-fg-muted)' }}>
+              Choose a quota bucket to view ({parsedBuckets.length} parsed):
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+              {parsedBuckets.map((b) => {
+                const active = form.pool === b.pool && form.windowHours === b.windowHours;
+                const resetMs = b.resetAt ? Date.parse(b.resetAt) - Date.now() : null;
+                const barColor =
+                  b.remainingPct >= 50
+                    ? 'var(--agy-success)'
+                    : b.remainingPct >= 20
+                      ? 'var(--agy-warning)'
+                      : 'var(--agy-error)';
+                return (
+                  <button
+                    key={b.id}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => selectBucket(b)}
+                    className="text-left p-3 rounded-lg border space-y-1.5 cursor-pointer transition-colors"
+                    style={{
+                      background: active ? 'var(--agy-primary-soft)' : 'var(--agy-bg)',
+                      borderColor: active ? 'var(--agy-primary)' : 'var(--agy-border)',
+                    }}
+                  >
+                    <div className="flex items-center justify-between gap-2 text-[11.5px]">
+                      <span className="font-semibold truncate" style={{ color: active ? 'var(--agy-primary)' : 'var(--agy-fg)' }}>
+                        {b.pool === 'gemini' ? 'Gemini' : 'Claude / 3P'}
+                      </span>
+                      <span
+                        className="px-1.5 py-0.5 rounded text-[10px] font-medium shrink-0"
+                        style={{ background: 'var(--agy-elevated)', color: 'var(--agy-fg-2)' }}
+                      >
+                        {b.windowLabel}
+                      </span>
+                    </div>
+                    <div className="flex items-baseline justify-between gap-2">
+                      <span className="text-[18px] font-semibold tabular-nums" style={{ color: barColor }}>
+                        {b.remainingPct.toFixed(b.remainingPct % 1 === 0 ? 0 : 1)}%
+                      </span>
+                      <span className="text-[10.5px] tabular-nums" style={{ color: 'var(--agy-fg-faint)' }}>
+                        {(100 - b.remainingPct).toFixed(b.remainingPct % 1 === 0 ? 0 : 1)}% used
+                      </span>
+                    </div>
+                    <div className="h-1.5 rounded-full overflow-hidden" style={{ background: 'var(--agy-elevated)' }}>
+                      <div className="h-full rounded-full" style={{ width: `${b.remainingPct}%`, background: barColor }} />
+                    </div>
+                    <div className="text-[10.5px] truncate tabular-nums" style={{ color: 'var(--agy-fg-faint)' }} title={b.resetAt ? formatShortDateTime(b.resetAt) : undefined}>
+                      {b.resetAt
+                        ? resetMs !== null && resetMs > 0
+                          ? `Resets in ${formatDurationMs(resetMs)} (${formatShortDateTime(b.resetAt)})`
+                          : `Reset ${formatShortDateTime(b.resetAt)}`
+                        : 'Full · no active timer'}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* Manual Inputs (synced with parsedBuckets & using local timezone cleanly) */}
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 pt-2 border-t" style={{ borderColor: 'var(--agy-border)' }}>
           <label className="block space-y-1 text-[12px]">
             <span style={{ color: 'var(--agy-fg-muted)' }}>Quota Pool</span>
             <select
               value={form.pool}
-              onChange={(e) => setForm((p) => ({ ...p, pool: e.target.value === '3p' ? '3p' : 'gemini' }))}
+              onChange={(e) => handlePoolChange(e.target.value === '3p' ? '3p' : 'gemini')}
               className="w-full px-2.5 py-1.5 rounded-lg border text-[12.5px]"
               style={{ background: 'var(--agy-bg)', borderColor: 'var(--agy-border)', color: 'var(--agy-fg)' }}
             >
@@ -254,10 +362,7 @@ export function QuotaCalculatorTab() {
             <span style={{ color: 'var(--agy-fg-muted)' }}>Window</span>
             <select
               value={form.windowHours}
-              onChange={(e) => {
-                const wh = Number(e.target.value);
-                setForm((p) => ({ ...p, windowHours: wh, resetAt: defaultResetIso(wh) }));
-              }}
+              onChange={(e) => handleWindowChange(Number(e.target.value))}
               className="w-full px-2.5 py-1.5 rounded-lg border text-[12.5px]"
               style={{ background: 'var(--agy-bg)', borderColor: 'var(--agy-border)', color: 'var(--agy-fg)' }}
             >
@@ -271,7 +376,7 @@ export function QuotaCalculatorTab() {
               type="number"
               min={0}
               max={100}
-              step={0.5}
+              step={0.1}
               value={form.remainingPct}
               onChange={(e) => setForm((p) => ({ ...p, remainingPct: Math.max(0, Math.min(100, Number(e.target.value) || 0)) }))}
               className="w-full px-2.5 py-1.5 rounded-lg border text-[12.5px] tabular-nums"
@@ -279,11 +384,14 @@ export function QuotaCalculatorTab() {
             />
           </label>
           <label className="block space-y-1 text-[12px]">
-            <span style={{ color: 'var(--agy-fg-muted)' }}>Reset Time (UTC)</span>
+            <span style={{ color: 'var(--agy-fg-muted)' }}>Reset Time (Local)</span>
             <input
               type="datetime-local"
-              value={form.resetAt}
-              onChange={(e) => setForm((p) => ({ ...p, resetAt: e.target.value }))}
+              value={toLocalDateTimeInput(form.resetAtIso)}
+              onChange={(e) => {
+                const iso = fromLocalDateTimeInput(e.target.value);
+                if (iso) setForm((p) => ({ ...p, resetAtIso: iso }));
+              }}
               className="w-full px-2.5 py-1.5 rounded-lg border text-[12.5px] tabular-nums"
               style={{ background: 'var(--agy-bg)', borderColor: 'var(--agy-border)', color: 'var(--agy-fg)' }}
             />
@@ -314,9 +422,11 @@ export function QuotaCalculatorTab() {
             </div>
             <div className="p-3.5 rounded-xl border" style={{ background: 'var(--agy-card)' }}>
               <div className="text-[12px]" style={{ color: 'var(--agy-fg-muted)' }}>Attributed Pool</div>
-              <div className="text-[22px] font-semibold uppercase mt-0.5">{result.pool}</div>
+              <div className="text-[22px] font-semibold uppercase mt-0.5">
+                {result.pool} · {result.windowHours >= 168 ? '7d' : `${result.windowHours}h`}
+              </div>
               <div className="text-[10.5px] mt-0.5" style={{ color: 'var(--agy-fg-faint)' }}>
-                Window includes 60s grace
+                From {formatShortDateTime(result.windowStart)} (60s grace)
               </div>
             </div>
           </div>
