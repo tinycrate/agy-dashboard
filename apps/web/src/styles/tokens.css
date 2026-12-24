@@ -1,0 +1,251 @@
+@import "tailwindcss";
+
+/*
+ * Antigravity-native monochrome palette.
+ * Dark-first default with zero-debt light mode mapped directly to
+ * <meta name="color-scheme"> per Modern Web Guidance.
+ */
+:root {
+  color-scheme: dark;
+  --agy-bg: #111214;
+  --agy-card: #181a1d;
+  --agy-elevated: #1f2226;
+  --agy-muted: #23262b;
+  --agy-hover: rgba(255, 255, 255, 0.055);
+  --agy-press: rgba(255, 255, 255, 0.095);
+  --agy-border: rgba(255, 255, 255, 0.08);
+  --agy-border-strong: rgba(255, 255, 255, 0.14);
+  --agy-fg: #e8eaed;
+  --agy-fg-2: #c4c9cf;
+  --agy-fg-muted: #9aa0a6;
+  --agy-fg-faint: #6c737c;
+  --agy-primary: #3b82f6;
+  --agy-primary-soft: rgba(59, 130, 246, 0.15);
+  --agy-primary-fg: #ffffff;
+  --agy-success: #7aae66;
+  --agy-success-soft: rgba(122, 174, 102, 0.15);
+  --agy-warning: #cab43e;
+  --agy-warning-soft: rgba(202, 180, 62, 0.16);
+  --agy-error: #d9534f;
+  --agy-error-soft: rgba(217, 83, 79, 0.16);
+  --agy-font: "Google Sans Flex", "Google Sans", "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --agy-mono: "Google Sans Code", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+:root:has(> head > meta[name="color-scheme"][content="light"]) {
+  color-scheme: light;
+  --agy-bg: #f7f7f8;
+  --agy-card: #ffffff;
+  --agy-elevated: #eff0f1;
+  --agy-muted: #e6e7e9;
+  --agy-hover: rgba(0, 0, 0, 0.045);
+  --agy-press: rgba(0, 0, 0, 0.08);
+  --agy-border: rgba(0, 0, 0, 0.08);
+  --agy-border-strong: rgba(0, 0, 0, 0.14);
+  --agy-fg: #1d1f21;
+  --agy-fg-2: #3d4348;
+  --agy-fg-muted: #5d676f;
+  --agy-fg-faint: #8c959c;
+  --agy-primary: #007acc;
+  --agy-primary-soft: rgba(0, 122, 204, 0.12);
+  --agy-primary-fg: #ffffff;
+  --agy-success: #4d8139;
+  --agy-success-soft: rgba(99, 152, 79, 0.15);
+  --agy-warning: #9a7d0a;
+  --agy-warning-soft: rgba(188, 161, 54, 0.18);
+  --agy-error: #b83232;
+  --agy-error-soft: rgba(203, 61, 61, 0.13);
+}
+
+:root:has(> head > meta[name="color-scheme"][content="dark"]) {
+  color-scheme: dark;
+}
+
+@layer base {
+  * {
+    box-sizing: border-box;
+    border-color: var(--agy-border);
+  }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--agy-bg);
+    color: var(--agy-fg);
+    font-family: var(--agy-font);
+    font-size: 14px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  code, pre, .font-mono {
+    font-family: var(--agy-mono);
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Native dialog scroll containment per Modern Web Guidance */
+dialog:modal {
+  overscroll-behavior: contain;
+  background: var(--agy-card);
+  color: var(--agy-fg);
+  border: 1px solid var(--agy-border-strong);
+  border-radius: 12px;
+  padding: 0;
+  max-width: min(720px, calc(100vw - 24px));
+  max-height: calc(100dvh - 32px);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.45);
+}
+
+dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+  background: rgba(0, 0, 0, 0.62);
+  backdrop-filter: blur(3px);
+}
+
+dialog.lightbox-dialog {
+  max-width: min(1200px, calc(100vw - 24px));
+  max-height: calc(100dvh - 24px);
+}
+
+/* Container queries for modular cards and responsive data tables */
+.cq-card {
+  container-type: inline-size;
+}
+
+.table-wrapper {
+  overflow: auto;
+  max-inline-size: 100%;
+  container-type: inline-size;
+  border-radius: 8px;
+}
+
+.table-wrapper table {
+  border-collapse: separate;
+  border-spacing: 0;
+  width: 100%;
+}
+
+.table-wrapper thead {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 1;
+  background: var(--agy-elevated);
+}
+
+@container (width < 600px) {
+  .responsive-table table,
+  .responsive-table thead,
+  .responsive-table tbody,
+  .responsive-table tr,
+  .responsive-table th,
+  .responsive-table td {
+    display: block;
+  }
+
+  .responsive-table thead {
+    display: none;
+  }
+
+  .responsive-table tr {
+    margin-block-end: 0.75rem;
+    border: 1px solid var(--agy-border);
+    border-radius: 8px;
+    padding: 0.5rem 0.75rem;
+    background: var(--agy-card);
+  }
+
+  .responsive-table td {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 0.75rem;
+    padding: 0.3rem 0;
+    border: none;
+  }
+
+  .responsive-table td[data-label]::before {
+    content: attr(data-label);
+    color: var(--agy-fg-muted);
+    font-size: 12px;
+    font-weight: 500;
+    flex-shrink: 0;
+  }
+}
+
+/* Thin subtle scrollbars */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(154, 160, 166, 0.25) transparent;
+}
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(154, 160, 166, 0.24);
+  border-radius: 999px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* Rendered Markdown prose inside artifact viewer */
+.agy-prose h1 { font-size: 1.35rem; font-weight: 600; margin: 0.9rem 0 0.5rem; }
+.agy-prose h2 { font-size: 1.1rem; font-weight: 600; margin: 0.85rem 0 0.45rem; padding-bottom: 0.2rem; border-bottom: 1px solid var(--agy-border); }
+.agy-prose h3 { font-size: 0.98rem; font-weight: 600; margin: 0.7rem 0 0.35rem; }
+.agy-prose p { margin: 0.45rem 0; color: var(--agy-fg-2); }
+.agy-prose ul, .agy-prose ol { margin: 0.4rem 0; padding-left: 1.4rem; color: var(--agy-fg-2); }
+.agy-prose li { margin: 0.2rem 0; }
+.agy-prose a { color: var(--agy-primary); text-decoration: underline; }
+.agy-prose code {
+  font-size: 0.85em;
+  padding: 0.1rem 0.32rem;
+  border-radius: 4px;
+  background: var(--agy-elevated);
+}
+.agy-prose pre {
+  margin: 0.6rem 0;
+  padding: 0.75rem 0.9rem;
+  border-radius: 8px;
+  background: var(--agy-bg);
+  border: 1px solid var(--agy-border);
+  overflow-x: auto;
+  font-size: 12px;
+  line-height: 1.55;
+}
+.agy-prose pre code { padding: 0; background: none; }
+.agy-prose table { width: 100%; border-collapse: collapse; margin: 0.65rem 0; font-size: 12.5px; }
+.agy-prose th, .agy-prose td { border: 1px solid var(--agy-border); padding: 0.35rem 0.55rem; text-align: left; }
+.agy-prose th { background: var(--agy-elevated); font-weight: 600; }
+.agy-prose blockquote {
+  margin: 0.6rem 0;
+  padding: 0.35rem 0.75rem;
+  border-left: 3px solid var(--agy-primary);
+  background: var(--agy-primary-soft);
+  border-radius: 0 6px 6px 0;
+}
+
+@keyframes pulse-dot {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.5; transform: scale(0.86); }
+}
+
+.agy-pulse-dot {
+  animation: pulse-dot 1.8s ease-in-out infinite;
+}
+
+.safe-pb {
+  padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
+}
+
+/* Long transcript performance hint */
+.step-item-cv {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 96px;
+}

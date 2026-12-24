@@ -1,0 +1,32 @@
+services:
+  agy-dashboard:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: agy-dashboard
+    restart: unless-stopped
+    user: "${PUID:-1000}:${PGID:-1000}"
+    read_only: true
+    tmpfs:
+      - /tmp:size=64M
+    mem_limit: 256m
+    environment:
+      GEMINI_DIR: /data/gemini
+      PORT: "3080"
+      HOST: "0.0.0.0"
+      BASE_PATH: "${BASE_PATH:-}"
+      COMPACTION_SOFT_LIMIT: "${COMPACTION_SOFT_LIMIT:-500000}"
+    volumes:
+      - "${GEMINI_DIR:-~/.gemini}:/data/gemini:ro"
+    ports:
+      - "127.0.0.1:${HOST_PORT:-3080}:3080"
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:3080/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s

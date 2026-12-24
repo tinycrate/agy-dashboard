@@ -1,0 +1,17 @@
+{
+  "name": "agy-dashboard",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Read-only monitoring dashboard sidecar for headless agy-cli remote-control instances",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "dev": "pnpm --filter @agy-dashboard/shared build && pnpm -r --parallel dev",
+    "build": "pnpm --filter @agy-dashboard/shared build && pnpm --filter @agy-dashboard/web build && pnpm --filter @agy-dashboard/server build",
+    "start": "node --no-warnings=ExperimentalWarning apps/server/dist/index.js",
+    "test": "pnpm --filter @agy-dashboard/shared build && pnpm --filter @agy-dashboard/server test",
+    "typecheck": "pnpm --filter @agy-dashboard/shared build && pnpm -r typecheck"
+  },
+  "packageManager": "pnpm@10.12.1"
+}

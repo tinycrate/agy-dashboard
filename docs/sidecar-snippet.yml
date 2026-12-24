@@ -1,0 +1,35 @@
+# Copy-paste this service block into your existing agy-cli docker-compose.yml.
+# Replace `gemini_data` with your existing volume name or host bind path.
+services:
+  agy-dashboard:
+    build:
+      context: /path/to/agy-dashboard
+      dockerfile: Dockerfile
+    container_name: agy-dashboard
+    restart: unless-stopped
+    user: "1000:1000"
+    read_only: true
+    tmpfs:
+      - /tmp:size=64M
+    mem_limit: 256m
+    environment:
+      GEMINI_DIR: /data/gemini
+      PORT: "3080"
+      HOST: "0.0.0.0"
+      BASE_PATH: "" # or "/agy-dash" for subpath routing
+      COMPACTION_SOFT_LIMIT: "500000"
+    volumes:
+      # Hard read-only mount — physically prevents interfering with agy-cli
+      - gemini_data:/data/gemini:ro
+    ports:
+      - "127.0.0.1:3080:3080"
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:3080/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
