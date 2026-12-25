@@ -398,8 +398,8 @@ describe('InspectorReader pairing, order=desc, errorsOnly & minimap (Bug #13, FR
     const reader = new InspectorReader(appData);
     const senderSteps = reader.getSteps(senderCid, { order: 'asc' })!.steps;
     expect(senderSteps[0]!.pairedResultSteps).toEqual([
-      { stepIndex: 1, seq: 1, toolName: 'run_command' },
-      { stepIndex: 2, seq: 2, toolName: 'send_message' },
+      { stepIndex: 1, seq: 1, toolName: 'run_command', completedAt: '2026-12-25T10:00:01Z' },
+      { stepIndex: 2, seq: 2, toolName: 'send_message', completedAt: '2026-12-25T10:00:04Z' },
     ]);
     expect(senderSteps[1]!.pairedPlannerStepIndex).toBe(0);
     expect(senderSteps[1]!.pairedPlannerSeq).toBe(0);
@@ -432,5 +432,85 @@ describe('InspectorReader pairing, order=desc, errorsOnly & minimap (Bug #13, FR
     });
     expect(noMatch).toEqual({ conversationId: recvCid, matched: false, stepIndex: null, seq: null });
     expect(reader.resolveMessageStep('bad-id', { direction: 'received', peerId: senderCid })).toBeNull();
+  });
+
+  it('unwraps truncated send_message args and matches using GENERIC Completed At when PLANNER_RESPONSE is 31s earlier', () => {
+    const appData = makeTmp();
+    const senderCid = 'aaaaaaaa-1111-2222-3333-444444444444';
+    const recvCid = 'bbbbbbbb-1111-2222-3333-444444444444';
+    mkdirSync(join(appData, 'brain', senderCid, '.system_generated', 'logs'), { recursive: true });
+    mkdirSync(join(appData, 'brain', recvCid, '.system_generated', 'logs'), { recursive: true });
+
+    const truncatedArg = '"Please implement two crisp UX improvements:\\n\\n### 1. Clear expandable indicators\\n<truncated 2350 bytes>';
+    const fullBody = 'Please implement two crisp UX improvements:\n\n### 1. Clear expandable indicators\nDetails follow.';
+
+    writeFileSync(
+      join(appData, 'brain', senderCid, '.system_generated', 'logs', 'transcript.jsonl'),
+      [
+        JSON.stringify({
+          step_index: 10,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: '2026-12-25T16:46:36Z',
+          tool_calls: [
+            {
+              name: 'send_message',
+              args: {
+                Recipient: JSON.stringify(recvCid),
+                Message: truncatedArg,
+              },
+            },
+          ],
+        }),
+        JSON.stringify({
+          step_index: 11,
+          type: 'GENERIC',
+          status: 'DONE',
+          created_at: '2026-12-25T16:47:07Z',
+          content: 'Created At: 2026-12-25T16:47:07Z\nCompleted At: 2026-12-25T16:47:07Z\nMessage sent.',
+        }),
+      ].join('\n') + '\n',
+    );
+
+    writeFileSync(
+      join(appData, 'brain', recvCid, '.system_generated', 'logs', 'transcript.jsonl'),
+      JSON.stringify({
+        step_index: 5,
+        type: 'SYSTEM_MESSAGE',
+        status: 'DONE',
+        created_at: '2026-12-25T16:47:08Z',
+        content: `[Message] timestamp=2026-12-25T16:47:07Z sender=${senderCid} priority=MESSAGE_PRIORITY_HIGH content=${fullBody}`,
+      }) + '\n',
+    );
+
+    const reader = new InspectorReader(appData);
+    const senderSteps = reader.getSteps(senderCid, { order: 'asc' })!.steps;
+    expect(senderSteps[0]!.pairedResultSteps?.[0]?.completedAt).toBe('2026-12-25T16:47:07Z');
+
+    // Truncated snippet from frontend matches recipient even with exact Completed At timestamp
+    const recvMatch = reader.resolveMessageStep(recvCid, {
+      direction: 'received',
+      peerId: senderCid,
+      timestamp: '2026-12-25T16:47:07Z',
+      snippet: 'Please implement two crisp UX improvements:\n\n### 1. Clear expandable indicators',
+    });
+    expect(recvMatch).toEqual({ conversationId: recvCid, matched: true, stepIndex: 5, seq: 0 });
+
+    // Even without snippet match, widened received window ([-5s, +60s]) catches 31s gap from PLANNER_RESPONSE.created_at
+    const recvTsFallback = reader.resolveMessageStep(recvCid, {
+      direction: 'received',
+      peerId: senderCid,
+      timestamp: '2026-12-25T16:46:36Z',
+    });
+    expect(recvTsFallback).toEqual({ conversationId: recvCid, matched: true, stepIndex: 5, seq: 0 });
+
+    // Reverse direction matches truncated send_message arg cleanly
+    const sentMatch = reader.resolveMessageStep(senderCid, {
+      direction: 'sent',
+      peerId: recvCid,
+      timestamp: '2026-12-25T16:47:07Z',
+      snippet: fullBody,
+    });
+    expect(sentMatch).toEqual({ conversationId: senderCid, matched: true, stepIndex: 10, seq: 0 });
   });
 });

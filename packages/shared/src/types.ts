@@ -164,7 +164,7 @@ export interface StepItem {
   pairedPlannerStepIndex?: number;
   pairedPlannerSeq?: number;
   pairedOriginLabel?: string;
-  pairedResultSteps?: Array<{ stepIndex: number; seq: number; toolName: string; isError?: boolean }>;
+  pairedResultSteps?: Array<{ stepIndex: number; seq: number; toolName: string; isError?: boolean; completedAt?: string }>;
   error: string | null;
   exitCode: number | null;
   mediaCount: number;

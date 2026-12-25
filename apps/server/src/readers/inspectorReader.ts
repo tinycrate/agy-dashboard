@@ -406,11 +406,16 @@ function parseTranscriptAscending(rawText: string): {
           step.pairedPlannerStepIndex = pendingPlannerStep.stepIndex;
           step.pairedPlannerSeq = pendingPlannerStep.seq;
           step.pairedOriginLabel = 'Called by';
+          const completedM = step.content
+            ? /Completed At:\s*(\d{4}-\d{2}-\d{2}T[0-9:.]+Z)/i.exec(step.content)
+            : null;
+          const completedAt = completedM?.[1] ?? step.createdAt ?? undefined;
           (pendingPlannerStep.pairedResultSteps ??= []).push({
             stepIndex: step.stepIndex,
             seq: step.seq,
             toolName: paired.name,
             ...(isStepError(step) ? { isError: true } : {}),
+            ...(completedAt ? { completedAt } : {}),
           });
         }
         pendingIdx += 1;
@@ -1203,6 +1208,7 @@ export class InspectorReader {
       step: StepItem;
       snippetMatch: boolean;
       timeDiffMs: number;
+      signedDeltaMs: number;
     }
 
     const collectCandidates = (pool: StepItem[]): Candidate[] => {
@@ -1218,14 +1224,15 @@ export class InspectorReader {
           const tsMatch = /timestamp=([^ \n]+)/i.exec(s.content);
           const bodyMatch = /content=([\s\S]*)$/i.exec(s.content);
           const msgMs = tsMatch?.[1] ? Date.parse(tsMatch[1]) : (s.createdAt ? Date.parse(s.createdAt) : NaN);
-          const timeDiffMs = Number.isFinite(targetMs) && Number.isFinite(msgMs) ? Math.abs(msgMs - targetMs) : Infinity;
+          const signedDeltaMs = Number.isFinite(targetMs) && Number.isFinite(msgMs) ? msgMs - targetMs : NaN;
+          const timeDiffMs = Number.isFinite(signedDeltaMs) ? Math.abs(signedDeltaMs) : Infinity;
 
           const normContent = bodyMatch?.[1] ? norm(bodyMatch[1]) : norm(s.content);
           const snippetMatch =
             normSnippet.length > 0 &&
             (normContent.startsWith(normSnippet) || (normSnippet.length >= 12 && normContent.includes(normSnippet)));
 
-          out.push({ step: s, snippetMatch, timeDiffMs });
+          out.push({ step: s, snippetMatch, timeDiffMs, signedDeltaMs });
         }
       } else {
         const resultBySeq = new Map<number, StepItem>();
@@ -1247,7 +1254,10 @@ export class InspectorReader {
 
             let refMs = s.createdAt ? Date.parse(s.createdAt) : NaN;
             const resMeta = s.pairedResultSteps?.[idx];
-            if (resMeta) {
+            if (resMeta?.completedAt) {
+              const parsed = Date.parse(resMeta.completedAt);
+              if (Number.isFinite(parsed)) refMs = parsed;
+            } else if (resMeta) {
               const resStep = resultBySeq.get(resMeta.seq);
               const completedM = resStep?.content
                 ? /Completed At:\s*(\d{4}-\d{2}-\d{2}T[0-9:.]+Z)/i.exec(resStep.content)
@@ -1257,8 +1267,9 @@ export class InspectorReader {
                 if (Number.isFinite(parsed)) refMs = parsed;
               }
             }
-            const timeDiffMs = Number.isFinite(targetMs) && Number.isFinite(refMs) ? Math.abs(refMs - targetMs) : Infinity;
-            out.push({ step: s, snippetMatch, timeDiffMs });
+            const signedDeltaMs = Number.isFinite(targetMs) && Number.isFinite(refMs) ? refMs - targetMs : NaN;
+            const timeDiffMs = Number.isFinite(signedDeltaMs) ? Math.abs(signedDeltaMs) : Infinity;
+            out.push({ step: s, snippetMatch, timeDiffMs, signedDeltaMs });
           }
         }
       }
@@ -1274,7 +1285,11 @@ export class InspectorReader {
         return ranked[0]!.step;
       }
       const closeHits = candidates
-        .filter((c) => c.timeDiffMs <= 15_000)
+        .filter((c) =>
+          opts.direction === 'received'
+            ? Number.isFinite(c.signedDeltaMs) && c.signedDeltaMs >= -5_000 && c.signedDeltaMs <= 60_000
+            : c.timeDiffMs <= 15_000,
+        )
         .sort((a, b) => a.timeDiffMs - b.timeDiffMs);
       return closeHits[0]?.step ?? null;
     };

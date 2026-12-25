@@ -148,6 +148,13 @@ export function unwrapArgString(raw: unknown): string {
     } catch {
       s = s.slice(1, -1);
     }
+  } else if (s.startsWith('"')) {
+    s = s
+      .slice(1)
+      .replace(/\s*<truncated\s+\d+\s+bytes>\s*$/i, '')
+      .replace(/\\([nrt"\\])/g, (_, ch: string) =>
+        ch === 'n' ? '\n' : ch === 'r' ? '\r' : ch === 't' ? '\t' : ch,
+      );
   }
   return s;
 }

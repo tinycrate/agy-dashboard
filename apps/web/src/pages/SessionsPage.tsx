@@ -172,6 +172,13 @@ function unwrapToolArg(raw: unknown): string {
     } catch {
       s = s.slice(1, -1);
     }
+  } else if (s.startsWith('"')) {
+    s = s
+      .slice(1)
+      .replace(/\s*<truncated\s+\d+\s+bytes>\s*$/i, '')
+      .replace(/\\([nrt"\\])/g, (_, ch: string) =>
+        ch === 'n' ? '\n' : ch === 'r' ? '\r' : ch === 't' ? '\t' : ch,
+      );
   }
   return s;
 }
@@ -2978,7 +2985,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                                             recipientId,
                                             'received',
                                             detail.id,
-                                            s.createdAt ?? undefined,
+                                            s.pairedResultSteps?.[i]?.completedAt ?? s.createdAt ?? undefined,
                                             msgSnippet,
                                             { stepIndex: s.stepIndex, undone: s.undone },
                                           )
