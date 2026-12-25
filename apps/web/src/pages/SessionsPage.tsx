@@ -262,7 +262,6 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
 
   // A1 & B1 Overview states
   const [ttlScope, setTtlScope] = useState<'self' | 'tree'>('self');
-  const [selectedTrajectoryAgentId, setSelectedTrajectoryAgentId] = useState<string | null>(null);
   const [expandedSubagentIds, setExpandedSubagentIds] = useState<Set<string>>(() => new Set());
   const [showGantt, setShowGantt] = useState(false);
   const [subagentFilter, setSubagentFilter] = useState<'all' | 'running'>('all');
@@ -583,7 +582,6 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
       setExpandedStepFull({});
       setExpandedCompactSeqs(new Set());
       setTtlScope('self');
-      setSelectedTrajectoryAgentId(null);
       setExpandedSubagentIds(new Set());
       setShowGantt(false);
       setSubagentFilter('all');
@@ -1886,18 +1884,6 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
             {/* Tab: Overview */}
             {tab === 'overview' && (() => {
               const allSubagents: ChildConversationSummary[] = [...detail.children, ...detail.sideQuestions];
-              const activeAgent: {
-                id: string;
-                title: string;
-                contextCurve: typeof detail.contextCurve;
-                contextMetrics: typeof detail.contextMetrics;
-                cacheHitByModel: typeof detail.cacheHitByModel;
-              } =
-                (selectedTrajectoryAgentId
-                  ? allSubagents.find((ch) => ch.id === selectedTrajectoryAgentId)
-                  : null) ?? detail;
-              const isViewingSubagent = activeAgent.id !== detail.id;
-              const totalAgents = 1 + allSubagents.length;
               const ttlBuckets = detail.cacheTtl?.bucketsByProvider?.all ?? [];
               const hasTtlEvents = ttlBuckets.some((b) => b.total > 0);
               const ttlEvictions =
@@ -1905,259 +1891,22 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                 detail.cacheTtl.kpis.evictionsShortGap +
                 detail.cacheTtl.kpis.evictionsSysOnlyPartial;
 
-              // For >4 total agents: Main pill + up to 2 running/active subagents + dropdown
-              const prioritySubagents = [...allSubagents]
-                .sort((a, b) => {
-                  if (a.status !== b.status) return a.status === 'RUNNING' ? -1 : 1;
-                  return b.stepCount - a.stepCount;
-                })
-                .slice(0, 2);
-
               return (
               <div className="space-y-4">
                 <section className="p-4 rounded-xl border space-y-3" style={{ background: 'var(--agy-card)' }}>
                   <div className="flex items-center justify-between flex-wrap gap-2">
-                    <div className="flex items-center gap-2.5 flex-wrap min-w-0">
-                      <h3 className="text-[13.5px] font-semibold shrink-0">Context Window Trajectory</h3>
-
-                      {/* B1 Agent Switcher (only shown when subagents/side questions exist) */}
-                      {allSubagents.length > 0 && (
-                        totalAgents <= 4 ? (
-                          <div
-                            role="group"
-                            aria-label="Select agent trajectory"
-                            className="inline-flex items-center gap-0.5 p-0.5 rounded-lg border flex-wrap"
-                            style={{ background: 'var(--agy-bg)', borderColor: 'var(--agy-border)' }}
-                          >
-                            <button
-                              type="button"
-                              aria-pressed={!isViewingSubagent}
-                              onClick={() => setSelectedTrajectoryAgentId(null)}
-                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium cursor-pointer tabular-nums"
-                              style={{
-                                background: !isViewingSubagent ? 'var(--agy-primary-soft)' : 'transparent',
-                                color: !isViewingSubagent ? 'var(--agy-primary)' : 'var(--agy-fg-muted)',
-                              }}
-                            >
-                              {detail.status === 'RUNNING' && <StatusDot status="running" />}
-                              <span>Main · {detail.contextMetrics.justCompacted ? 'cmp' : `${detail.contextMetrics.utilizationPct.toFixed(0)}%`}</span>
-                            </button>
-                            {allSubagents.map((ch) => {
-                              const active = activeAgent.id === ch.id;
-                              const shortTitle = (ch.subagentRole || ch.title).slice(0, 18);
-                              return (
-                                <button
-                                  key={ch.id}
-                                  type="button"
-                                  aria-pressed={active}
-                                  onClick={() => setSelectedTrajectoryAgentId(ch.id)}
-                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium cursor-pointer tabular-nums"
-                                  style={{
-                                    background: active ? 'var(--agy-primary-soft)' : 'transparent',
-                                    color: active ? 'var(--agy-primary)' : 'var(--agy-fg-muted)',
-                                  }}
-                                >
-                                  {ch.status === 'RUNNING' && <StatusDot status="running" />}
-                                  <span className="truncate max-w-[110px]">{shortTitle}</span>
-                                  <span>· {ch.contextMetrics.justCompacted ? 'cmp' : `${ch.contextMetrics.utilizationPct.toFixed(0)}%`}</span>
-                                </button>
-                              );
-                            })}
-                          </div>
-                        ) : (
-                          <div className="flex items-center gap-1.5 flex-wrap">
-                            <div
-                              role="group"
-                              aria-label="Quick agent selector"
-                              className="inline-flex items-center gap-0.5 p-0.5 rounded-lg border"
-                              style={{ background: 'var(--agy-bg)', borderColor: 'var(--agy-border)' }}
-                            >
-                              <button
-                                type="button"
-                                aria-pressed={!isViewingSubagent}
-                                onClick={() => setSelectedTrajectoryAgentId(null)}
-                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium cursor-pointer tabular-nums"
-                                style={{
-                                  background: !isViewingSubagent ? 'var(--agy-primary-soft)' : 'transparent',
-                                  color: !isViewingSubagent ? 'var(--agy-primary)' : 'var(--agy-fg-muted)',
-                                }}
-                              >
-                                {detail.status === 'RUNNING' && <StatusDot status="running" />}
-                                <span>Main · {detail.contextMetrics.justCompacted ? 'cmp' : `${detail.contextMetrics.utilizationPct.toFixed(0)}%`}</span>
-                              </button>
-                              {prioritySubagents.map((ch) => {
-                                const active = activeAgent.id === ch.id;
-                                return (
-                                  <button
-                                    key={ch.id}
-                                    type="button"
-                                    aria-pressed={active}
-                                    onClick={() => setSelectedTrajectoryAgentId(ch.id)}
-                                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium cursor-pointer tabular-nums"
-                                    style={{
-                                      background: active ? 'var(--agy-primary-soft)' : 'transparent',
-                                      color: active ? 'var(--agy-primary)' : 'var(--agy-fg-muted)',
-                                    }}
-                                  >
-                                    {ch.status === 'RUNNING' && <StatusDot status="running" />}
-                                    <span className="truncate max-w-[90px]">{ch.subagentRole || ch.title}</span>
-                                    <span>· {ch.contextMetrics.utilizationPct.toFixed(0)}%</span>
-                                  </button>
-                                );
-                              })}
-                            </div>
-                            <select
-                              aria-label="Select agent trajectory"
-                              value={isViewingSubagent ? activeAgent.id : ''}
-                              onChange={(e) => setSelectedTrajectoryAgentId(e.target.value || null)}
-                              className="px-2 py-1 rounded-md border text-[11.5px] max-w-[180px]"
-                              style={{ background: 'var(--agy-bg)', borderColor: 'var(--agy-border)', color: 'var(--agy-fg-2)' }}
-                            >
-                              <option value="">All ({totalAgents}) — Main</option>
-                              {allSubagents.map((ch) => (
-                                <option key={ch.id} value={ch.id}>
-                                  {ch.status === 'RUNNING' ? '● ' : ''}{(ch.subagentRole || ch.title).slice(0, 30)} ({ch.contextMetrics.utilizationPct.toFixed(0)}%)
-                                </option>
-                              ))}
-                            </select>
-                          </div>
-                        )
-                      )}
-                    </div>
-
-                    <div className="flex items-center gap-2.5 text-[11px] tabular-nums shrink-0" style={{ color: 'var(--agy-fg-faint)' }}>
-                      <span>{activeAgent.contextCurve.length} points</span>
-                      {isViewingSubagent && (
-                        <Link
-                          to={`/sessions/${activeAgent.id}`}
-                          className="inline-flex items-center gap-1 font-medium hover:underline"
-                          style={{ color: 'var(--agy-primary)' }}
-                        >
-                          Open session <ExternalLink className="w-3 h-3" />
-                        </Link>
-                      )}
-                    </div>
+                    <h3 className="text-[13.5px] font-semibold">Context Window Trajectory</h3>
+                    <span className="text-[11px] tabular-nums" style={{ color: 'var(--agy-fg-faint)' }}>
+                      {detail.contextCurve.length} points
+                    </span>
                   </div>
                   <ContextTrajectoryChart
-                    key={activeAgent.id}
-                    curve={activeAgent.contextCurve}
-                    softCompactionLimit={activeAgent.contextMetrics.softCompactionLimit}
-                    cacheHitByModel={activeAgent.cacheHitByModel}
+                    key={detail.id}
+                    curve={detail.contextCurve}
+                    softCompactionLimit={detail.contextMetrics.softCompactionLimit}
+                    cacheHitByModel={detail.cacheHitByModel}
                   />
                 </section>
-
-                {/* FR #2 & #11: Per-model / Planner vs Worker breakdown */}
-                {detail.cacheHitByModel.length > 0 && (
-                  <section className="p-4 rounded-xl border space-y-2.5" style={{ background: 'var(--agy-card)' }}>
-                    <h3 className="text-[13.5px] font-semibold">Models Used &amp; Cache Breakdown</h3>
-                    <div className="table-wrapper responsive-table">
-                      <table>
-                        <thead>
-                          <tr className="text-left text-[11.5px]" style={{ color: 'var(--agy-fg-muted)' }}>
-                            <th className="py-2 px-2">Model</th>
-                            <th className="py-2 px-2 text-right">Turns</th>
-                            <th className="py-2 px-2 text-right">Non-Cached+Out</th>
-                            <th className="py-2 px-2 text-right">Est. USD</th>
-                            <th className="py-2 px-2 text-right">Cache Hit %</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y" style={{ borderColor: 'var(--agy-border)' }}>
-                          {detail.cacheHitByModel.map((m) => (
-                            <tr key={m.model} className="text-[12.5px]">
-                              <td className="py-2 px-2"><ModelBadge model={m.model} short={false} /></td>
-                              <td className="py-2 px-2 text-right tabular-nums" data-label="Turns">{m.turns}</td>
-                              <td className="py-2 px-2 text-right tabular-nums" data-label="Non-Cached+Out">{formatTokens(m.nonCachedAndOutput)}</td>
-                              <td className="py-2 px-2 text-right tabular-nums" data-label="Est. USD">{formatUsd(m.estimatedUsd)}</td>
-                              <td className="py-2 px-2 text-right tabular-nums" data-label="Cache Hit %">
-                                <span
-                                  className="px-1.5 py-0.5 rounded font-semibold text-[11.5px]"
-                                  style={{ background: hitRateSoftBg(m.cacheHitPct), color: hitRateColor(m.cacheHitPct) }}
-                                >
-                                  {m.cacheHitPct.toFixed(1)}%
-                                </span>
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                  </section>
-                )}
-
-                {/* A1: Slim Per-Session Cache Retention Glance Strip */}
-                {hasTtlEvents && (
-                  <section className="px-4 py-3 rounded-xl border space-y-2" style={{ background: 'var(--agy-card)' }}>
-                    <div className="flex items-center justify-between gap-2 flex-wrap">
-                      <h3 className="text-[13px] font-semibold">Cache Retention &amp; TTL</h3>
-                      <button
-                        type="button"
-                        onClick={() => setTab('cache_ttl')}
-                        className="text-[11.5px] font-medium hover:underline cursor-pointer"
-                        style={{ color: 'var(--agy-primary)' }}
-                      >
-                        Full TTL Details →
-                      </button>
-                    </div>
-                    <div className="flex items-center justify-between gap-3 flex-wrap text-[11.5px]">
-                      <div className="flex items-center gap-2 flex-wrap tabular-nums">
-                        <span className="px-2 py-0.5 rounded-md border" style={{ background: 'var(--agy-bg)', borderColor: 'var(--agy-border)' }}>
-                          <span style={{ color: 'var(--agy-fg-muted)' }}>Longest warm: </span>
-                          <strong style={{ color: detail.cacheTtl.kpis.longestWarmHit ? 'var(--agy-success)' : 'var(--agy-fg-faint)' }}>
-                            {detail.cacheTtl.kpis.longestWarmHit
-                              ? `${Math.round(detail.cacheTtl.kpis.longestWarmHit.gapMs / 60_000)}m`
-                              : '—'}
-                          </strong>
-                        </span>
-                        <span className="px-2 py-0.5 rounded-md border" style={{ background: 'var(--agy-bg)', borderColor: 'var(--agy-border)' }}>
-                          <span style={{ color: 'var(--agy-fg-muted)' }}>Evictions: </span>
-                          <strong>{ttlEvictions}</strong>
-                          <span style={{ color: 'var(--agy-fg-faint)' }}>
-                            {' '}({detail.cacheTtl.kpis.evictionsIdleTtl} / {detail.cacheTtl.kpis.evictionsShortGap} / {detail.cacheTtl.kpis.evictionsSysOnlyPartial})
-                          </span>
-                        </span>
-                        <span className="px-2 py-0.5 rounded-md border" style={{ background: 'var(--agy-bg)', borderColor: 'var(--agy-border)' }}>
-                          <span style={{ color: 'var(--agy-fg-muted)' }}>Re-prefill: </span>
-                          <strong>{formatTokens(detail.cacheTtl.kpis.reprefillTokens)}</strong>
-                          <span style={{ color: 'var(--agy-fg-faint)' }}> · {formatUsd(detail.cacheTtl.kpis.reprefillUsd)}</span>
-                        </span>
-                        <span className="px-2 py-0.5 rounded-md border" style={{ background: 'var(--agy-bg)', borderColor: 'var(--agy-border)', color: 'var(--agy-fg-2)' }}>
-                          {detail.cacheTtl.kpis.safeWindowSummary}
-                        </span>
-                      </div>
-                      <div className="flex items-center gap-1" aria-label="Cache survival by idle gap">
-                        {ttlBuckets.map((b) => {
-                          const pct = b.survivalPct;
-                          const bg =
-                            pct === null
-                              ? 'var(--agy-elevated)'
-                              : pct >= 80
-                                ? 'var(--agy-success-soft)'
-                                : pct >= 50
-                                  ? 'var(--agy-warning-soft)'
-                                  : 'var(--agy-error-soft)';
-                          const fg =
-                            pct === null
-                              ? 'var(--agy-fg-faint)'
-                              : pct >= 80
-                                ? 'var(--agy-success)'
-                                : pct >= 50
-                                  ? 'var(--agy-warning)'
-                                  : 'var(--agy-error)';
-                          return (
-                            <span
-                              key={b.key}
-                              title={`${b.label}: ${b.warm}/${b.total}${pct !== null ? ` (${pct.toFixed(1)}%)` : ' (no samples)'}`}
-                              className="px-1.5 py-0.5 rounded text-[10px] font-mono tabular-nums"
-                              style={{ background: bg, color: fg }}
-                            >
-                              {b.label}
-                            </span>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  </section>
-                )}
 
                 {/* FR #8 & B1: Subagent / Swarm Sparklines Table FIRST + Collapsible Gantt */}
                 {allSubagents.length > 0 && (() => {
@@ -2352,17 +2101,6 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                                             <span>{ch.title}</span>
                                           </span>
                                           <div className="flex items-center gap-3 text-[11.5px]">
-                                            <button
-                                              type="button"
-                                              onClick={() => {
-                                                setSelectedTrajectoryAgentId(ch.id);
-                                                rightPaneRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
-                                              }}
-                                              className="hover:underline cursor-pointer"
-                                              style={{ color: 'var(--agy-primary)' }}
-                                            >
-                                              View in top chart ↑
-                                            </button>
                                             <Link
                                               to={`/sessions/${ch.id}`}
                                               className="inline-flex items-center gap-1 hover:underline"
@@ -2370,6 +2108,14 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                                             >
                                               Open session <ExternalLink className="w-3 h-3" />
                                             </Link>
+                                            <button
+                                              type="button"
+                                              onClick={() => toggleSubagentDrawer(ch.id)}
+                                              className="hover:underline cursor-pointer"
+                                              style={{ color: 'var(--agy-fg-muted)' }}
+                                            >
+                                              Close
+                                            </button>
                                           </div>
                                         </div>
                                         <ContextTrajectoryChart
@@ -2391,6 +2137,119 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                   </section>
                   );
                 })()}
+
+                {/* FR #2 & #11: Per-model / Planner vs Worker breakdown */}
+                {detail.cacheHitByModel.length > 0 && (
+                  <section className="p-4 rounded-xl border space-y-2.5" style={{ background: 'var(--agy-card)' }}>
+                    <h3 className="text-[13.5px] font-semibold">Models Used &amp; Cache Breakdown</h3>
+                    <div className="table-wrapper responsive-table">
+                      <table>
+                        <thead>
+                          <tr className="text-left text-[11.5px]" style={{ color: 'var(--agy-fg-muted)' }}>
+                            <th className="py-2 px-2">Model</th>
+                            <th className="py-2 px-2 text-right">Turns</th>
+                            <th className="py-2 px-2 text-right">Non-Cached+Out</th>
+                            <th className="py-2 px-2 text-right">Est. USD</th>
+                            <th className="py-2 px-2 text-right">Cache Hit %</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y" style={{ borderColor: 'var(--agy-border)' }}>
+                          {detail.cacheHitByModel.map((m) => (
+                            <tr key={m.model} className="text-[12.5px]">
+                              <td className="py-2 px-2"><ModelBadge model={m.model} short={false} /></td>
+                              <td className="py-2 px-2 text-right tabular-nums" data-label="Turns">{m.turns}</td>
+                              <td className="py-2 px-2 text-right tabular-nums" data-label="Non-Cached+Out">{formatTokens(m.nonCachedAndOutput)}</td>
+                              <td className="py-2 px-2 text-right tabular-nums" data-label="Est. USD">{formatUsd(m.estimatedUsd)}</td>
+                              <td className="py-2 px-2 text-right tabular-nums" data-label="Cache Hit %">
+                                <span
+                                  className="px-1.5 py-0.5 rounded font-semibold text-[11.5px]"
+                                  style={{ background: hitRateSoftBg(m.cacheHitPct), color: hitRateColor(m.cacheHitPct) }}
+                                >
+                                  {m.cacheHitPct.toFixed(1)}%
+                                </span>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </section>
+                )}
+
+                {/* A1: Slim Per-Session Cache Retention Glance Strip */}
+                {hasTtlEvents && (
+                  <section className="px-4 py-3 rounded-xl border space-y-2" style={{ background: 'var(--agy-card)' }}>
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <h3 className="text-[13px] font-semibold">Cache Retention &amp; TTL</h3>
+                      <button
+                        type="button"
+                        onClick={() => setTab('cache_ttl')}
+                        className="text-[11.5px] font-medium hover:underline cursor-pointer"
+                        style={{ color: 'var(--agy-primary)' }}
+                      >
+                        Full TTL Details →
+                      </button>
+                    </div>
+                    <div className="flex items-center justify-between gap-3 flex-wrap text-[11.5px]">
+                      <div className="flex items-center gap-2 flex-wrap tabular-nums">
+                        <span className="px-2 py-0.5 rounded-md border" style={{ background: 'var(--agy-bg)', borderColor: 'var(--agy-border)' }}>
+                          <span style={{ color: 'var(--agy-fg-muted)' }}>Longest warm: </span>
+                          <strong style={{ color: detail.cacheTtl.kpis.longestWarmHit ? 'var(--agy-success)' : 'var(--agy-fg-faint)' }}>
+                            {detail.cacheTtl.kpis.longestWarmHit
+                              ? `${Math.round(detail.cacheTtl.kpis.longestWarmHit.gapMs / 60_000)}m`
+                              : '—'}
+                          </strong>
+                        </span>
+                        <span className="px-2 py-0.5 rounded-md border" style={{ background: 'var(--agy-bg)', borderColor: 'var(--agy-border)' }}>
+                          <span style={{ color: 'var(--agy-fg-muted)' }}>Evictions: </span>
+                          <strong>{ttlEvictions}</strong>
+                          <span style={{ color: 'var(--agy-fg-faint)' }}>
+                            {' '}({detail.cacheTtl.kpis.evictionsIdleTtl} / {detail.cacheTtl.kpis.evictionsShortGap} / {detail.cacheTtl.kpis.evictionsSysOnlyPartial})
+                          </span>
+                        </span>
+                        <span className="px-2 py-0.5 rounded-md border" style={{ background: 'var(--agy-bg)', borderColor: 'var(--agy-border)' }}>
+                          <span style={{ color: 'var(--agy-fg-muted)' }}>Re-prefill: </span>
+                          <strong>{formatTokens(detail.cacheTtl.kpis.reprefillTokens)}</strong>
+                          <span style={{ color: 'var(--agy-fg-faint)' }}> · {formatUsd(detail.cacheTtl.kpis.reprefillUsd)}</span>
+                        </span>
+                        <span className="px-2 py-0.5 rounded-md border" style={{ background: 'var(--agy-bg)', borderColor: 'var(--agy-border)', color: 'var(--agy-fg-2)' }}>
+                          {detail.cacheTtl.kpis.safeWindowSummary}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1" aria-label="Cache survival by idle gap">
+                        {ttlBuckets.map((b) => {
+                          const pct = b.survivalPct;
+                          const bg =
+                            pct === null
+                              ? 'var(--agy-elevated)'
+                              : pct >= 80
+                                ? 'var(--agy-success-soft)'
+                                : pct >= 50
+                                  ? 'var(--agy-warning-soft)'
+                                  : 'var(--agy-error-soft)';
+                          const fg =
+                            pct === null
+                              ? 'var(--agy-fg-faint)'
+                              : pct >= 80
+                                ? 'var(--agy-success)'
+                                : pct >= 50
+                                  ? 'var(--agy-warning)'
+                                  : 'var(--agy-error)';
+                          return (
+                            <span
+                              key={b.key}
+                              title={`${b.label}: ${b.warm}/${b.total}${pct !== null ? ` (${pct.toFixed(1)}%)` : ' (no samples)'}`}
+                              className="px-1.5 py-0.5 rounded text-[10px] font-mono tabular-nums"
+                              style={{ background: bg, color: fg }}
+                            >
+                              {b.label}
+                            </span>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </section>
+                )}
 
                 {/* Bug #13: Expandable General Errors section */}
                 {detail.errors.length > 0 && (
