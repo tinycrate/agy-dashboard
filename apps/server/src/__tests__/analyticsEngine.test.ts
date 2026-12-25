@@ -174,14 +174,14 @@ describe('computeUsageAnalytics, Cache TTL, Velocity & Quota Attribution', () =>
       turnLedger: [
         { stepIndex: 1, tsMs: now - 4 * 3600_000, model: 'gemini-4-neon-high', inputTokens: 1_000_000, cacheReadTokens: 0, outputTokens: 100_000, isCheckpoint: false, isQuotaError: false },
         { stepIndex: 2, tsMs: now - 5 * 60_000, model: 'gemini-4-neon-high', inputTokens: 30_000, cacheReadTokens: 120_000, outputTokens: 0, isCheckpoint: false, isQuotaError: false },
-        { stepIndex: 3, tsMs: now - 5 * 60_000, model: 'claude-opus-5-5-high', inputTokens: 500_000, cacheReadTokens: 0, outputTokens: 0, isCheckpoint: false, isQuotaError: false },
+        { stepIndex: 3, tsMs: now - 5 * 60_000, model: 'claude-opus-5-5-high', inputTokens: 500_000, cacheReadTokens: 0, outputTokens: 15_000, isCheckpoint: false, isQuotaError: false },
       ],
       quotaHits: [],
     } as unknown as TranscriptStats);
 
     const vel = compute5hVelocityAndRollOff(tr, now);
     expect(vel.burnVelocity15mPerMin).toBeGreaterThan(0);
-    expect(vel.burnVelocity15mTotalPerMin).toBe(Math.round((30_000 + 120_000 + 500_000) / 15));
+    expect(vel.burnVelocity15mOutputPerMin).toBe(1000);
     expect(vel.next1hTokens).toBe(1_100_000);
     expect(vel.rollOffStartsAt).toBe(new Date(now - 4 * 3600_000 + 5 * 3600_000).toISOString());
     expect(vel.firstHourTokens).toBe(1_100_000);
@@ -243,7 +243,7 @@ describe('computeUsageAnalytics, Cache TTL, Velocity & Quota Attribution', () =>
     const empty = compute5hVelocityAndRollOff(new Map(), now);
     expect(empty).toEqual({
       burnVelocity15mPerMin: 0,
-      burnVelocity15mTotalPerMin: 0,
+      burnVelocity15mOutputPerMin: 0,
       burnVelocity15mUsdPerHr: 0,
       next1hTokens: 0,
       next1hUsd: 0,

@@ -206,13 +206,13 @@ export function PulsePage({ streamVersion }: PulsePageProps) {
           <div className="flex items-baseline gap-2 flex-wrap">
             <span className="text-[24px] font-semibold tabular-nums leading-tight">{data.counts.runningConversations}</span>
             {data.counts.runningConversations > 0 &&
-              (data.velocity5h.burnVelocity15mPerMin > 0 || data.velocity5h.burnVelocity15mTotalPerMin > 0) && (
+              (data.velocity5h.burnVelocity15mPerMin > 0 || data.velocity5h.burnVelocity15mOutputPerMin > 0) && (
                 <span
                   className="text-[11px] font-semibold px-1.5 py-0.5 rounded tabular-nums"
                   style={{ background: 'var(--agy-elevated)', color: 'var(--agy-fg-2)' }}
-                  title={`15m rolling pace: ${formatTokens(data.velocity5h.burnVelocity15mPerMin)} non-cached+out/min · ${formatTokens(data.velocity5h.burnVelocity15mTotalPerMin)} total/min · Est. ${formatUsd(data.velocity5h.burnVelocity15mUsdPerHr)}/hr`}
+                  title={`15m rolling pace: ${formatTokens(data.velocity5h.burnVelocity15mPerMin)} non-cached+out/min · ${formatTokens(data.velocity5h.burnVelocity15mOutputPerMin)} output/min · Est. ${formatUsd(data.velocity5h.burnVelocity15mUsdPerHr)}/hr`}
                 >
-                  {formatTokens(data.velocity5h.burnVelocity15mPerMin)}/m · {formatTokens(data.velocity5h.burnVelocity15mTotalPerMin)}/m total
+                  {formatTokens(data.velocity5h.burnVelocity15mPerMin)}/m · {formatTokens(data.velocity5h.burnVelocity15mOutputPerMin)}/m output
                 </span>
               )}
           </div>

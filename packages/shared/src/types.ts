@@ -488,7 +488,7 @@ export interface CacheTtlInsights {
 
 export interface RollOffEstimate {
   burnVelocity15mPerMin: number;
-  burnVelocity15mTotalPerMin: number;
+  burnVelocity15mOutputPerMin: number;
   burnVelocity15mUsdPerHr: number;
   /** Exact non-cached + output tokens aging out of the local 5h rolling window in the next 60 minutes. */
   next1hTokens: number;
