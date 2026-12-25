@@ -48,7 +48,7 @@ import { ModelBadge } from '../components/ModelBadge';
 import { SessionGanttChart } from '../components/SessionGanttChart';
 import { StatusDot } from '../components/StatusDot';
 import { StepSwimlaneMinimap } from '../components/StepSwimlaneMinimap';
-import { apiFetch, apiFetchSWR, getCached } from '../lib/api';
+import { apiFetch, apiFetchSWR, getBasePath, getCached } from '../lib/api';
 import {
   formatBytes,
   formatRelativeTime,
@@ -291,7 +291,9 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
   const [includeNonZeroExits, setIncludeNonZeroExits] = useState(true);
   const [execErrorCount, setExecErrorCount] = useState<number | null>(null);
   const [nonZeroExitCount, setNonZeroExitCount] = useState(0);
-  const [showUndone, setShowUndone] = useState(false);
+  const [showUndone, setShowUndone] = useState(
+    () => searchParams.get('undone') === '1' || searchParams.get('undone') === 'true',
+  );
   const [undoneCount, setUndoneCount] = useState(0);
   const [stepSearch, setStepSearch] = useState('');
   const [debouncedStepSearch, setDebouncedStepSearch] = useState('');
@@ -626,6 +628,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
     prevSelectedRef.current = selectedId;
     prevLinkKeyRef.current = linkKey;
 
+    const paramUndone = searchParams.get('undone') === '1' || searchParams.get('undone') === 'true';
     if (convChanged) {
       fetchGenRef.current += 1;
       scrollAnchorRef.current = null;
@@ -637,7 +640,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
       setPendingNewSteps(0);
       setJumpRequest(null);
       setMinimap([]);
-      setShowUndone(false);
+      setShowUndone(paramUndone);
       setUndoneCount(0);
       setExecErrorCount(null);
       setNonZeroExitCount(0);
@@ -673,6 +676,9 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
       autoLoadUnlockAtRef.current = Date.now() + 350;
     }
 
+    if (!convChanged && paramUndone) {
+      setShowUndone(true);
+    }
     const paramTab = searchParams.get('tab') as InspectorTab | null;
     if (paramTab && ['overview', 'timeline', 'context', 'cache_ttl', 'tasks', 'messages', 'files', 'artifacts'].includes(paramTab)) {
       setTab(paramTab);
@@ -1398,6 +1404,38 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
     setSearchParams(next, { replace: true });
   };
 
+  const selectTab = (nextTab: InspectorTab) => {
+    setTab(nextTab);
+    const next = new URLSearchParams(searchParams);
+    if (nextTab === 'overview') {
+      next.delete('tab');
+      next.delete('step');
+      next.delete('errorsOnly');
+      next.delete('undone');
+    } else {
+      next.set('tab', nextTab);
+      if (nextTab !== 'timeline') {
+        next.delete('step');
+        next.delete('errorsOnly');
+        next.delete('undone');
+      }
+    }
+    prevLinkKeyRef.current = `${selectedId ?? ''}?${next.toString()}`;
+    setSearchParams(next, { replace: true });
+  };
+
+  const stampCurrentTimelineStepInHistory = (stepIndex: number, isUndone?: boolean) => {
+    if (!selectedId || typeof window === 'undefined') return;
+    const params = new URLSearchParams();
+    params.set('tab', 'timeline');
+    params.set('step', String(stepIndex));
+    if (isUndone || showUndone) params.set('undone', '1');
+    const bp = getBasePath();
+    const stampedUrl = `${bp}/sessions/${encodeURIComponent(selectedId)}?${params.toString()}`;
+    window.history.replaceState(window.history.state, '', stampedUrl);
+    prevLinkKeyRef.current = `${selectedId}?${params.toString()}`;
+  };
+
   const resolveAndJumpToPeerMessage = async (
     linkKey: string,
     targetId: string,
@@ -1405,7 +1443,11 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
     peerId: string,
     timestamp?: string,
     snippet?: string,
+    originStep?: { stepIndex: number; undone?: boolean },
   ) => {
+    if (originStep) {
+      stampCurrentTimelineStepInHistory(originStep.stepIndex, originStep.undone);
+    }
     if (!UUID_LIKE_RE.test(targetId) || !UUID_LIKE_RE.test(peerId)) {
       navigate(`/sessions/${targetId}?tab=timeline`);
       return;
@@ -1826,11 +1868,11 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                           softCompactionLimit={detail.contextMetrics.softCompactionLimit}
                           onBrowseAll={() => {
                             setContextFocusRequest({ category: null, seq: ++contextFocusSeqRef.current });
-                            setTab('context');
+                            selectTab('context');
                           }}
                           onSelectCategory={(catKey) => {
                             setContextFocusRequest({ category: catKey, seq: ++contextFocusSeqRef.current });
-                            setTab('context');
+                            selectTab('context');
                           }}
                         />
                       );
@@ -1899,7 +1941,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                           type="button"
                           role="tab"
                           aria-selected={active}
-                          onClick={() => setTab(key)}
+                          onClick={() => selectTab(key)}
                           className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-t-lg text-[12.5px] font-medium whitespace-nowrap cursor-pointer"
                           style={{
                             color: active ? 'var(--agy-primary)' : 'var(--agy-fg-muted)',
@@ -2445,7 +2487,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                       <h3 className="text-[13px] font-semibold">Cache Retention &amp; TTL</h3>
                       <button
                         type="button"
-                        onClick={() => setTab('cache_ttl')}
+                        onClick={() => selectTab('cache_ttl')}
                         className="text-[11.5px] font-medium hover:underline cursor-pointer"
                         style={{ color: 'var(--agy-primary)' }}
                       >
@@ -2871,9 +2913,14 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                                   const resStep = s.pairedResultSteps?.[i];
                                   return (
                                     <div key={i} className="inline-flex items-start flex-wrap gap-1 min-w-0 max-w-full has-[details[open]]:w-full">
-                                      <details className="text-[11.5px] min-w-0 max-w-full open:w-full">
-                                        <summary className="cursor-pointer px-2 py-0.5 rounded font-mono inline-block max-w-full truncate align-bottom" style={{ background: 'var(--agy-elevated)', color: 'var(--agy-fg-2)' }}>
-                                          {tc.name}
+                                      <details className="group text-[11.5px] min-w-0 max-w-full open:w-full">
+                                        <summary
+                                          title="Click to inspect tool arguments"
+                                          className="inline-flex items-center gap-1 list-none [&::-webkit-details-marker]:hidden cursor-pointer px-2 py-0.5 rounded border font-mono max-w-full transition-colors hover:opacity-90"
+                                          style={{ background: 'var(--agy-elevated)', borderColor: 'var(--agy-border)', color: 'var(--agy-fg-2)' }}
+                                        >
+                                          <ChevronRight className="w-3 h-3 shrink-0 transition-transform group-open:rotate-90" style={{ color: 'var(--agy-fg-muted)' }} aria-hidden="true" />
+                                          <span className="truncate">{tc.name}</span>
                                         </summary>
                                         <pre className="mt-1 p-2 rounded min-w-0 max-w-full overflow-x-auto whitespace-pre-wrap [overflow-wrap:anywhere] text-[11px]" style={{ background: 'var(--agy-bg)' }}>
                                           {JSON.stringify(tc.args, null, 2)}
@@ -2913,6 +2960,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                                     <div key={linkKey} className="inline-flex items-center gap-2 flex-wrap px-2 py-1 rounded-md border text-[11px]" style={{ background: 'var(--agy-bg)', borderColor: 'var(--agy-border)' }}>
                                       <Link
                                         to={`/sessions/${recipientId}`}
+                                        onClick={() => stampCurrentTimelineStepInHistory(s.stepIndex, s.undone)}
                                         className="font-medium hover:underline"
                                         style={{ color: 'var(--agy-primary)' }}
                                       >
@@ -2929,6 +2977,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                                             detail.id,
                                             s.createdAt ?? undefined,
                                             msgSnippet,
+                                            { stepIndex: s.stepIndex, undone: s.undone },
                                           )
                                         }
                                         className="hover:underline cursor-pointer disabled:opacity-60"
@@ -2946,6 +2995,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                                     <Link
                                       key={`spawn-${s.seq}`}
                                       to={`/sessions/${childId}`}
+                                      onClick={() => stampCurrentTimelineStepInHistory(s.stepIndex, s.undone)}
                                       className="inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] font-medium hover:underline"
                                       style={{ background: 'var(--agy-bg)', borderColor: 'var(--agy-border)', color: 'var(--agy-primary)' }}
                                     >
@@ -2961,6 +3011,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                                     <div key={linkKey} className="inline-flex items-center gap-2 flex-wrap px-2 py-1 rounded-md border text-[11px]" style={{ background: 'var(--agy-bg)', borderColor: 'var(--agy-border)' }}>
                                       <Link
                                         to={`/sessions/${meta.sender}`}
+                                        onClick={() => stampCurrentTimelineStepInHistory(s.stepIndex, s.undone)}
                                         className="font-medium hover:underline"
                                         style={{ color: 'var(--agy-primary)' }}
                                       >
@@ -2977,6 +3028,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                                             detail.id,
                                             meta.timestamp ?? s.createdAt ?? undefined,
                                             meta.content,
+                                            { stepIndex: s.stepIndex, undone: s.undone },
                                           )
                                         }
                                         className="hover:underline cursor-pointer disabled:opacity-60"
