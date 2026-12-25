@@ -1,12 +1,16 @@
 import { closeSync, createReadStream, existsSync, fstatSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync } from 'node:fs';
-import { extname, join, resolve, sep } from 'node:path';
+import { basename, extname, join, relative, resolve, sep } from 'node:path';
 import { createInterface } from 'node:readline';
+import { fileURLToPath } from 'node:url';
 import type {
   AgentMessageItem,
   BrainArtifact,
+  ContextBrowserItem,
   ContextCompositionCategory,
   ContextCompositionCategoryKey,
   ContextCompositionResponse,
+  ContextMcpOverheadInfo,
+  ContextRuleInfo,
   StepItem,
   StepMinimapItem,
   StepsResponse,
@@ -54,6 +58,211 @@ function isSkillReadCall(name: string, args: unknown): boolean {
   const pathStr = typeof raw === 'string' ? raw : '';
   const lower = pathStr.toLowerCase();
   return lower.includes('skill.md') || lower.includes('/skills/') || lower.includes('\\skills\\');
+}
+
+const MAX_RULE_BYTES = 65_536;
+const MAX_RULE_CHARS = 16_000;
+const MAX_COMPOSITION_CACHE = 2;
+
+function collapsePreview(raw: string, max = 160): string {
+  const flat = raw.replace(/\s+/g, ' ').trim();
+  if (flat.length <= max) return flat;
+  return `${flat.slice(0, max - 1)}…`;
+}
+
+function getToolArgString(args: unknown): { key: string; value: string } | null {
+  if (!args || typeof args !== 'object') return null;
+  const rec = args as Record<string, unknown>;
+  for (const key of ['Path', 'TargetFile', 'AbsolutePath', 'path', 'file_path', 'CommandLine', 'toolSummary', 'query', 'Query', 'Url', 'url']) {
+    const v = rec[key];
+    if (typeof v === 'string' && v.trim()) return { key, value: v.trim() };
+  }
+  return null;
+}
+
+function extractToolTarget(name: string, args: unknown): string {
+  const found = getToolArgString(args);
+  if (!found) return '';
+  if (found.key === 'CommandLine') return collapsePreview(found.value, 50);
+  if (found.key === 'Path' || found.key === 'TargetFile' || found.key === 'AbsolutePath' || found.key === 'path' || found.key === 'file_path') {
+    return basename(found.value) || found.value;
+  }
+  if (name === 'run_command') return collapsePreview(found.value, 50);
+  return collapsePreview(found.value, 50);
+}
+
+function extractSkillLabel(pathStr: string): string {
+  if (!pathStr) return 'unknown';
+  const normalized = pathStr.replace(/\\/g, '/');
+  const base = basename(normalized);
+  if (base.toLowerCase() === 'skill.md') {
+    const parts = normalized.split('/').filter(Boolean);
+    if (parts.length >= 2) return parts[parts.length - 2]!;
+  }
+  return base || pathStr;
+}
+
+function extractUserInputSummary(content: string): { title: string; preview: string } {
+  let cleaned = content;
+  const reqMatch = /<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/i.exec(cleaned);
+  if (reqMatch?.[1]) {
+    cleaned = reqMatch[1];
+  } else {
+    cleaned = cleaned
+      .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, ' ')
+      .replace(/<USER_REQUEST>|<\/USER_REQUEST>/gi, ' ');
+  }
+  const preview = collapsePreview(cleaned, 160);
+  const title = collapsePreview(cleaned, 72) || 'User prompt';
+  return { title, preview };
+}
+
+function extractSystemMessageSummary(content: string): { title: string; subtitle?: string; preview: string } {
+  const preview = collapsePreview(content, 160);
+  if (content.includes('[Message]')) {
+    const senderMatch = /sender=([^\s\]]+)/i.exec(content);
+    const bodyMatch = /content=([\s\S]+)/i.exec(content);
+    return {
+      title: bodyMatch?.[1] ? `Subagent message: ${collapsePreview(bodyMatch[1], 56)}` : 'Subagent message',
+      ...(senderMatch?.[1] ? { subtitle: senderMatch[1] } : {}),
+      preview,
+    };
+  }
+  const taskMatch = /Task id "([^"]+)" finished/i.exec(content);
+  if (taskMatch?.[1]) {
+    return {
+      title: 'Background task finished',
+      subtitle: taskMatch[1],
+      preview,
+    };
+  }
+  return {
+    title: 'System message',
+    preview,
+  };
+}
+
+function toFsPath(uriOrPath: string): string | null {
+  if (!uriOrPath) return null;
+  if (uriOrPath.startsWith('file://')) {
+    try {
+      return fileURLToPath(uriOrPath);
+    } catch {
+      return null;
+    }
+  }
+  return uriOrPath;
+}
+
+function readBoundedUtf8(filePath: string, maxBytes: number): { text: string; truncatedByBytes: boolean } {
+  const fd = openSync(filePath, 'r');
+  try {
+    const st = fstatSync(fd);
+    const toRead = Math.min(st.size, maxBytes);
+    const buf = Buffer.allocUnsafe(toRead);
+    let offset = 0;
+    while (offset < toRead) {
+      const n = readSync(fd, buf, offset, toRead - offset, offset);
+      if (n <= 0) break;
+      offset += n;
+    }
+    return {
+      text: buf.subarray(0, offset).toString('utf-8'),
+      truncatedByBytes: st.size > maxBytes,
+    };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+export function readContextRules(geminiDir: string, workspacePaths: string[] = []): ContextRuleInfo[] {
+  const rules: ContextRuleInfo[] = [];
+  const seenReal = new Set<string>();
+  const prefixWsName = workspacePaths.length > 1;
+
+  const pushRuleFile = (
+    filePath: string,
+    allowedRoot: string,
+    scope: 'global' | 'workspace',
+    relPath: string,
+  ) => {
+    try {
+      if (!existsSync(filePath) || !existsSync(allowedRoot)) return;
+      const realRoot = realpathSync(allowedRoot);
+      const rootPrefix = realRoot.endsWith(sep) ? realRoot : realRoot + sep;
+      const real = realpathSync(filePath);
+      if (!real.startsWith(rootPrefix)) return;
+      if (seenReal.has(real)) return;
+      const st = statSync(real);
+      if (!st.isFile()) return;
+      seenReal.add(real);
+
+      const { text: raw, truncatedByBytes } = readBoundedUtf8(real, MAX_RULE_BYTES);
+      const truncated = raw.length > MAX_RULE_CHARS || truncatedByBytes
+        ? `${raw.slice(0, MAX_RULE_CHARS)}\n\n… [truncated at ${MAX_RULE_CHARS.toLocaleString()} chars]`
+        : raw;
+      const chars = raw.length;
+      rules.push({
+        name: basename(filePath),
+        scope,
+        relPath,
+        chars,
+        estimatedTokens: Math.round(chars / 4),
+        preview: collapsePreview(raw, 160),
+        content: truncated,
+      });
+    } catch {
+      // gracefully ignore unreadable/unmounted paths
+    }
+  };
+
+  // 1. Global rules: <geminiDir>/config/rules/*.md
+  const globalRulesDir = join(geminiDir, 'config', 'rules');
+  try {
+    if (existsSync(globalRulesDir)) {
+      const entries = readdirSync(globalRulesDir, { withFileTypes: true });
+      for (const ent of entries) {
+        if (!ent.isFile() || !ent.name.toLowerCase().endsWith('.md')) continue;
+        pushRuleFile(
+          join(globalRulesDir, ent.name),
+          globalRulesDir,
+          'global',
+          `config/rules/${ent.name}`,
+        );
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  // 2. Workspace rules: AGENTS.md, GEMINI.md, .agents/rules/*.md
+  for (const rawWs of workspacePaths) {
+    const wsRoot = toFsPath(rawWs);
+    if (!wsRoot) continue;
+    try {
+      if (!existsSync(wsRoot)) continue;
+      const wsLabel = basename(wsRoot);
+      const fmtRel = (rel: string) => (prefixWsName && wsLabel ? `${wsLabel}/${rel}` : rel);
+      for (const fname of ['AGENTS.md', 'GEMINI.md']) {
+        const fp = join(wsRoot, fname);
+        pushRuleFile(fp, wsRoot, 'workspace', fmtRel(fname));
+      }
+      const wsRulesDir = join(wsRoot, '.agents', 'rules');
+      if (existsSync(wsRulesDir)) {
+        const entries = readdirSync(wsRulesDir, { withFileTypes: true });
+        for (const ent of entries) {
+          if (!ent.isFile() || !ent.name.toLowerCase().endsWith('.md')) continue;
+          const fp = join(wsRulesDir, ent.name);
+          const rel = relative(wsRoot, fp) || `.agents/rules/${ent.name}`;
+          pushRuleFile(fp, wsRoot, 'workspace', fmtRel(rel));
+        }
+      }
+    } catch {
+      // ignore unmounted workspace
+    }
+  }
+
+  return rules;
 }
 
 const MIME_BY_EXT: Record<string, string> = {
@@ -258,6 +467,11 @@ interface ParsedTranscriptCacheEntry {
   undoneCount: number;
 }
 
+interface CompositionCacheEntry {
+  sig: string;
+  data: ContextCompositionResponse;
+}
+
 /**
  * Strictly ON-DEMAND reader. Keeps only a tiny bounded LRU cache (4 transcripts)
  * for instant pagination & sort-order toggles without blowing 24/7 idle RAM.
@@ -265,6 +479,7 @@ interface ParsedTranscriptCacheEntry {
 export class InspectorReader {
   private appDataDir: string;
   private parsedCache = new Map<string, ParsedTranscriptCacheEntry>();
+  private compositionCache = new Map<string, CompositionCacheEntry>();
 
   constructor(appDataDir: string) {
     this.appDataDir = appDataDir;
@@ -349,12 +564,18 @@ export class InspectorReader {
   async getFullStep(convId: string, stepIndex: number, seq?: number): Promise<StepsResponse | null> {
     if (!this.assertValidConvId(convId)) return null;
     if (seq === undefined && !Number.isFinite(stepIndex)) return null;
-    const fullPath = join(this.appDataDir, 'brain', convId, '.system_generated', 'logs', 'transcript_full.jsonl');
-    if (!existsSync(fullPath)) {
+    const logsDir = join(this.appDataDir, 'brain', convId, '.system_generated', 'logs');
+    const fullPath = join(logsDir, 'transcript_full.jsonl');
+    const compactPath = join(logsDir, 'transcript.jsonl');
+    const hasFull = existsSync(fullPath);
+    const hasCompact = !hasFull && existsSync(compactPath);
+    if (!hasFull && !hasCompact) {
       return { conversationId: convId, totalSteps: 0, offset: 0, limit: 1, steps: [], isFull: true };
     }
+    const usedFullFile = hasFull;
+    const targetPath = hasFull ? fullPath : compactPath;
 
-    const input = createReadStream(fullPath, { encoding: 'utf-8' });
+    const input = createReadStream(targetPath, { encoding: 'utf-8' });
     const rl = createInterface({ input, crlfDelay: Infinity });
     let lastMatch: { obj: Record<string, unknown>; lineIdx: number } | null = null;
     let lineIdx = -1;
@@ -383,7 +604,7 @@ export class InspectorReader {
               offset: 0,
               limit: 1,
               steps: [step],
-              isFull: true,
+              isFull: usedFullFile,
             };
           }
           continue;
@@ -406,24 +627,38 @@ export class InspectorReader {
           offset: 0,
           limit: 1,
           steps: [step],
-          isFull: true,
+          isFull: usedFullFile,
         };
       }
-      return { conversationId: convId, totalSteps: 0, offset: 0, limit: 1, steps: [], isFull: true };
+      return { conversationId: convId, totalSteps: 0, offset: 0, limit: 1, steps: [], isFull: usedFullFile };
     } finally {
       rl.close();
       input.destroy();
     }
   }
 
-  async getContextComposition(convId: string): Promise<ContextCompositionResponse | null> {
+  async getContextComposition(
+    convId: string,
+    opts?: {
+      includeItems?: boolean;
+      geminiDir?: string;
+      workspacePaths?: string[];
+      activeMcpServers?: ContextMcpOverheadInfo[];
+    },
+  ): Promise<ContextCompositionResponse | null> {
     if (!this.assertValidConvId(convId)) return null;
+    const includeItems = Boolean(opts?.includeItems);
     const logsDir = join(this.appDataDir, 'brain', convId, '.system_generated', 'logs');
     const fullPath = join(logsDir, 'transcript_full.jsonl');
     const compactPath = join(logsDir, 'transcript.jsonl');
     const hasFull = existsSync(fullPath);
     const hasCompact = !hasFull && existsSync(compactPath);
     const sourceFile: 'transcript_full' | 'transcript' = hasFull ? 'transcript_full' : 'transcript';
+
+    const rules = includeItems && opts?.geminiDir
+      ? readContextRules(opts.geminiDir, opts.workspacePaths ?? [])
+      : undefined;
+    const activeMcpServers = includeItems ? (opts?.activeMcpServers ?? []) : undefined;
 
     if (!hasFull && !hasCompact) {
       return {
@@ -434,10 +669,35 @@ export class InspectorReader {
         sourceFile,
         mediaCount: 0,
         categories: [],
+        ...(includeItems ? { items: [], rules: rules ?? [], activeMcpServers: activeMcpServers ?? [] } : {}),
       };
     }
 
+    const targetPath = hasFull ? fullPath : compactPath;
+    let fileSig = '';
+    try {
+      const st = statSync(targetPath);
+      fileSig = `${st.size}:${st.mtimeMs}:${sourceFile}`;
+    } catch {
+      fileSig = '';
+    }
+    const cacheKey = `${convId}:${includeItems ? '1' : '0'}`;
+    if (fileSig) {
+      const cached = this.compositionCache.get(cacheKey);
+      if (cached && cached.sig === fileSig) {
+        if (includeItems) {
+          return {
+            ...cached.data,
+            rules: rules ?? [],
+            activeMcpServers: activeMcpServers ?? [],
+          };
+        }
+        return cached.data;
+      }
+    }
+
     interface LightRecord {
+      seq: number;
       stepIndex: number;
       type: string;
       contentChars: number;
@@ -450,18 +710,27 @@ export class InspectorReader {
       outputTokens: number;
       isSkillOutput: boolean;
       undone?: boolean;
+      items?: ContextBrowserItem[];
+    }
+
+    interface PendingCallMeta {
+      name: string;
+      isSkill: boolean;
+      target: string;
+      fullPath: string;
     }
 
     const records: LightRecord[] = [];
-    let pendingIsSkill: boolean[] = [];
+    let pendingCalls: PendingCallMeta[] = [];
     let pendingIdx = 0;
     let prevStepIndex: number | null = null;
+    let lineIdx = -1;
 
-    const targetPath = hasFull ? fullPath : compactPath;
     const input = createReadStream(targetPath, { encoding: 'utf-8' });
     const rl = createInterface({ input, crlfDelay: Infinity });
     try {
       for await (const line of rl) {
+        lineIdx += 1;
         if (!line.trim()) continue;
         let obj: Record<string, unknown>;
         try {
@@ -469,47 +738,208 @@ export class InspectorReader {
         } catch {
           continue;
         }
+        const seq = lineIdx;
         const stepIndex = typeof obj.step_index === 'number' ? obj.step_index : 0;
         const type = typeof obj.type === 'string' ? obj.type : 'UNKNOWN';
+        const timestamp = typeof obj.created_at === 'string' ? obj.created_at : null;
+        const model = typeof obj.model === 'string' ? obj.model : undefined;
+        const exitCode = typeof obj.exit_code === 'number' ? obj.exit_code : null;
 
         if (prevStepIndex !== null && stepIndex <= prevStepIndex) {
-          pendingIsSkill = [];
+          pendingCalls = [];
           pendingIdx = 0;
         }
         prevStepIndex = stepIndex;
 
-        const contentChars = typeof obj.content === 'string' ? obj.content.length : 0;
-        const errorChars = typeof obj.error === 'string' ? obj.error.length : 0;
-        const thinkingChars = typeof obj.thinking === 'string' ? obj.thinking.length : 0;
+        const content = typeof obj.content === 'string' ? obj.content : '';
+        const errorStr = typeof obj.error === 'string' ? obj.error : '';
+        const thinkingStr = typeof obj.thinking === 'string' ? obj.thinking : '';
+        const contentChars = content.length;
+        const errorChars = errorStr.length;
+        const thinkingChars = thinkingStr.length;
         const mediaCount = Array.isArray(obj.media) ? obj.media.length : 0;
         const inputTokens = typeof obj.input_tokens === 'number' ? obj.input_tokens : 0;
         const cacheReadTokens = typeof obj.cache_read_tokens === 'number' ? obj.cache_read_tokens : 0;
         const outputTokens = typeof obj.output_tokens === 'number' ? obj.output_tokens : 0;
 
         let toolArgsChars = 0;
+        let toolCallNames: string[] = [];
+        let toolCallCount = 0;
+        let toolCallsPreview = '';
         if (type === 'PLANNER_RESPONSE' && Array.isArray(obj.tool_calls) && obj.tool_calls.length > 0) {
-          const skillsFlags: boolean[] = [];
+          const nextPending: PendingCallMeta[] = [];
+          const previewParts: string[] = [];
           for (const tc of obj.tool_calls) {
             const rec = (tc ?? {}) as { name?: unknown; args?: unknown };
             const name = typeof rec.name === 'string' ? rec.name : 'unknown';
-            skillsFlags.push(isSkillReadCall(name, rec.args));
+            const isSkill = isSkillReadCall(name, rec.args);
+            const argObj = rec.args && typeof rec.args === 'object' ? (rec.args as Record<string, unknown>) : null;
+            const rawPath = argObj
+              ? (argObj.Path ?? argObj.AbsolutePath ?? argObj.path ?? argObj.file_path ?? '')
+              : '';
+            const fullArgPath = typeof rawPath === 'string' ? rawPath : '';
+            const target = extractToolTarget(name, rec.args);
+            nextPending.push({ name, isSkill, target, fullPath: fullArgPath });
+            if (includeItems) {
+              toolCallNames.push(name);
+              previewParts.push(target ? `${name}(${target})` : name);
+            }
             try {
               toolArgsChars += JSON.stringify(tc).length;
             } catch {
               toolArgsChars += name.length;
             }
           }
-          pendingIsSkill = skillsFlags;
+          toolCallCount = nextPending.length;
+          if (includeItems) {
+            toolCallsPreview = collapsePreview(previewParts.join(' · '), 160);
+          }
+          pendingCalls = nextPending;
           pendingIdx = 0;
         }
 
-        let isSkillOutput = false;
-        if (type === 'GENERIC' && pendingIdx < pendingIsSkill.length) {
-          isSkillOutput = Boolean(pendingIsSkill[pendingIdx]);
+        let paired: PendingCallMeta | null = null;
+        if (type === 'GENERIC' && pendingIdx < pendingCalls.length) {
+          paired = pendingCalls[pendingIdx]!;
           pendingIdx += 1;
+        }
+        const isSkillOutput = Boolean(paired?.isSkill);
+
+        const recItems: ContextBrowserItem[] | undefined = includeItems ? [] : undefined;
+        if (recItems) {
+          if (type === 'CHECKPOINT' && contentChars > 0) {
+            recItems.push({
+              id: `${seq}:checkpoint_summary`,
+              seq,
+              stepIndex,
+              category: 'checkpoint_summary',
+              title: 'Compaction Summary',
+              subtitle: `Step #${stepIndex}`,
+              preview: collapsePreview(content, 160),
+              estimatedTokens: Math.round(contentChars / 4),
+              chars: contentChars,
+              timestamp,
+            });
+          } else if (type === 'USER_INPUT' && contentChars > 0) {
+            const ui = extractUserInputSummary(content);
+            recItems.push({
+              id: `${seq}:user_input`,
+              seq,
+              stepIndex,
+              category: 'user_input',
+              title: ui.title,
+              preview: ui.preview,
+              estimatedTokens: Math.round(contentChars / 4),
+              chars: contentChars,
+              timestamp,
+              ...(mediaCount > 0 ? { mediaCount } : {}),
+            });
+          } else if (type === 'SYSTEM_MESSAGE' && contentChars > 0) {
+            const sm = extractSystemMessageSummary(content);
+            recItems.push({
+              id: `${seq}:system_messages`,
+              seq,
+              stepIndex,
+              category: 'system_messages',
+              title: sm.title,
+              ...(sm.subtitle ? { subtitle: sm.subtitle } : {}),
+              preview: sm.preview,
+              estimatedTokens: Math.round(contentChars / 4),
+              chars: contentChars,
+              timestamp,
+            });
+          } else if (type === 'PLANNER_RESPONSE') {
+            if (contentChars > 0) {
+              recItems.push({
+                id: `${seq}:assistant_text`,
+                seq,
+                stepIndex,
+                category: 'assistant_text',
+                title: 'Assistant reply',
+                ...(model ? { subtitle: model } : {}),
+                preview: collapsePreview(content, 160),
+                estimatedTokens: Math.round(contentChars / 4),
+                chars: contentChars,
+                timestamp,
+              });
+            }
+            if (thinkingChars > 0) {
+              recItems.push({
+                id: `${seq}:thinking`,
+                seq,
+                stepIndex,
+                category: 'thinking',
+                title: 'Thinking',
+                ...(model ? { subtitle: model } : {}),
+                preview: collapsePreview(thinkingStr, 160),
+                estimatedTokens: Math.round(thinkingChars / 4),
+                chars: thinkingChars,
+                timestamp,
+              });
+            }
+            if (toolArgsChars > 0) {
+              const shownNames = toolCallNames.slice(0, 3).join(', ');
+              const extraCount = toolCallNames.length - 3;
+              const title = toolCallNames.length > 0
+                ? `${shownNames}${extraCount > 0 ? ` +${extraCount} more` : ''}`
+                : 'Tool calls';
+              recItems.push({
+                id: `${seq}:tool_calls`,
+                seq,
+                stepIndex,
+                category: 'tool_calls',
+                title,
+                subtitle: `${toolCallCount} call${toolCallCount === 1 ? '' : 's'}`,
+                preview: toolCallsPreview,
+                estimatedTokens: Math.round(toolArgsChars / 4),
+                chars: toolArgsChars,
+                timestamp,
+              });
+            }
+          } else if (type === 'GENERIC') {
+            const totalChars = contentChars + errorChars;
+            if (totalChars > 0) {
+              const bodyText = content || errorStr;
+              if (isSkillOutput) {
+                const skillLabel = extractSkillLabel(paired?.fullPath || paired?.target || '');
+                recItems.push({
+                  id: `${seq}:skills`,
+                  seq,
+                  stepIndex,
+                  category: 'skills',
+                  title: `Skill: ${skillLabel}`,
+                  ...(paired?.fullPath ? { subtitle: paired.fullPath } : {}),
+                  preview: collapsePreview(bodyText, 160),
+                  estimatedTokens: Math.round(totalChars / 4),
+                  chars: totalChars,
+                  timestamp,
+                  ...(mediaCount > 0 ? { mediaCount } : {}),
+                });
+              } else {
+                const title = paired
+                  ? `${paired.name}${paired.target ? `: ${paired.target}` : ''}`
+                  : 'Tool output';
+                const subtitle = exitCode !== null && exitCode !== 0 ? `exit ${exitCode}` : undefined;
+                recItems.push({
+                  id: `${seq}:tool_outputs`,
+                  seq,
+                  stepIndex,
+                  category: 'tool_outputs',
+                  title,
+                  ...(subtitle ? { subtitle } : {}),
+                  preview: collapsePreview(bodyText, 160),
+                  estimatedTokens: Math.round(totalChars / 4),
+                  chars: totalChars,
+                  timestamp,
+                  ...(mediaCount > 0 ? { mediaCount } : {}),
+                });
+              }
+            }
+          }
         }
 
         records.push({
+          seq,
           stepIndex,
           type,
           contentChars,
@@ -521,6 +951,7 @@ export class InspectorReader {
           cacheReadTokens,
           outputTokens,
           isSkillOutput,
+          ...(recItems && recItems.length > 0 ? { items: recItems } : {}),
         });
       }
     } finally {
@@ -548,6 +979,7 @@ export class InspectorReader {
         sourceFile,
         mediaCount: 0,
         categories: [],
+        ...(includeItems ? { items: [], rules: rules ?? [], activeMcpServers: activeMcpServers ?? [] } : {}),
       };
     }
 
@@ -591,7 +1023,11 @@ export class InspectorReader {
     };
 
     let mediaCount = 0;
+    const browserItems: ContextBrowserItem[] | undefined = includeItems ? [] : undefined;
     for (const r of slice) {
+      if (browserItems && r.items) {
+        browserItems.push(...r.items);
+      }
       if (r.type === 'CHECKPOINT') {
         if (r.contentChars > 0) {
           charsByKey.checkpoint_summary += r.contentChars;
@@ -674,7 +1110,7 @@ export class InspectorReader {
       })
       .filter((c) => c.estimatedTokens > 0);
 
-    return {
+    const baseData: ContextCompositionResponse = {
       conversationId: convId,
       actualContextTokens,
       estimatedTranscriptTokens,
@@ -682,7 +1118,25 @@ export class InspectorReader {
       sourceFile,
       mediaCount,
       categories,
+      ...(includeItems ? { items: browserItems ?? [] } : {}),
     };
+
+    if (fileSig) {
+      if (this.compositionCache.size >= MAX_COMPOSITION_CACHE) {
+        const oldestKey = this.compositionCache.keys().next().value;
+        if (oldestKey) this.compositionCache.delete(oldestKey);
+      }
+      this.compositionCache.set(cacheKey, { sig: fileSig, data: baseData });
+    }
+
+    if (includeItems) {
+      return {
+        ...baseData,
+        rules: rules ?? [],
+        activeMcpServers: activeMcpServers ?? [],
+      };
+    }
+    return baseData;
   }
 
   getMinimap(

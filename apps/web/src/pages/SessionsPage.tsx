@@ -2,6 +2,7 @@ import type {
   AgentMessageItem,
   BrainArtifact,
   ChildConversationSummary,
+  ContextCompositionCategoryKey,
   ContextCompositionResponse,
   ConversationDetail,
   ConversationSummary,
@@ -28,12 +29,14 @@ import {
   Layers,
   Mail,
   Network,
+  PieChart,
   Terminal,
 } from 'lucide-react';
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { CacheHitPopover } from '../components/CacheHitPopover';
 import { CacheTtlTab } from '../components/CacheTtlTab';
+import { ContextBrowserTab } from '../components/ContextBrowserTab';
 import { ContextCompositionBar } from '../components/ContextCompositionBar';
 import { ContextGauge } from '../components/ContextGauge';
 import { ContextTrajectoryChart } from '../components/ContextTrajectoryChart';
@@ -59,7 +62,7 @@ interface SessionsPageProps {
   streamVersion: number;
 }
 
-type InspectorTab = 'overview' | 'timeline' | 'cache_ttl' | 'tasks' | 'messages' | 'files' | 'artifacts';
+type InspectorTab = 'overview' | 'timeline' | 'context' | 'cache_ttl' | 'tasks' | 'messages' | 'files' | 'artifacts';
 type TimelineOrder = 'desc' | 'asc';
 
 const TIMELINE_ORDER_KEY = 'agy-timeline-order';
@@ -232,7 +235,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
 
   const initialTabParam = searchParams.get('tab') as InspectorTab | null;
   const [tab, setTab] = useState<InspectorTab>(() =>
-    initialTabParam && ['overview', 'timeline', 'cache_ttl', 'tasks', 'messages', 'files', 'artifacts'].includes(initialTabParam)
+    initialTabParam && ['overview', 'timeline', 'context', 'cache_ttl', 'tasks', 'messages', 'files', 'artifacts'].includes(initialTabParam)
       ? initialTabParam
       : 'overview',
   );
@@ -275,12 +278,18 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
   const [showGantt, setShowGantt] = useState(false);
   const [subagentFilter, setSubagentFilter] = useState<'all' | 'running'>('all');
 
-  // On-demand context composition breakdown
+  // On-demand context composition breakdown & Context Browser
   const [compositionOpen, setCompositionOpen] = useState(false);
   const [compositionData, setCompositionData] = useState<ContextCompositionResponse | null>(null);
   const [compositionLoading, setCompositionLoading] = useState(false);
   const [compositionError, setCompositionError] = useState<string | null>(null);
   const lastCompositionFetchRef = useRef<{ id: string; stepCount: number } | null>(null);
+  const [contextFocusRequest, setContextFocusRequest] = useState<{ category: ContextCompositionCategoryKey | null; seq: number } | null>(null);
+  const contextFocusSeqRef = useRef(0);
+  const [contextBrowserData, setContextBrowserData] = useState<ContextCompositionResponse | null>(null);
+  const [contextBrowserLoading, setContextBrowserLoading] = useState(false);
+  const [contextBrowserError, setContextBrowserError] = useState<string | null>(null);
+  const lastContextBrowserFetchRef = useRef<{ id: string; stepCount: number } | null>(null);
 
   const [tasks, setTasks] = useState<TaskLogSummary[] | null>(null);
   const [selectedTask, setSelectedTask] = useState<TaskLogContentResponse | null>(null);
@@ -606,6 +615,11 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
       setCompositionLoading(false);
       setCompositionError(null);
       lastCompositionFetchRef.current = null;
+      setContextFocusRequest(null);
+      setContextBrowserData(null);
+      setContextBrowserLoading(false);
+      setContextBrowserError(null);
+      lastContextBrowserFetchRef.current = null;
       setTasks(null);
       setSelectedTask(null);
       setMessages(null);
@@ -621,7 +635,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
     }
 
     const paramTab = searchParams.get('tab') as InspectorTab | null;
-    if (paramTab && ['overview', 'timeline', 'cache_ttl', 'tasks', 'messages', 'files', 'artifacts'].includes(paramTab)) {
+    if (paramTab && ['overview', 'timeline', 'context', 'cache_ttl', 'tasks', 'messages', 'files', 'artifacts'].includes(paramTab)) {
       setTab(paramTab);
     } else if (convChanged) {
       setTab('overview');
@@ -1079,9 +1093,47 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
     return () => ctrl.abort();
   }, [selectedId, compositionOpen, streamVersion, detail?.status, detail?.stepCount]);
 
+  // On-demand fetch for full Context Browser tab (includeItems=true)
+  useEffect(() => {
+    if (!selectedId || tab !== 'context') return;
+    const stepCount = detail?.stepCount ?? 0;
+    const isRunning = detail?.status === 'RUNNING';
+    const prev = lastContextBrowserFetchRef.current;
+    const needFetch =
+      !prev || prev.id !== selectedId || isRunning || prev.stepCount !== stepCount;
+    if (!needFetch) return;
+
+    const ctrl = new AbortController();
+    const isInitialForConv = !prev || prev.id !== selectedId;
+    if (isInitialForConv) {
+      setContextBrowserLoading(true);
+      setContextBrowserError(null);
+    }
+
+    apiFetch<ContextCompositionResponse>(
+      `/api/conversations/${selectedId}/context-composition?includeItems=true`,
+      ctrl.signal,
+    )
+      .then((res) => {
+        if (ctrl.signal.aborted) return;
+        setContextBrowserData(res);
+        setContextBrowserError(null);
+        lastContextBrowserFetchRef.current = { id: selectedId, stepCount };
+      })
+      .catch((err) => {
+        if (ctrl.signal.aborted) return;
+        if (isInitialForConv) setContextBrowserError((err as Error).message || 'Failed to load context browser');
+      })
+      .finally(() => {
+        if (!ctrl.signal.aborted && isInitialForConv) setContextBrowserLoading(false);
+      });
+
+    return () => ctrl.abort();
+  }, [selectedId, tab, streamVersion, detail?.status, detail?.stepCount]);
+
   // Lazy load non-Timeline tabs (Tasks / Messages / Artifacts)
   useEffect(() => {
-    if (!selectedId || tab === 'overview' || tab === 'timeline' || tab === 'cache_ttl' || tab === 'files') return;
+    if (!selectedId || tab === 'overview' || tab === 'timeline' || tab === 'context' || tab === 'cache_ttl' || tab === 'files') return;
     const ctrl = new AbortController();
     if (tab === 'tasks' && (!tasks || liveRefreshTick > 0)) {
       apiFetch<{ tasks: TaskLogSummary[] }>(`/api/conversations/${selectedId}/tasks`, ctrl.signal)
@@ -1655,24 +1707,40 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                 />
                 {detail.contextMetrics.currentContextTokens > 0 && compositionOpen && (
                   <div className="pt-2.5 border-t" style={{ borderColor: 'var(--agy-border)' }}>
-                    {compositionLoading && !compositionData && (
+                    {compositionLoading && !compositionData && !(contextBrowserData && lastContextBrowserFetchRef.current?.id === selectedId && lastContextBrowserFetchRef.current?.stepCount === detail.stepCount) && (
                       <div className="space-y-2 py-1" aria-label="Loading context breakdown">
                         <div className="h-3 rounded-full animate-pulse" style={{ background: 'var(--agy-bg)' }} />
                         <div className="h-5 w-2/3 rounded animate-pulse" style={{ background: 'var(--agy-bg)' }} />
                       </div>
                     )}
-                    {compositionError && !compositionData && (
+                    {compositionError && !compositionData && !contextBrowserData && (
                       <div className="text-[11.5px]" style={{ color: 'var(--agy-error)' }}>
                         {compositionError}
                       </div>
                     )}
-                    {compositionData && (
-                      <ContextCompositionBar
-                        data={compositionData}
-                        contextLimit={detail.contextMetrics.contextLimit}
-                        softCompactionLimit={detail.contextMetrics.softCompactionLimit}
-                      />
-                    )}
+                    {(() => {
+                      const browserFresh =
+                        contextBrowserData &&
+                        lastContextBrowserFetchRef.current?.id === selectedId &&
+                        lastContextBrowserFetchRef.current?.stepCount === detail.stepCount;
+                      const barData = browserFresh ? contextBrowserData : compositionData;
+                      if (!barData) return null;
+                      return (
+                        <ContextCompositionBar
+                          data={barData}
+                          contextLimit={detail.contextMetrics.contextLimit}
+                          softCompactionLimit={detail.contextMetrics.softCompactionLimit}
+                          onBrowseAll={() => {
+                            setContextFocusRequest({ category: null, seq: ++contextFocusSeqRef.current });
+                            setTab('context');
+                          }}
+                          onSelectCategory={(catKey) => {
+                            setContextFocusRequest({ category: catKey, seq: ++contextFocusSeqRef.current });
+                            setTab('context');
+                          }}
+                        />
+                      );
+                    })()}
                   </div>
                 )}
               </div>
@@ -1722,6 +1790,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                     const items: Array<[InspectorTab, string, typeof Layers]> = [
                       ['overview', 'Overview', Layers],
                       ['timeline', 'Timeline', FileText],
+                      ['context', 'Context', PieChart],
                       ['cache_ttl', ttlEvictions > 0 ? `Cache TTL (${ttlEvictions})` : 'Cache TTL', Clock3],
                       ['tasks', 'Task Logs', Terminal],
                       ['messages', 'Messages', Mail],
@@ -2414,6 +2483,21 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
               </div>
               );
             })()}
+
+            {/* Tab: Context Browser (dsh-context style) */}
+            {tab === 'context' && (
+              <ContextBrowserTab
+                conversationId={detail.id}
+                data={contextBrowserData}
+                loading={contextBrowserLoading}
+                error={contextBrowserError}
+                contextLimit={detail.contextMetrics.contextLimit}
+                softCompactionLimit={detail.contextMetrics.softCompactionLimit}
+                focusRequest={contextFocusRequest}
+                onClearFocusedCategory={() => setContextFocusRequest(null)}
+                onJumpToStep={(stepIdx, seq) => jumpToStep(stepIdx, false, seq)}
+              />
+            )}
 
             {/* Tab: Per-Session Cache TTL (A1) */}
             {tab === 'cache_ttl' && (

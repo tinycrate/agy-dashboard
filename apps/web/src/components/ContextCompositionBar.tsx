@@ -1,4 +1,7 @@
-import type { ContextCompositionResponse } from '@agy-dashboard/shared';
+import type {
+  ContextCompositionCategoryKey,
+  ContextCompositionResponse,
+} from '@agy-dashboard/shared';
 import { useState } from 'react';
 import { formatTokens } from '../lib/format';
 
@@ -6,12 +9,18 @@ interface ContextCompositionBarProps {
   data: ContextCompositionResponse;
   contextLimit?: number;
   softCompactionLimit?: number;
+  activeCategory?: ContextCompositionCategoryKey | null;
+  onSelectCategory?: (key: ContextCompositionCategoryKey) => void;
+  onBrowseAll?: () => void;
 }
 
 export function ContextCompositionBar({
   data,
   contextLimit,
   softCompactionLimit,
+  activeCategory = null,
+  onSelectCategory,
+  onBrowseAll,
 }: ContextCompositionBarProps) {
   const [hoveredKey, setHoveredKey] = useState<string | null>(null);
 
@@ -46,7 +55,7 @@ export function ContextCompositionBar({
             {data.sinceCheckpointStep !== null ? `since checkpoint #${data.sinceCheckpointStep}` : 'since start'}
           </span>
         </div>
-        <div className="flex items-center gap-2 text-[11px] tabular-nums shrink-0" style={{ color: 'var(--agy-fg-faint)' }}>
+        <div className="flex items-center gap-2.5 text-[11px] tabular-nums shrink-0" style={{ color: 'var(--agy-fg-faint)' }}>
           <span>~est. chars/4</span>
           {contextLimit && contextLimit > 0 && (
             <span style={{ color: 'var(--agy-fg-muted)' }}>
@@ -54,6 +63,16 @@ export function ContextCompositionBar({
               {' / '}
               {formatTokens(contextLimit)}
             </span>
+          )}
+          {onBrowseAll && (
+            <button
+              type="button"
+              onClick={onBrowseAll}
+              className="font-medium hover:underline cursor-pointer"
+              style={{ color: 'var(--agy-primary)' }}
+            >
+              Browse context →
+            </button>
           )}
         </div>
       </div>
@@ -81,24 +100,42 @@ export function ContextCompositionBar({
         )}
 
         {data.categories.map((c) => {
-          const isDimmed = hoveredKey !== null && hoveredKey !== c.key;
+          const isSelected = activeCategory === c.key;
+          const isDimmed = (hoveredKey !== null && hoveredKey !== c.key) || (activeCategory !== null && !isSelected && hoveredKey === null);
           const pctOfWindow = (c.estimatedTokens / barScale) * 100;
           const title = `${c.label}: ~${formatTokens(c.estimatedTokens)} · ${c.pct.toFixed(1)}% of used · ${pctOfWindow.toFixed(1)}% of window${
             c.itemCount !== undefined ? ` · ${c.itemCount} item${c.itemCount === 1 ? '' : 's'}` : ''
-          }`;
+          }${onSelectCategory ? ` · Click to browse ${c.label}` : ''}`;
           return (
             <div
               key={c.key}
               title={title}
+              role={onSelectCategory ? 'button' : undefined}
+              tabIndex={onSelectCategory ? 0 : undefined}
+              aria-label={onSelectCategory ? `Browse ${c.label}` : undefined}
+              aria-pressed={onSelectCategory ? isSelected : undefined}
+              onClick={onSelectCategory ? () => onSelectCategory(c.key) : undefined}
+              onKeyDown={
+                onSelectCategory
+                  ? (e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        onSelectCategory(c.key);
+                      }
+                    }
+                  : undefined
+              }
               onMouseEnter={() => setHoveredKey(c.key)}
               onMouseLeave={() => setHoveredKey(null)}
               style={{
                 width: `${Math.max(0.35, pctOfWindow)}%`,
                 background: c.color,
                 opacity: isDimmed ? 0.3 : 1,
+                outline: isSelected ? '2px solid var(--agy-fg)' : undefined,
+                outlineOffset: isSelected ? '-1px' : undefined,
                 transition: 'opacity 140ms ease',
               }}
-              className="relative h-full min-w-[2px] cursor-default"
+              className={`relative h-full min-w-[2px] ${onSelectCategory ? 'cursor-pointer' : 'cursor-default'}`}
             />
           );
         })}
@@ -120,32 +157,55 @@ export function ContextCompositionBar({
       {/* Wrapped legend pills in fixed left-to-right KV-prefix order */}
       <div className="flex flex-wrap items-center gap-1.5">
         {data.categories.map((c) => {
-          const isActive = hoveredKey === c.key;
-          const isDimmed = hoveredKey !== null && !isActive;
+          const isSelected = activeCategory === c.key;
+          const isActive = hoveredKey === c.key || isSelected;
+          const isDimmed =
+            (hoveredKey !== null && hoveredKey !== c.key) ||
+            (activeCategory !== null && !isSelected && hoveredKey === null);
           const pctOfWindow = (c.estimatedTokens / barScale) * 100;
           const title = `${c.label}: ${c.pct.toFixed(1)}% of used · ${pctOfWindow.toFixed(1)}% of window${
             c.itemCount !== undefined ? ` · ${c.itemCount} item${c.itemCount === 1 ? '' : 's'}` : ''
-          }`;
-          return (
-            <span
-              key={c.key}
-              title={title}
-              onMouseEnter={() => setHoveredKey(c.key)}
-              onMouseLeave={() => setHoveredKey(null)}
-              className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border text-[11px] tabular-nums cursor-default"
-              style={{
-                background: isActive ? `color-mix(in srgb, ${c.color} 18%, transparent)` : 'var(--agy-bg)',
-                borderColor: isActive ? c.color : 'var(--agy-border)',
-                opacity: isDimmed ? 0.45 : 1,
-                transition: 'opacity 140ms ease, border-color 140ms ease, background 140ms ease',
-              }}
-            >
+          }${onSelectCategory ? ` · Click to browse ${c.label}` : ''}`;
+          const pillStyle = {
+            background: isActive ? `color-mix(in srgb, ${c.color} 18%, transparent)` : 'var(--agy-bg)',
+            borderColor: isActive ? c.color : 'var(--agy-border)',
+            opacity: isDimmed ? 0.45 : 1,
+            transition: 'opacity 140ms ease, border-color 140ms ease, background 140ms ease',
+          };
+          const inner = (
+            <>
               <span className="w-2 h-2 rounded-full shrink-0" style={{ background: c.color }} />
               <span style={{ color: 'var(--agy-fg-2)' }}>{c.label}</span>
               <span className="font-medium" style={{ color: 'var(--agy-fg)' }}>
                 ~{formatTokens(c.estimatedTokens)}
               </span>
               <span style={{ color: 'var(--agy-fg-faint)' }}>{c.pct.toFixed(1)}%</span>
+            </>
+          );
+          return onSelectCategory ? (
+            <button
+              key={c.key}
+              type="button"
+              title={title}
+              aria-pressed={isSelected}
+              onClick={() => onSelectCategory(c.key)}
+              onMouseEnter={() => setHoveredKey(c.key)}
+              onMouseLeave={() => setHoveredKey(null)}
+              className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border text-[11px] tabular-nums cursor-pointer"
+              style={pillStyle}
+            >
+              {inner}
+            </button>
+          ) : (
+            <span
+              key={c.key}
+              title={title}
+              onMouseEnter={() => setHoveredKey(c.key)}
+              onMouseLeave={() => setHoveredKey(null)}
+              className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border text-[11px] tabular-nums cursor-default"
+              style={pillStyle}
+            >
+              {inner}
             </span>
           );
         })}

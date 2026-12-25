@@ -288,7 +288,7 @@ export class ModelCatalogManager {
 
   getResponse(observedTurnCounts: Map<string, number>): ModelsCatalogResponse {
     const observedModels = [...observedTurnCounts.entries()]
-      .sort((a, b) => b[1] - a[1])
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
       .map(([id, turns]) => ({
         id,
         turns,

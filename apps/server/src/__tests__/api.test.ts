@@ -136,7 +136,11 @@ describe('Fastify API, BASE_PATH asset rewriting & Bug #18 nested routes', () =>
 
     // New endpoints
     const models = (await app.inject({ method: 'GET', url: '/agy-dash/api/models' })).json();
-    expect(models.observedModels[0].resolved.displayName).toContain('Orchestrator (Neon)');
+    expect(
+      models.observedModels.some((m: { resolved: { displayName: string } }) =>
+        m.resolved.displayName.includes('Orchestrator (Neon)'),
+      ),
+    ).toBe(true);
 
     const steps = (
       await app.inject({

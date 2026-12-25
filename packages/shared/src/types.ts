@@ -738,6 +738,37 @@ export interface ContextCompositionCategory {
   itemCount?: number;
 }
 
+export interface ContextBrowserItem {
+  id: string;
+  seq: number;
+  stepIndex: number;
+  category: Exclude<ContextCompositionCategoryKey, 'system_overhead'>;
+  title: string;
+  subtitle?: string;
+  preview: string;
+  estimatedTokens: number;
+  chars: number;
+  timestamp: string | null;
+  mediaCount?: number;
+}
+
+export interface ContextRuleInfo {
+  name: string;
+  scope: 'global' | 'workspace';
+  relPath: string;
+  chars: number;
+  estimatedTokens: number;
+  preview: string;
+  content: string;
+}
+
+export interface ContextMcpOverheadInfo {
+  name: string;
+  scope: string;
+  toolCount: number;
+  tools: string[];
+}
+
 export interface ContextCompositionResponse {
   conversationId: string;
   actualContextTokens: number;
@@ -746,4 +777,7 @@ export interface ContextCompositionResponse {
   sourceFile: 'transcript_full' | 'transcript';
   mediaCount: number;
   categories: ContextCompositionCategory[];
+  items?: ContextBrowserItem[];
+  rules?: ContextRuleInfo[];
+  activeMcpServers?: ContextMcpOverheadInfo[];
 }

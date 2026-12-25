@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -270,6 +270,65 @@ describe('InspectorReader pairing, order=desc, errorsOnly & minimap (Bug #13, FR
     ]);
     expect(byKey.get('checkpoint_summary')?.label).toBe('Compaction Summary');
     expect(byKey.get('user_input')?.label).toBe('User Prompts');
+    expect(comp.items).toBeUndefined();
+
+    // includeItems=true returns compact chronological browser items + local global rules
+    const geminiDir = makeTmp();
+    const rulesDir = join(geminiDir, 'config', 'rules');
+    mkdirSync(rulesDir, { recursive: true });
+    writeFileSync(join(rulesDir, 'storage.md'), '# Storage rules\nKeep SSD tidy.\n');
+    // Symlink escaping config/rules must NOT be read
+    const outsideSecret = join(makeTmp(), 'escape.md');
+    writeFileSync(outsideSecret, '# Secret outside rules');
+    symlinkSync(outsideSecret, join(rulesDir, 'escape.md'));
+
+    // Two workspaces both containing AGENTS.md should prefix relPath with workspace basename
+    const wsA = join(makeTmp(), 'repo-a');
+    const wsB = join(makeTmp(), 'repo-b');
+    mkdirSync(wsA, { recursive: true });
+    mkdirSync(wsB, { recursive: true });
+    writeFileSync(join(wsA, 'AGENTS.md'), '# Repo A agents');
+    writeFileSync(join(wsB, 'AGENTS.md'), '# Repo B agents');
+
+    const withItems = (await reader.getContextComposition(cid, {
+      includeItems: true,
+      geminiDir,
+      workspacePaths: [wsA, wsB],
+      activeMcpServers: [{ name: 'demo-mcp', scope: 'global', toolCount: 2, tools: ['a', 'b'] }],
+    }))!;
+    expect(withItems.items).toBeDefined();
+    // Should exclude pre-checkpoint steps (0, 1) and undone step (seq=3)
+    expect(withItems.items!.map((it) => `${it.seq}:${it.category}`)).toEqual([
+      '2:checkpoint_summary',
+      '4:user_input',
+      '5:assistant_text',
+      '5:thinking',
+      '5:tool_calls',
+      '6:skills',
+      '7:tool_outputs',
+      '8:system_messages',
+    ]);
+    expect(withItems.items!.find((it) => it.category === 'skills')?.title).toBe('Skill: demo');
+    expect(withItems.rules!.map((r) => `${r.scope}:${r.relPath}`)).toEqual([
+      'global:config/rules/storage.md',
+      'workspace:repo-a/AGENTS.md',
+      'workspace:repo-b/AGENTS.md',
+    ]);
+    expect(withItems.activeMcpServers).toHaveLength(1);
+    expect(withItems.activeMcpServers![0]!.name).toBe('demo-mcp');
+
+    // getFullStep falls back to transcript.jsonl when transcript_full.jsonl is absent (isFull: false)
+    const fallbackCid = '77777777-8888-9999-aaaa-bbbbbbbbbbbb';
+    const fbLogs = join(appData, 'brain', fallbackCid, '.system_generated', 'logs');
+    mkdirSync(fbLogs, { recursive: true });
+    writeFileSync(
+      join(fbLogs, 'transcript.jsonl'),
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', status: 'DONE', content: 'compact-only' }) + '\n',
+    );
+    const fb = await reader.getFullStep(fallbackCid, 0, 0);
+    expect(fb?.isFull).toBe(false);
+    expect(fb?.steps[0]?.content).toBe('compact-only');
+
     expect(await reader.getContextComposition('not-a-uuid')).toBeNull();
   });
 });

@@ -217,8 +217,32 @@ export async function buildApp(config: AppConfig, opts?: { startPoller?: boolean
     return { conversationId: req.params.id, minimap: res.minimap, undoneCount: res.undoneCount };
   });
 
-  app.get<{ Params: { id: string } }>(p('/api/conversations/:id/context-composition'), async (req, reply) => {
-    const res = await state.inspector.getContextComposition(req.params.id);
+  app.get<{
+    Params: { id: string };
+    Querystring: { includeItems?: string };
+  }>(p('/api/conversations/:id/context-composition'), async (req, reply) => {
+    const includeItems = req.query.includeItems === 'true' || req.query.includeItems === '1';
+    if (!includeItems) {
+      const res = await state.inspector.getContextComposition(req.params.id);
+      if (!res) return reply.code(400).send({ error: 'Invalid conversation ID' });
+      return res;
+    }
+    const detail = state.getConversationDetail(req.params.id);
+    const workspacePaths = detail?.workspaceUris ?? [];
+    const mcpRes = state.healthReader.readMcpServers(
+      detail
+        ? [{ id: detail.projectId, name: detail.projectName, folderUris: detail.workspaceUris, conversationCount: 1 }]
+        : [],
+    );
+    const activeMcpServers = mcpRes.servers
+      .filter((s) => s.status === 'active')
+      .map((s) => ({ name: s.name, scope: s.scope, toolCount: s.toolCount, tools: s.tools }));
+    const res = await state.inspector.getContextComposition(req.params.id, {
+      includeItems: true,
+      geminiDir: config.geminiDir,
+      workspacePaths,
+      activeMcpServers,
+    });
     if (!res) return reply.code(400).send({ error: 'Invalid conversation ID' });
     return res;
   });
