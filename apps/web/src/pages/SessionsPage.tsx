@@ -1452,11 +1452,13 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
     snippet?: string,
     originStep?: { stepIndex: number; undone?: boolean },
   ) => {
-    if (originStep) {
-      stampCurrentTimelineStepInHistory(originStep.stepIndex, originStep.undone);
-    }
     if (!UUID_LIKE_RE.test(targetId) || !UUID_LIKE_RE.test(peerId)) {
-      navigate(`/sessions/${targetId}?tab=timeline`);
+      if (byId.has(targetId)) {
+        if (originStep) stampCurrentTimelineStepInHistory(originStep.stepIndex, originStep.undone);
+        navigate(`/sessions/${targetId}?tab=timeline`);
+      } else {
+        setActionError('Target session is no longer available.');
+      }
       return;
     }
     setResolvingLinkKey(linkKey);
@@ -1468,12 +1470,21 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
         `/api/conversations/${targetId}/resolve-message-step?${params.toString()}`,
       );
       if (res.matched && res.stepIndex !== null) {
+        if (originStep) stampCurrentTimelineStepInHistory(originStep.stepIndex, originStep.undone);
         navigate(`/sessions/${targetId}?tab=timeline&step=${res.stepIndex}`);
-      } else {
+      } else if (byId.has(targetId)) {
+        if (originStep) stampCurrentTimelineStepInHistory(originStep.stepIndex, originStep.undone);
         navigate(`/sessions/${targetId}?tab=timeline`);
+      } else {
+        setActionError('Target session is no longer available.');
       }
     } catch {
-      navigate(`/sessions/${targetId}?tab=timeline`);
+      if (byId.has(targetId)) {
+        if (originStep) stampCurrentTimelineStepInHistory(originStep.stepIndex, originStep.undone);
+        navigate(`/sessions/${targetId}?tab=timeline`);
+      } else {
+        setActionError('Target session is no longer available.');
+      }
     } finally {
       setResolvingLinkKey((cur) => (cur === linkKey ? null : cur));
     }
@@ -2962,41 +2973,72 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                                   const recipientId = unwrapToolArg(tc.args?.Recipient);
                                   if (!UUID_LIKE_RE.test(recipientId)) return;
                                   const msgSnippet = unwrapToolArg(tc.args?.Message);
+                                  const resMeta = s.pairedResultSteps?.[i];
+                                  const failed = Boolean(resMeta?.isError);
+                                  const peerLabel = formatPeerLabel(recipientId);
                                   const linkKey = `sent-${s.seq}-${i}`;
-                                  links.push(
-                                    <div key={linkKey} className="inline-flex items-center gap-2 flex-wrap px-2 py-1 rounded-md border text-[11px]" style={{ background: 'var(--agy-bg)', borderColor: 'var(--agy-border)' }}>
-                                      <span className="font-mono text-[10px] px-1.5 py-0.2 rounded" style={{ background: 'var(--agy-elevated)', color: 'var(--agy-fg-muted)' }}>
-                                        send_message
-                                      </span>
-                                      <Link
-                                        to={`/sessions/${recipientId}`}
-                                        onClick={() => stampCurrentTimelineStepInHistory(s.stepIndex, s.undone)}
-                                        className="font-medium hover:underline"
-                                        style={{ color: 'var(--agy-primary)' }}
+                                  if (failed) {
+                                    links.push(
+                                      <div
+                                        key={linkKey}
+                                        className="inline-flex items-center gap-1.5 flex-wrap px-2 py-1 rounded-md border text-[11px]"
+                                        style={{
+                                          background: 'var(--agy-error-soft)',
+                                          borderColor: 'var(--agy-error)',
+                                          color: 'var(--agy-error)',
+                                        }}
                                       >
-                                        → To {formatPeerLabel(recipientId)}
-                                      </Link>
+                                        <span className="font-mono text-[10px] px-1.5 py-0.2 rounded" style={{ background: 'rgba(248, 113, 113, 0.16)', color: 'var(--agy-error)' }}>
+                                          send_message
+                                        </span>
+                                        {byId.has(recipientId) ? (
+                                          <Link
+                                            to={`/sessions/${recipientId}`}
+                                            onClick={() => stampCurrentTimelineStepInHistory(s.stepIndex, s.undone)}
+                                            className="font-medium hover:underline"
+                                            style={{ color: 'var(--agy-error)' }}
+                                          >
+                                            Failed → {peerLabel}
+                                          </Link>
+                                        ) : (
+                                          <span className="font-medium">Failed → {peerLabel}</span>
+                                        )}
+                                      </div>,
+                                    );
+                                  } else {
+                                    links.push(
                                       <button
+                                        key={linkKey}
                                         type="button"
                                         disabled={resolvingLinkKey === linkKey}
+                                        title={`Jump to received message in ${peerLabel}`}
                                         onClick={() =>
                                           void resolveAndJumpToPeerMessage(
                                             linkKey,
                                             recipientId,
                                             'received',
                                             detail.id,
-                                            s.pairedResultSteps?.[i]?.completedAt ?? s.createdAt ?? undefined,
+                                            resMeta?.completedAt ?? s.createdAt ?? undefined,
                                             msgSnippet,
                                             { stepIndex: s.stepIndex, undone: s.undone },
                                           )
                                         }
-                                        className="hover:underline cursor-pointer disabled:opacity-60"
-                                        style={{ color: 'var(--agy-fg-muted)' }}
+                                        className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md border text-[11px] font-medium hover:opacity-90 cursor-pointer disabled:opacity-60"
+                                        style={{
+                                          background: 'var(--agy-bg)',
+                                          borderColor: 'var(--agy-border)',
+                                          color: 'var(--agy-primary)',
+                                        }}
                                       >
-                                        {resolvingLinkKey === linkKey ? 'Locating…' : 'Jump to received step →'}
-                                      </button>
-                                    </div>,
-                                  );
+                                        <span className="font-mono text-[10px] px-1.5 py-0.2 rounded font-normal" style={{ background: 'var(--agy-elevated)', color: 'var(--agy-fg-muted)' }}>
+                                          send_message
+                                        </span>
+                                        <span className="hover:underline">
+                                          {resolvingLinkKey === linkKey ? 'Locating…' : `→ To ${peerLabel} ↗`}
+                                        </span>
+                                      </button>,
+                                    );
+                                  }
                                 });
                               } else if (s.type === 'GENERIC' && s.pairedToolCall?.name === 'invoke_subagent') {
                                 const childId = extractSpawnedConvId(expandedStepFull[s.seq] ?? s.content);
@@ -3016,43 +3058,115 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                                     </Link>,
                                   );
                                 }
-                              } else if (s.type === 'SYSTEM_MESSAGE') {
-                                const meta = parseSystemMessageMeta(expandedStepFull[s.seq] ?? s.content);
-                                if (meta) {
-                                  const linkKey = `recv-${s.seq}`;
-                                  links.push(
-                                    <div key={linkKey} className="inline-flex items-center gap-2 flex-wrap px-2 py-1 rounded-md border text-[11px]" style={{ background: 'var(--agy-bg)', borderColor: 'var(--agy-border)' }}>
-                                      <span className="font-mono text-[10px] px-1.5 py-0.2 rounded" style={{ background: 'var(--agy-elevated)', color: 'var(--agy-fg-muted)' }}>
-                                        message
-                                      </span>
-                                      <Link
-                                        to={`/sessions/${meta.sender}`}
-                                        onClick={() => stampCurrentTimelineStepInHistory(s.stepIndex, s.undone)}
-                                        className="font-medium hover:underline"
-                                        style={{ color: 'var(--agy-primary)' }}
+                              } else if (s.type === 'GENERIC' && s.pairedToolCall?.name === 'send_message') {
+                                const recipientId = unwrapToolArg(s.pairedToolCall.args?.Recipient);
+                                if (UUID_LIKE_RE.test(recipientId)) {
+                                  const msgSnippet = unwrapToolArg(s.pairedToolCall.args?.Message).slice(0, 100);
+                                  const completedAt =
+                                    /Completed At:\s*(\d{4}-\d{2}-\d{2}T[0-9:.]+Z)/i.exec(s.content)?.[1] ??
+                                    s.createdAt ??
+                                    undefined;
+                                  const peerLabel = formatPeerLabel(recipientId);
+                                  const linkKey = `gen-sent-${s.seq}`;
+                                  if (hasErr) {
+                                    links.push(
+                                      <div
+                                        key={linkKey}
+                                        className="inline-flex items-center gap-1.5 flex-wrap px-2 py-1 rounded-md border text-[11px]"
+                                        style={{
+                                          background: 'var(--agy-error-soft)',
+                                          borderColor: 'var(--agy-error)',
+                                          color: 'var(--agy-error)',
+                                        }}
                                       >
-                                        ← From {formatPeerLabel(meta.sender)}
-                                      </Link>
+                                        <span className="font-mono text-[10px] px-1.5 py-0.2 rounded" style={{ background: 'rgba(248, 113, 113, 0.16)', color: 'var(--agy-error)' }}>
+                                          send_message
+                                        </span>
+                                        {byId.has(recipientId) ? (
+                                          <Link
+                                            to={`/sessions/${recipientId}`}
+                                            onClick={() => stampCurrentTimelineStepInHistory(s.stepIndex, s.undone)}
+                                            className="font-medium hover:underline"
+                                            style={{ color: 'var(--agy-error)' }}
+                                          >
+                                            Failed → {peerLabel}
+                                          </Link>
+                                        ) : (
+                                          <span className="font-medium">Failed → {peerLabel}</span>
+                                        )}
+                                      </div>,
+                                    );
+                                  } else {
+                                    links.push(
                                       <button
+                                        key={linkKey}
                                         type="button"
                                         disabled={resolvingLinkKey === linkKey}
+                                        title={`Jump to received message in ${peerLabel}`}
                                         onClick={() =>
                                           void resolveAndJumpToPeerMessage(
                                             linkKey,
-                                            meta.sender,
-                                            'sent',
+                                            recipientId,
+                                            'received',
                                             detail.id,
-                                            meta.timestamp ?? s.createdAt ?? undefined,
-                                            meta.content,
+                                            completedAt,
+                                            msgSnippet,
                                             { stepIndex: s.stepIndex, undone: s.undone },
                                           )
                                         }
-                                        className="hover:underline cursor-pointer disabled:opacity-60"
-                                        style={{ color: 'var(--agy-fg-muted)' }}
+                                        className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md border text-[11px] font-medium hover:opacity-90 cursor-pointer disabled:opacity-60"
+                                        style={{
+                                          background: 'var(--agy-bg)',
+                                          borderColor: 'var(--agy-border)',
+                                          color: 'var(--agy-primary)',
+                                        }}
                                       >
-                                        {resolvingLinkKey === linkKey ? 'Locating…' : 'Jump to sender step →'}
-                                      </button>
-                                    </div>,
+                                        <span className="font-mono text-[10px] px-1.5 py-0.2 rounded font-normal" style={{ background: 'var(--agy-elevated)', color: 'var(--agy-fg-muted)' }}>
+                                          send_message
+                                        </span>
+                                        <span className="hover:underline">
+                                          {resolvingLinkKey === linkKey ? 'Locating…' : `→ To ${peerLabel} ↗`}
+                                        </span>
+                                      </button>,
+                                    );
+                                  }
+                                }
+                              } else if (s.type === 'SYSTEM_MESSAGE') {
+                                const meta = parseSystemMessageMeta(expandedStepFull[s.seq] ?? s.content);
+                                if (meta) {
+                                  const senderLabel = formatPeerLabel(meta.sender);
+                                  const linkKey = `recv-${s.seq}`;
+                                  links.push(
+                                    <button
+                                      key={linkKey}
+                                      type="button"
+                                      disabled={resolvingLinkKey === linkKey}
+                                      title={`Jump to sending step in ${senderLabel}`}
+                                      onClick={() =>
+                                        void resolveAndJumpToPeerMessage(
+                                          linkKey,
+                                          meta.sender,
+                                          'sent',
+                                          detail.id,
+                                          meta.timestamp ?? s.createdAt ?? undefined,
+                                          meta.content,
+                                          { stepIndex: s.stepIndex, undone: s.undone },
+                                        )
+                                      }
+                                      className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md border text-[11px] font-medium hover:opacity-90 cursor-pointer disabled:opacity-60"
+                                      style={{
+                                        background: 'var(--agy-bg)',
+                                        borderColor: 'var(--agy-border)',
+                                        color: 'var(--agy-primary)',
+                                      }}
+                                    >
+                                      <span className="font-mono text-[10px] px-1.5 py-0.2 rounded font-normal" style={{ background: 'var(--agy-elevated)', color: 'var(--agy-fg-muted)' }}>
+                                        message
+                                      </span>
+                                      <span className="hover:underline">
+                                        {resolvingLinkKey === linkKey ? 'Locating…' : `← From ${senderLabel} ↗`}
+                                      </span>
+                                    </button>,
                                   );
                                 }
                               }
@@ -3176,20 +3290,10 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                     <div className="flex items-center justify-between gap-2 flex-wrap text-[12px]">
                       <div className="flex items-center gap-2 flex-wrap">
                         {senderIsUuid ? (
-                          <Link
-                            to={`/sessions/${m.sender}`}
-                            className="font-medium hover:underline"
-                            style={{ color: 'var(--agy-primary)' }}
-                          >
-                            {m.title ? `${m.title} · ` : ''}From {formatPeerLabel(m.sender)}
-                          </Link>
-                        ) : (
-                          <span className="font-medium">{m.title || `From ${m.sender.slice(0, 8)}`}</span>
-                        )}
-                        {senderIsUuid && (
                           <button
                             type="button"
                             disabled={resolvingLinkKey === linkKey}
+                            title={`Jump to sending step in ${formatPeerLabel(m.sender)}`}
                             onClick={() =>
                               void resolveAndJumpToPeerMessage(
                                 linkKey,
@@ -3200,11 +3304,15 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                                 m.content,
                               )
                             }
-                            className="text-[11px] hover:underline cursor-pointer disabled:opacity-60"
-                            style={{ color: 'var(--agy-fg-muted)' }}
+                            className="font-medium hover:underline cursor-pointer disabled:opacity-60"
+                            style={{ color: 'var(--agy-primary)' }}
                           >
-                            {resolvingLinkKey === linkKey ? 'Locating…' : 'Jump to sender step →'}
+                            {resolvingLinkKey === linkKey
+                              ? 'Locating…'
+                              : `${m.title ? `${m.title} · ` : ''}From ${formatPeerLabel(m.sender)} ↗`}
                           </button>
+                        ) : (
+                          <span className="font-medium">{m.title || `From ${m.sender.slice(0, 8)}`}</span>
                         )}
                         {m.undelivered && (
                           <span className="px-1.5 py-0.5 rounded text-[10px]" style={{ background: 'var(--agy-warning-soft)', color: 'var(--agy-warning)' }}>
