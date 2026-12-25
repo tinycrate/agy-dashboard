@@ -13,15 +13,34 @@ import type {
   UsageBreakdownItem,
   UsageTimelineBucket,
 } from '@agy-dashboard/shared';
-import { estimateTokenCostUsd, getModelInfo } from '@agy-dashboard/shared';
+import { estimateTokenCostUsd, getModelInfo, parseTimeRange } from '@agy-dashboard/shared';
 import type { TranscriptStats } from './transcriptIndex.js';
 
-const WINDOW_MS: Record<AnalyticsWindow, number | null> = {
-  '5h': 5 * 60 * 60 * 1000,
-  '24h': 24 * 60 * 60 * 1000,
-  '7d': 7 * 24 * 60 * 60 * 1000,
-  all: null,
-};
+export type AnalyticsBucketGranularity = 'subhour' | 'hour' | 'day';
+
+export function resolveAnalyticsBucketConfig(durationMs: number | null): {
+  bucketMs: number;
+  granularity: AnalyticsBucketGranularity;
+  includeDateInLabel: boolean;
+} {
+  if (durationMs !== null && durationMs <= 1 * 3_600_000) {
+    return { bucketMs: 5 * 60_000, granularity: 'subhour', includeDateInLabel: false };
+  }
+  if (durationMs !== null && durationMs <= 2 * 3_600_000) {
+    return { bucketMs: 10 * 60_000, granularity: 'subhour', includeDateInLabel: false };
+  }
+  if (durationMs !== null && durationMs <= 6 * 3_600_000) {
+    return { bucketMs: 15 * 60_000, granularity: 'subhour', includeDateInLabel: false };
+  }
+  if (durationMs !== null && durationMs <= 48 * 3_600_000) {
+    return {
+      bucketMs: 3_600_000,
+      granularity: 'hour',
+      includeDateInLabel: durationMs > 24 * 3_600_000,
+    };
+  }
+  return { bucketMs: 86_400_000, granularity: 'day', includeDateInLabel: true };
+}
 
 const ORIGIN_META: Record<string, { label: string; color: string }> = {
   main: { label: 'Main Chats', color: '#60a5fa' },
@@ -100,24 +119,43 @@ function clampTzOffset(raw: number | undefined): number {
 }
 
 /**
- * Floors tsMs to local hour or local midnight using browser getTimezoneOffset() minutes
+ * Floors tsMs to local sub-hour, hour, or midnight using browser getTimezoneOffset() minutes
  * (e.g. UTC+8 -> tzOffsetMin = -480, UTC-5 -> tzOffsetMin = 300).
  */
-function bucketStartMs(tsMs: number, hourly: boolean, tzOffsetMin: number): number {
+function bucketStartMs(
+  tsMs: number,
+  bucketMs: number,
+  granularity: AnalyticsBucketGranularity,
+  tzOffsetMin: number,
+): number {
   const shiftMs = tzOffsetMin * 60_000;
-  const localWall = new Date(tsMs - shiftMs);
-  if (hourly) {
-    localWall.setUTCMinutes(0, 0, 0);
-  } else {
+  if (granularity === 'day') {
+    const localWall = new Date(tsMs - shiftMs);
     localWall.setUTCHours(0, 0, 0, 0);
+    return localWall.getTime() + shiftMs;
   }
-  return localWall.getTime() + shiftMs;
+  return Math.floor((tsMs - shiftMs) / bucketMs) * bucketMs + shiftMs;
 }
 
-function formatBucketLabel(ms: number, hourly: boolean, tzOffsetMin: number): string {
+function formatBucketLabel(
+  ms: number,
+  granularity: AnalyticsBucketGranularity,
+  tzOffsetMin: number,
+  includeDateInLabel: boolean,
+): string {
   const localWall = new Date(ms - tzOffsetMin * 60_000);
-  if (hourly) {
-    return `${String(localWall.getUTCHours()).padStart(2, '0')}:00`;
+  if (granularity === 'subhour') {
+    const hh = String(localWall.getUTCHours()).padStart(2, '0');
+    const mm = String(localWall.getUTCMinutes()).padStart(2, '0');
+    return includeDateInLabel
+      ? `${localWall.getUTCMonth() + 1}/${localWall.getUTCDate()} ${hh}:${mm}`
+      : `${hh}:${mm}`;
+  }
+  if (granularity === 'hour') {
+    const hh = String(localWall.getUTCHours()).padStart(2, '0');
+    return includeDateInLabel
+      ? `${localWall.getUTCMonth() + 1}/${localWall.getUTCDate()} ${hh}:00`
+      : `${hh}:00`;
   }
   return `${localWall.getUTCMonth() + 1}/${localWall.getUTCDate()}`;
 }
@@ -542,9 +580,11 @@ export function computeUsageAnalytics(
   tzOffsetMinRaw = 0,
 ): UsageAnalyticsResponse {
   const tzOffsetMin = clampTzOffset(tzOffsetMinRaw);
-  const span = WINDOW_MS[window];
+  const parsedWindow = parseTimeRange(window) ?? parseTimeRange('7d')!;
+  const normalizedWindow = parsedWindow.range;
+  const span = parsedWindow.durationMs;
   const cutoffMs = span !== null ? nowMs - span : null;
-  const hourly = window === '5h' || window === '24h';
+  const { bucketMs, granularity, includeDateInLabel } = resolveAnalyticsBucketConfig(span);
 
   const byModel = new Map<string, MutableAgg>();
   const byProject = new Map<string, MutableAgg>();
@@ -571,25 +611,28 @@ export function computeUsageAnalytics(
   let usdGemini = 0;
   let usd3p = 0;
 
-  // Pre-seed timeline buckets for 5h / 24h / 7d in local browser timezone
+  // Pre-seed timeline buckets for finite windows in local browser timezone
+  // (cap at 180 pre-seeded buckets so e.g. 365d stays lightweight)
   if (cutoffMs !== null) {
-    const step = hourly ? 3600_000 : 86_400_000;
-    const start = bucketStartMs(cutoffMs, hourly, tzOffsetMin);
-    const end = bucketStartMs(nowMs, hourly, tzOffsetMin);
-    for (let t = start; t <= end; t += step) {
-      buckets.set(t, {
-        bucketKey: new Date(t).toISOString(),
-        label: formatBucketLabel(t, hourly, tzOffsetMin),
-        tsMs: t,
-        totalNonCachedAndOutput: 0,
-        totalOutput: 0,
-        totalTokens: 0,
-        totalUsd: 0,
-        turns: 0,
-        byFamily: {},
-        byFamilyUsd: {},
-        quotaHits: 0,
-      });
+    const start = bucketStartMs(cutoffMs, bucketMs, granularity, tzOffsetMin);
+    const end = bucketStartMs(nowMs, bucketMs, granularity, tzOffsetMin);
+    const estCount = Math.floor((end - start) / bucketMs) + 1;
+    if (estCount <= 180) {
+      for (let t = start; t <= end; t += bucketMs) {
+        buckets.set(t, {
+          bucketKey: new Date(t).toISOString(),
+          label: formatBucketLabel(t, granularity, tzOffsetMin, includeDateInLabel),
+          tsMs: t,
+          totalNonCachedAndOutput: 0,
+          totalOutput: 0,
+          totalTokens: 0,
+          totalUsd: 0,
+          turns: 0,
+          byFamily: {},
+          byFamilyUsd: {},
+          quotaHits: 0,
+        });
+      }
     }
   }
 
@@ -610,7 +653,7 @@ export function computeUsageAnalytics(
     if (!b) {
       b = {
         bucketKey: new Date(bk).toISOString(),
-        label: formatBucketLabel(bk, hourly, tzOffsetMin),
+        label: formatBucketLabel(bk, granularity, tzOffsetMin, includeDateInLabel),
         tsMs: bk,
         totalNonCachedAndOutput: 0,
         totalOutput: 0,
@@ -675,7 +718,7 @@ export function computeUsageAnalytics(
 
       if (entry.isQuotaError) {
         quotaHits += 1;
-        const bk = bucketStartMs(entry.tsMs, hourly, tzOffsetMin);
+        const bk = bucketStartMs(entry.tsMs, bucketMs, granularity, tzOffsetMin);
         getOrCreateBucket(bk).quotaHits += 1;
         getOrCreateTreeUsage(rootConv).quotaHits += 1;
       }
@@ -822,7 +865,7 @@ export function computeUsageAnalytics(
       else oAgg.estimatedUsdGemini += usd;
 
       // Timeline bucket (local timezone)
-      const bk = bucketStartMs(entry.tsMs, hourly, tzOffsetMin);
+      const bk = bucketStartMs(entry.tsMs, bucketMs, granularity, tzOffsetMin);
       const b = getOrCreateBucket(bk);
       if (!entry.isCheckpoint) b.turns += 1;
       b.totalNonCachedAndOutput += nco;
@@ -870,7 +913,7 @@ export function computeUsageAnalytics(
   const cacheHitPct = totalPrompt > 0 ? Math.round((hitCacheRead / totalPrompt) * 1000) / 10 : 0;
 
   return {
-    window,
+    window: normalizedWindow,
     generatedAt: new Date(nowMs).toISOString(),
     cutoffAt: cutoffMs !== null ? new Date(cutoffMs).toISOString() : null,
     tzOffsetMin,

@@ -3,13 +3,13 @@ import { createReadStream, existsSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import fastifyStatic from '@fastify/static';
-import type {
-  AnalyticsWindow,
-  ModelOverridePatch,
-  PulseRange,
-  QuotaPool,
-  SSEEvent,
-  UsageSnapshotResponse,
+import {
+  type AnalyticsWindow,
+  type ModelOverridePatch,
+  parseTimeRange,
+  type QuotaPool,
+  type SSEEvent,
+  type UsageSnapshotResponse,
 } from '@agy-dashboard/shared';
 import Fastify, { type FastifyInstance } from 'fastify';
 import type { AppConfig } from './config.js';
@@ -130,12 +130,10 @@ export async function buildApp(config: AppConfig, opts?: { startPoller?: boolean
     req.raw.on('close', teardown);
   });
 
-  // Pulse (FR #1: page-wide range filter)
+  // Pulse (FR #1: page-wide flexible range filter)
   app.get<{ Querystring: { range?: string } }>(p('/api/pulse'), async (req) => {
-    const raw = req.query.range ?? '7d';
-    const range: PulseRange =
-      raw === '24h' || raw === '3d' || raw === '7d' || raw === '30d' || raw === 'all' ? raw : '7d';
-    return state.getPulse(range);
+    const parsed = parseTimeRange(req.query.range);
+    return state.getPulse(parsed ? parsed.range : '7d');
   });
 
   // Conversations
@@ -346,9 +344,8 @@ export async function buildApp(config: AppConfig, opts?: { startPoller?: boolean
 
   // Subscription Usage Analytics (Bug #10: local timezone offset)
   app.get<{ Querystring: { window?: string; tzOffsetMin?: string } }>(p('/api/analytics'), async (req) => {
-    const raw = req.query.window ?? '24h';
-    const window: AnalyticsWindow =
-      raw === '5h' || raw === '24h' || raw === '7d' || raw === 'all' ? raw : '24h';
+    const parsed = parseTimeRange(req.query.window);
+    const window: AnalyticsWindow = parsed ? parsed.range : '7d';
     const tzOffsetMin = req.query.tzOffsetMin !== undefined ? Number.parseInt(req.query.tzOffsetMin, 10) : 0;
     return state.getAnalytics(window, Number.isFinite(tzOffsetMin) ? tzOffsetMin : 0);
   });

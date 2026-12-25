@@ -157,10 +157,26 @@ describe('Fastify API, BASE_PATH asset rewriting & Bug #18 nested routes', () =>
     expect(pulse.statusCode).toBe(200);
     expect(pulse.json().range).toBe('7d');
 
+    const pulseCustom = await app.inject({ method: 'GET', url: '/agy-dash/api/pulse?range=15m' });
+    expect(pulseCustom.statusCode).toBe(200);
+    expect(pulseCustom.json().range).toBe('15m');
+
+    const pulseInvalid = await app.inject({ method: 'GET', url: '/agy-dash/api/pulse?range=2m' });
+    expect(pulseInvalid.statusCode).toBe(200);
+    expect(pulseInvalid.json().range).toBe('7d');
+
     const analytics = await app.inject({ method: 'GET', url: '/agy-dash/api/analytics?window=all&tzOffsetMin=-480' });
     expect(analytics.statusCode).toBe(200);
     expect(analytics.json().tzOffsetMin).toBe(-480);
     expect(analytics.json().cacheTtl).toBeDefined();
+
+    const analyticsCustom = await app.inject({ method: 'GET', url: '/agy-dash/api/analytics?window=1h' });
+    expect(analyticsCustom.statusCode).toBe(200);
+    expect(analyticsCustom.json().window).toBe('1h');
+
+    const analyticsDefault = await app.inject({ method: 'GET', url: '/agy-dash/api/analytics?window=invalid' });
+    expect(analyticsDefault.statusCode).toBe(200);
+    expect(analyticsDefault.json().window).toBe('7d');
 
     const attr = await app.inject({
       method: 'GET',

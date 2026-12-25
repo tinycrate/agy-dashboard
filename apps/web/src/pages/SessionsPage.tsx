@@ -51,6 +51,7 @@ import { ModelBadge } from '../components/ModelBadge';
 import { SessionGanttChart } from '../components/SessionGanttChart';
 import { StatusDot } from '../components/StatusDot';
 import { StepSwimlaneMinimap } from '../components/StepSwimlaneMinimap';
+import { TokenBreakdownTooltip } from '../components/TokenBreakdownTooltip';
 import { apiFetch, apiFetchSWR, getBasePath, getCached } from '../lib/api';
 import {
   formatBytes,
@@ -2019,13 +2020,38 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
               </div>
               <div className="p-3 rounded-xl border" style={{ background: 'var(--agy-card)' }}>
                 <div className="text-[11px]" style={{ color: 'var(--agy-fg-muted)' }}>Session Non-Cached+Out</div>
-                <div className="text-[17px] font-semibold tabular-nums mt-0.5">{formatTokens(detail.cumulativeTokens.nonCachedAndOutput)}</div>
+                <div className="mt-0.5">
+                  <TokenBreakdownTooltip
+                    inputTokens={detail.cumulativeTokens.inputTokens}
+                    cacheReadTokens={detail.cumulativeTokens.cacheReadTokens}
+                    outputTokens={detail.cumulativeTokens.outputTokens}
+                    nonCachedAndOutput={detail.cumulativeTokens.nonCachedAndOutput}
+                    turns={detail.cumulativeTokens.turns}
+                  >
+                    <span className="text-[17px] font-semibold tabular-nums">
+                      {formatTokens(detail.cumulativeTokens.nonCachedAndOutput)}
+                    </span>
+                  </TokenBreakdownTooltip>
+                </div>
               </div>
               <div className="p-3 rounded-xl border" style={{ background: 'var(--agy-card)' }}>
                 <div className="text-[11px]" style={{ color: 'var(--agy-fg-muted)' }}>
                   Tree Rollup {detail.children.length + detail.sideQuestions.length > 0 ? `(+${detail.children.length + detail.sideQuestions.length})` : ''}
                 </div>
-                <div className="text-[17px] font-semibold tabular-nums mt-0.5">{formatTokens(detail.rolledUpTokens.nonCachedAndOutput)}</div>
+                <div className="mt-0.5">
+                  <TokenBreakdownTooltip
+                    inputTokens={detail.rolledUpTokens.inputTokens}
+                    cacheReadTokens={detail.rolledUpTokens.cacheReadTokens}
+                    outputTokens={detail.rolledUpTokens.outputTokens}
+                    nonCachedAndOutput={detail.rolledUpTokens.nonCachedAndOutput}
+                    turns={detail.rolledUpTokens.turns}
+                    align="right"
+                  >
+                    <span className="text-[17px] font-semibold tabular-nums">
+                      {formatTokens(detail.rolledUpTokens.nonCachedAndOutput)}
+                    </span>
+                  </TokenBreakdownTooltip>
+                </div>
               </div>
               <button
                 type="button"

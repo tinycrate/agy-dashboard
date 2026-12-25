@@ -91,14 +91,34 @@ export function formatShortDateTime(iso: string | null | undefined): string {
   return shortDateTimeFmt.format(new Date(ms));
 }
 
-export function formatLocalBucketLabel(isoKey: string, hourly: boolean): string {
+export function formatLocalBucketLabel(
+  isoKey: string,
+  mode: boolean | 'subhour' | 'hour' | 'day',
+  includeDate = false,
+): string {
   const ms = parseTimestampMs(isoKey);
   if (!Number.isFinite(ms)) return isoKey;
   const d = new Date(ms);
-  if (hourly) {
-    return `${String(d.getHours()).padStart(2, '0')}:00`;
+  const resolved = mode === true ? 'hour' : mode === false ? 'day' : mode;
+  if (resolved === 'subhour') {
+    const hh = String(d.getHours()).padStart(2, '0');
+    const mm = String(d.getMinutes()).padStart(2, '0');
+    return includeDate ? `${d.getMonth() + 1}/${d.getDate()} ${hh}:${mm}` : `${hh}:${mm}`;
+  }
+  if (resolved === 'hour') {
+    const hh = String(d.getHours()).padStart(2, '0');
+    return includeDate ? `${d.getMonth() + 1}/${d.getDate()} ${hh}:00` : `${hh}:00`;
   }
   return `${d.getMonth() + 1}/${d.getDate()}`;
+}
+
+export function formatReuseMultiplier(inputTokens: number, cacheReadTokens: number): string | null {
+  if (inputTokens <= 0 || cacheReadTokens <= 0) return null;
+  const promptTotal = inputTokens + cacheReadTokens;
+  const mult = promptTotal / inputTokens;
+  if (mult > 999) return '999+×';
+  if (mult >= 100) return `${Math.round(mult)}×`;
+  return `${mult.toFixed(1)}×`;
 }
 
 export function formatPct(n: number | null | undefined): string {

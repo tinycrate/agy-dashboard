@@ -1,11 +1,11 @@
-import type { PulseRange, PulseResponse } from '@agy-dashboard/shared';
+import { parseTimeRange, type PulseRange, type PulseResponse } from '@agy-dashboard/shared';
 import {
   AlertTriangle,
   ArrowRight,
   Cpu,
-  Flame,
   Network,
   Radio,
+  Sparkles,
   Wifi,
   Zap,
 } from 'lucide-react';
@@ -14,21 +14,23 @@ import { Link, useSearchParams } from 'react-router-dom';
 import { ContextGauge } from '../components/ContextGauge';
 import { ModelBadge } from '../components/ModelBadge';
 import { StatusDot } from '../components/StatusDot';
+import { TimeRangePicker } from '../components/TimeRangePicker';
+import { TokenBreakdownTooltip } from '../components/TokenBreakdownTooltip';
 import { apiFetchSWR, getCached } from '../lib/api';
-import { formatCountdownMs, formatRelativeTime, formatShortDateTime, formatTokens, formatUptime, formatUsd } from '../lib/format';
+import { formatRelativeTime, formatReuseMultiplier, formatTokens, formatUptime, formatUsd, hitRateColor } from '../lib/format';
 
 interface PulsePageProps {
   streamVersion: number;
 }
 
-const VALID_RANGES: PulseRange[] = ['24h', '3d', '7d', '30d', 'all'];
 const RANGE_STORAGE_KEY = 'agy-pulse-range';
 
 function readInitialRange(param: string | null): PulseRange {
-  if (param && VALID_RANGES.includes(param as PulseRange)) return param as PulseRange;
+  const fromParam = parseTimeRange(param);
+  if (fromParam) return fromParam.range;
   try {
-    const saved = localStorage.getItem(RANGE_STORAGE_KEY);
-    if (saved && VALID_RANGES.includes(saved as PulseRange)) return saved as PulseRange;
+    const fromSaved = parseTimeRange(localStorage.getItem(RANGE_STORAGE_KEY));
+    if (fromSaved) return fromSaved.range;
   } catch {
     // ignore
   }
@@ -38,14 +40,14 @@ function readInitialRange(param: string | null): PulseRange {
 export function PulsePage({ streamVersion }: PulsePageProps) {
   const [searchParams, setSearchParams] = useSearchParams();
   const [range, setRange] = useState<PulseRange>(() => readInitialRange(searchParams.get('range')));
-  const endpoint = `/api/pulse?range=${range}`;
+  const endpoint = `/api/pulse?range=${encodeURIComponent(range)}`;
   const [data, setData] = useState<PulseResponse | null>(() => getCached<PulseResponse>(endpoint));
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    const paramRange = searchParams.get('range');
-    if (paramRange && VALID_RANGES.includes(paramRange as PulseRange) && paramRange !== range) {
-      setRange(paramRange as PulseRange);
+    const parsedParam = parseTimeRange(searchParams.get('range'));
+    if (parsedParam && parsedParam.range !== range) {
+      setRange(parsedParam.range);
     }
   }, [searchParams, range]);
 
@@ -119,40 +121,9 @@ export function PulsePage({ streamVersion }: PulsePageProps) {
           : 'Transport —';
 
   const rangeLabel = range === 'all' ? 'All-Time' : range.toUpperCase();
-  const v5h = data.velocity5h;
-  const nowMs = Date.now();
-  const peakRemMs = v5h?.peakHourEndDropAt
-    ? Math.max(0, Date.parse(v5h.peakHourEndDropAt) - nowMs)
-    : null;
-  let rollOffSummary: string | null = null;
-  let rollOffTooltip = '';
-  if (v5h && v5h.next1hTokens > 0) {
-    rollOffSummary = `Next 1h: ${formatTokens(v5h.next1hTokens)} rolls off`;
-    const showPeak =
-      peakRemMs !== null &&
-      peakRemMs > 65 * 60_000 &&
-      v5h.peakHourTokens > v5h.next1hTokens * 1.15;
-    rollOffTooltip =
-      `Local 5h rolling window (server reset may differ — see Analytics → Quota Calculator). ` +
-      `${formatTokens(v5h.next1hTokens)} (${formatUsd(v5h.next1hUsd)}) ages out over the next 60m.` +
-      (showPeak && v5h.peakHourEndDropAt
-        ? ` Peak 1h (${formatTokens(v5h.peakHourTokens)} · ${formatUsd(v5h.peakHourUsd)}) clears ${formatCountdownMs(peakRemMs)} (${formatShortDateTime(v5h.peakHourEndDropAt)}).`
-        : '');
-  } else if (v5h?.rollOffStartsAt) {
-    const startRemMs = Math.max(0, Date.parse(v5h.rollOffStartsAt) - nowMs);
-    rollOffSummary = `Roll-off starts ${formatCountdownMs(startRemMs)}`;
-    const showPeak =
-      peakRemMs !== null &&
-      v5h.peakHourEndDropAt !== null &&
-      Date.parse(v5h.peakHourEndDropAt) - Date.parse(v5h.rollOffStartsAt) > 65 * 60_000 &&
-      v5h.peakHourTokens > v5h.firstHourTokens * 1.15;
-    rollOffTooltip =
-      `Local 5h rolling window (server reset may differ — see Analytics → Quota Calculator). ` +
-      `Oldest activity ages out at ${formatShortDateTime(v5h.rollOffStartsAt)} (~${formatTokens(v5h.firstHourTokens)} · ${formatUsd(v5h.firstHourUsd)} in the first hour).` +
-      (showPeak && v5h.peakHourEndDropAt
-        ? ` Peak 1h (${formatTokens(v5h.peakHourTokens)} · ${formatUsd(v5h.peakHourUsd)}) clears ${formatCountdownMs(peakRemMs)} (${formatShortDateTime(v5h.peakHourEndDropAt)}).`
-        : '');
-  }
+  const wr = data.windowRange;
+  const hasCachePrompt = wr.turns > 0 && wr.inputTokens + wr.cacheReadTokens > 0;
+  const cacheMultiplier = hasCachePrompt ? formatReuseMultiplier(wr.inputTokens, wr.cacheReadTokens) : null;
 
   return (
     <div className="p-4 md:p-6 max-w-6xl mx-auto space-y-5">
@@ -168,27 +139,7 @@ export function PulsePage({ streamVersion }: PulsePageProps) {
         </div>
 
         <div className="flex items-center gap-2 flex-wrap">
-          <div
-            className="inline-flex p-0.5 rounded-lg border"
-            style={{ background: 'var(--agy-card)', borderColor: 'var(--agy-border)' }}
-            role="group"
-            aria-label="Pulse date range"
-          >
-            {VALID_RANGES.map((r) => (
-              <button
-                key={r}
-                type="button"
-                onClick={() => changeRange(r)}
-                className="px-2.5 py-1 rounded-md text-[11.5px] font-medium cursor-pointer uppercase"
-                style={{
-                  background: range === r ? 'var(--agy-primary-soft)' : 'transparent',
-                  color: range === r ? 'var(--agy-primary)' : 'var(--agy-fg-muted)',
-                }}
-              >
-                {r === 'all' ? 'All' : r}
-              </button>
-            ))}
-          </div>
+          <TimeRangePicker value={range} onChange={changeRange} ariaLabel="Pulse date range" />
 
           <span
             className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[12px] font-medium border"
@@ -260,41 +211,47 @@ export function PulsePage({ streamVersion }: PulsePageProps) {
 
         <div className="p-3.5 rounded-xl border cq-card flex flex-col" style={{ background: 'var(--agy-card)' }}>
           <div className="flex items-center justify-between text-[12px] mb-1.5" style={{ color: 'var(--agy-fg-muted)' }}>
-            <span>5h Quota Burn</span>
-            <Flame className="w-3.5 h-3.5" />
+            <span>Cache Savings ({rangeLabel})</span>
+            <Sparkles className="w-3.5 h-3.5" />
           </div>
           <div className="flex items-baseline gap-2 flex-wrap">
-            <span className="text-[24px] font-semibold tabular-nums leading-tight">
-              {formatTokens(data.window5h.nonCachedAndOutput)}
-            </span>
-            <span className="text-[12.5px] font-medium tabular-nums" style={{ color: 'var(--agy-fg-muted)' }}>
-              {formatUsd(data.window5h.estimatedUsd)}
-            </span>
-          </div>
-          <div
-            className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] mt-1 tabular-nums"
-            style={{ color: 'var(--agy-fg-faint)' }}
-          >
-            <span className="whitespace-nowrap">{data.window5h.turns}t</span>
-            <span aria-hidden="true">·</span>
-            <span className="whitespace-nowrap">{data.window5h.cacheHitPct.toFixed(0)}% hit</span>
-            {data.velocity5h.burnVelocity15mPerMin > 0 && (
-              <>
-                <span aria-hidden="true">·</span>
-                <span className="whitespace-nowrap">{formatTokens(data.velocity5h.burnVelocity15mPerMin)}/m</span>
-              </>
+            {hasCachePrompt ? (
+              <TokenBreakdownTooltip
+                inputTokens={wr.inputTokens}
+                cacheReadTokens={wr.cacheReadTokens}
+                outputTokens={wr.outputTokens}
+                nonCachedAndOutput={wr.nonCachedAndOutput}
+                totalTokens={wr.totalTokens}
+                turns={wr.turns}
+                estimatedUsd={wr.estimatedUsd}
+                usdByPool={wr.usdByPool}
+              >
+                <span
+                  className="text-[24px] font-semibold tabular-nums leading-tight"
+                  style={{ color: hitRateColor(wr.cacheHitPct) }}
+                >
+                  {wr.cacheHitPct.toFixed(1)}%
+                </span>
+                {cacheMultiplier && (
+                  <span
+                    className="text-[11px] font-semibold px-1.5 py-0.5 rounded tabular-nums"
+                    style={{ background: 'var(--agy-elevated)', color: 'var(--agy-fg-2)' }}
+                  >
+                    {cacheMultiplier}
+                  </span>
+                )}
+              </TokenBreakdownTooltip>
+            ) : (
+              <span className="text-[24px] font-semibold tabular-nums leading-tight" style={{ color: 'var(--agy-fg-faint)' }}>
+                —
+              </span>
             )}
           </div>
-          {rollOffSummary && (
-            <div className="text-[11px] mt-0.5 tabular-nums truncate" style={{ color: 'var(--agy-fg-faint)' }}>
-              <span
-                title={rollOffTooltip}
-                className="underline decoration-dotted underline-offset-2 cursor-help whitespace-nowrap"
-              >
-                {rollOffSummary}
-              </span>
-            </div>
-          )}
+          <div className="text-[11.5px] mt-1 tabular-nums" style={{ color: 'var(--agy-fg-faint)' }}>
+            {hasCachePrompt
+              ? `${formatTokens(wr.cacheReadTokens)} cached of ${formatTokens(wr.totalTokens)} total`
+              : 'No model turns in range'}
+          </div>
         </div>
 
         <div className="p-3.5 rounded-xl border cq-card flex flex-col" style={{ background: 'var(--agy-card)' }}>
@@ -303,15 +260,27 @@ export function PulsePage({ streamVersion }: PulsePageProps) {
             <Zap className="w-3.5 h-3.5" />
           </div>
           <div className="flex items-baseline gap-2 flex-wrap">
-            <span className="text-[24px] font-semibold tabular-nums leading-tight">
-              {formatTokens(data.windowRange.nonCachedAndOutput)}
-            </span>
-            <span className="text-[12.5px] font-medium tabular-nums" style={{ color: 'var(--agy-fg-muted)' }}>
-              {formatUsd(data.windowRange.estimatedUsd)}
-            </span>
+            <TokenBreakdownTooltip
+              inputTokens={wr.inputTokens}
+              cacheReadTokens={wr.cacheReadTokens}
+              outputTokens={wr.outputTokens}
+              nonCachedAndOutput={wr.nonCachedAndOutput}
+              totalTokens={wr.totalTokens}
+              turns={wr.turns}
+              estimatedUsd={wr.estimatedUsd}
+              usdByPool={wr.usdByPool}
+              align="right"
+            >
+              <span className="text-[24px] font-semibold tabular-nums leading-tight">
+                {formatTokens(wr.nonCachedAndOutput)}
+              </span>
+              <span className="text-[12.5px] font-medium tabular-nums" style={{ color: 'var(--agy-fg-muted)' }}>
+                {formatUsd(wr.estimatedUsd)}
+              </span>
+            </TokenBreakdownTooltip>
           </div>
           <div className="text-[11.5px] mt-1 tabular-nums" style={{ color: 'var(--agy-fg-faint)' }}>
-            {data.windowRange.compactions} compact · {data.windowRange.quotaHits} 429s
+            {wr.turns.toLocaleString()}t · {wr.compactions} compact · {wr.quotaHits} 429s
           </div>
         </div>
 

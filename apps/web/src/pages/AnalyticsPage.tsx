@@ -1,4 +1,4 @@
-import type { AnalyticsWindow, UsageAnalyticsResponse, UsageBreakdownItem } from '@agy-dashboard/shared';
+import { type AnalyticsWindow, parseTimeRange, type UsageAnalyticsResponse, type UsageBreakdownItem } from '@agy-dashboard/shared';
 import { AlertTriangle, BarChart3, Calculator, Clock3, Coins } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
@@ -24,6 +24,8 @@ import {
 import { ModelBadge } from '../components/ModelBadge';
 import { ModelsPricingTab } from '../components/ModelsPricingTab';
 import { QuotaCalculatorTab } from '../components/QuotaCalculatorTab';
+import { TimeRangePicker } from '../components/TimeRangePicker';
+import { TokenBreakdownTooltip } from '../components/TokenBreakdownTooltip';
 import { apiFetchSWR, getCached } from '../lib/api';
 import {
   formatCountdownMs,
@@ -59,8 +61,8 @@ const METRIC_LABELS: Record<MetricKey, string> = {
 
 function readInitialWindow(): AnalyticsWindow {
   try {
-    const saved = localStorage.getItem(WINDOW_STORAGE_KEY);
-    if (saved === '5h' || saved === '24h' || saved === '7d' || saved === 'all') return saved;
+    const parsed = parseTimeRange(localStorage.getItem(WINDOW_STORAGE_KEY));
+    if (parsed) return parsed.range;
   } catch {
     // ignore
   }
@@ -141,7 +143,7 @@ export function AnalyticsPage({ streamVersion }: AnalyticsPageProps) {
   const [hoveredFamilyKey, setHoveredFamilyKey] = useState<string | null>(null);
 
   const tzOffsetMin = useMemo(() => new Date().getTimezoneOffset(), []);
-  const endpoint = `/api/analytics?window=${windowKey}&tzOffsetMin=${tzOffsetMin}`;
+  const endpoint = `/api/analytics?window=${encodeURIComponent(windowKey)}&tzOffsetMin=${tzOffsetMin}`;
   const [data, setData] = useState<UsageAnalyticsResponse | null>(() => getCached<UsageAnalyticsResponse>(endpoint));
   const [error, setError] = useState<string | null>(null);
   const [retryCount, setRetryCount] = useState(0);
@@ -215,13 +217,38 @@ export function AnalyticsPage({ streamVersion }: AnalyticsPageProps) {
     return sortedProjects.reduce((mx, p) => Math.max(mx, valueOf(p, metric)), 0);
   }, [sortedProjects, metric]);
 
-  const hourly = windowKey === '5h' || windowKey === '24h';
+  const parsedWindow = useMemo(
+    () => parseTimeRange(windowKey) ?? parseTimeRange('7d')!,
+    [windowKey],
+  );
+  const bucketGranularity: 'subhour' | 'hour' | 'day' =
+    parsedWindow.durationMs !== null && parsedWindow.durationMs <= 6 * 3_600_000
+      ? 'subhour'
+      : parsedWindow.durationMs !== null && parsedWindow.durationMs <= 48 * 3_600_000
+        ? 'hour'
+        : 'day';
+  const bucketIntervalLabel =
+    parsedWindow.durationMs !== null && parsedWindow.durationMs <= 1 * 3_600_000
+      ? '5m · Local'
+      : parsedWindow.durationMs !== null && parsedWindow.durationMs <= 2 * 3_600_000
+        ? '10m · Local'
+        : parsedWindow.durationMs !== null && parsedWindow.durationMs <= 6 * 3_600_000
+          ? '15m · Local'
+          : bucketGranularity === 'hour'
+            ? 'Hourly · Local'
+            : 'Daily · Local';
+  const includeDateInLabel =
+    parsedWindow.durationMs !== null &&
+    parsedWindow.durationMs > 24 * 3_600_000 &&
+    bucketGranularity === 'hour';
+  const showVelocityBanner =
+    parsedWindow.durationMs !== null && parsedWindow.durationMs <= 24 * 3_600_000;
 
   const chartData = useMemo(() => {
     if (!data) return [];
     return data.timelineBuckets.map((b) => ({
       bucketKey: b.bucketKey,
-      label: formatLocalBucketLabel(b.bucketKey, hourly),
+      label: formatLocalBucketLabel(b.bucketKey, bucketGranularity, includeDateInLabel),
       quotaHits: b.quotaHits,
       totalOutput: b.totalOutput,
       totalTokens: b.totalTokens,
@@ -229,7 +256,7 @@ export function AnalyticsPage({ streamVersion }: AnalyticsPageProps) {
       turns: b.turns,
       ...(metric === 'estimatedUsd' ? b.byFamilyUsd : b.byFamily),
     }));
-  }, [data, hourly, metric]);
+  }, [data, bucketGranularity, includeDateInLabel, metric]);
 
   const quotaMarkerKeys = useMemo(() => {
     return (data?.timelineBuckets ?? [])
@@ -276,22 +303,7 @@ export function AnalyticsPage({ streamVersion }: AnalyticsPageProps) {
 
         {(subTab === 'usage' || subTab === 'cache_ttl') && (
           <div className="flex items-center gap-2 flex-wrap">
-            <div className="inline-flex p-0.5 rounded-lg border" style={{ background: 'var(--agy-card)', borderColor: 'var(--agy-border)' }}>
-              {(['5h', '24h', '7d', 'all'] as const).map((w) => (
-                <button
-                  key={w}
-                  type="button"
-                  onClick={() => changeWindow(w)}
-                  className="px-3 py-1 rounded-md text-[12px] font-medium cursor-pointer uppercase"
-                  style={{
-                    background: windowKey === w ? 'var(--agy-primary-soft)' : 'transparent',
-                    color: windowKey === w ? 'var(--agy-primary)' : 'var(--agy-fg-muted)',
-                  }}
-                >
-                  {w}
-                </button>
-              ))}
-            </div>
+            <TimeRangePicker value={windowKey} onChange={changeWindow} ariaLabel="Analytics time window" />
 
             {subTab === 'usage' && (
               <div className="flex items-center gap-1.5">
@@ -425,10 +437,21 @@ export function AnalyticsPage({ streamVersion }: AnalyticsPageProps) {
             <div className="p-3.5 rounded-xl border" style={{ background: 'var(--agy-card)' }}>
               <div className="text-[12px]" style={{ color: 'var(--agy-fg-muted)' }}>Non-Cached + Output</div>
               <div className="flex items-baseline gap-2 flex-wrap mt-0.5">
-                <span className="text-[24px] font-semibold tabular-nums">{formatTokens(data.kpis.nonCachedAndOutput)}</span>
-                <span className="text-[12px] font-medium tabular-nums" style={{ color: 'var(--agy-fg-muted)' }}>
-                  {formatUsd(data.kpis.estimatedUsd)}
-                </span>
+                <TokenBreakdownTooltip
+                  inputTokens={data.kpis.inputTokens}
+                  cacheReadTokens={data.kpis.cacheReadTokens}
+                  outputTokens={data.kpis.outputTokens}
+                  nonCachedAndOutput={data.kpis.nonCachedAndOutput}
+                  totalTokens={data.kpis.totalTokens}
+                  turns={data.kpis.turns}
+                  estimatedUsd={data.kpis.estimatedUsd}
+                  usdByPool={data.kpis.usdByPool}
+                >
+                  <span className="text-[24px] font-semibold tabular-nums">{formatTokens(data.kpis.nonCachedAndOutput)}</span>
+                  <span className="text-[12px] font-medium tabular-nums" style={{ color: 'var(--agy-fg-muted)' }}>
+                    {formatUsd(data.kpis.estimatedUsd)}
+                  </span>
+                </TokenBreakdownTooltip>
               </div>
               <div className="text-[11px] tabular-nums mt-0.5" style={{ color: 'var(--agy-fg-faint)' }}>
                 Gemini {formatUsd(data.kpis.usdByPool.gemini)} · 3P {formatUsd(data.kpis.usdByPool['3p'])}
@@ -465,7 +488,7 @@ export function AnalyticsPage({ streamVersion }: AnalyticsPageProps) {
           </div>
 
           {/* FR #7: 15m Velocity & 5h Rolling Roll-Off Banner */}
-          {(windowKey === '5h' || windowKey === '24h') && data.velocity && (
+          {showVelocityBanner && data.velocity && (
             <div className="px-4 py-2.5 rounded-xl border flex flex-wrap items-center justify-between gap-2 text-[12px]" style={{ background: 'var(--agy-card)' }}>
               <span className="tabular-nums" style={{ color: 'var(--agy-fg-2)' }}>
                 <strong>15m burn velocity:</strong> {formatTokens(data.velocity.burnVelocity15mPerMin)}/min ({formatUsd(data.velocity.burnVelocity15mUsdPerHr)}/hr)
@@ -739,7 +762,7 @@ export function AnalyticsPage({ streamVersion }: AnalyticsPageProps) {
             <div className="flex items-center justify-between gap-2 flex-wrap">
               <div className="flex items-center gap-3 flex-wrap">
                 <h2 className="text-[14px] font-semibold">
-                  Burn Over Time ({hourly ? 'Hourly · Local' : 'Daily · Local'})
+                  Burn Over Time ({bucketIntervalLabel})
                 </h2>
                 <MetricQuickToggle metric={metric} onChange={changeMetric} />
               </div>
@@ -786,7 +809,7 @@ export function AnalyticsPage({ streamVersion }: AnalyticsPageProps) {
                     <CartesianGrid stroke="var(--agy-border)" strokeDasharray="3 3" vertical={false} />
                     <XAxis
                       dataKey="bucketKey"
-                      tickFormatter={(k) => formatLocalBucketLabel(String(k), hourly)}
+                      tickFormatter={(k) => formatLocalBucketLabel(String(k), bucketGranularity, includeDateInLabel)}
                       tick={{ fill: 'var(--agy-fg-faint)', fontSize: 11 }}
                       tickLine={false}
                     />
@@ -809,7 +832,7 @@ export function AnalyticsPage({ streamVersion }: AnalyticsPageProps) {
                           <div style={{ ...CHART_TOOLTIP_CONTENT_STYLE, padding: '8px 10px', minWidth: 190, maxWidth: 280 }}>
                             <div className="flex items-center justify-between gap-3 mb-1.5 pb-1 border-b" style={{ borderColor: 'var(--agy-border)' }}>
                               <span className="font-semibold" style={{ color: 'var(--agy-fg)' }}>
-                                {formatLocalBucketLabel(String(label), hourly)}
+                                {formatLocalBucketLabel(String(label), bucketGranularity, includeDateInLabel)}
                               </span>
                               {row?.quotaHits ? (
                                 <span className="px-1.5 py-0.5 rounded text-[10px] font-medium" style={{ background: 'var(--agy-error-soft)', color: 'var(--agy-error)' }}>

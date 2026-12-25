@@ -1,10 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import type { ConversationSummary } from '@agy-dashboard/shared';
+import { type ConversationSummary, parseTimeRange } from '@agy-dashboard/shared';
 import {
   compute5hVelocityAndRollOff,
   computeCacheTtlInsights,
   computeQuotaAttribution,
   computeUsageAnalytics,
+  resolveAnalyticsBucketConfig,
 } from '../readers/analyticsEngine.js';
 import type { TranscriptStats } from '../readers/transcriptIndex.js';
 
@@ -283,5 +284,64 @@ describe('computeUsageAnalytics, Cache TTL, Velocity & Quota Attribution', () =>
       nowMs: now,
     });
     expect(attrPast.localUsd).toBe(0);
+  });
+
+  it('parses flexible time ranges with safe bounds and selects adaptive bucket sizes', () => {
+    expect(parseTimeRange('all')).toEqual({ range: 'all', durationMs: null, label: 'All' });
+    expect(parseTimeRange('ALL')).toEqual({ range: 'all', durationMs: null, label: 'All' });
+    expect(parseTimeRange('15m')).toEqual({ range: '15m', durationMs: 15 * 60_000, label: '15m' });
+    expect(parseTimeRange('1H')).toEqual({ range: '1h', durationMs: 3_600_000, label: '1h' });
+    expect(parseTimeRange('5h')).toEqual({ range: '5h', durationMs: 5 * 3_600_000, label: '5h' });
+    expect(parseTimeRange('14d')).toEqual({ range: '14d', durationMs: 14 * 86_400_000, label: '14d' });
+    expect(parseTimeRange('365d')).toEqual({ range: '365d', durationMs: 365 * 86_400_000, label: '365d' });
+    expect(parseTimeRange('5m')).toEqual({ range: '5m', durationMs: 5 * 60_000, label: '5m' });
+
+    // Out of bounds / invalid
+    expect(parseTimeRange('4m')).toBeNull();
+    expect(parseTimeRange('0h')).toBeNull();
+    expect(parseTimeRange('366d')).toBeNull();
+    expect(parseTimeRange('10w')).toBeNull();
+    expect(parseTimeRange('-5h')).toBeNull();
+    expect(parseTimeRange('')).toBeNull();
+    expect(parseTimeRange(null)).toBeNull();
+    expect(parseTimeRange(undefined)).toBeNull();
+
+    expect(resolveAnalyticsBucketConfig(3_600_000).bucketMs).toBe(5 * 60_000);
+    expect(resolveAnalyticsBucketConfig(2 * 3_600_000).bucketMs).toBe(10 * 60_000);
+    expect(resolveAnalyticsBucketConfig(5 * 3_600_000).bucketMs).toBe(15 * 60_000);
+    expect(resolveAnalyticsBucketConfig(12 * 3_600_000).granularity).toBe('hour');
+    expect(resolveAnalyticsBucketConfig(48 * 3_600_000)).toEqual({
+      bucketMs: 3_600_000,
+      granularity: 'hour',
+      includeDateInLabel: true,
+    });
+    expect(resolveAnalyticsBucketConfig(7 * 86_400_000).granularity).toBe('day');
+    expect(resolveAnalyticsBucketConfig(null).granularity).toBe('day');
+
+    const now = Date.parse('2026-12-24T12:30:00Z');
+    const convs = [makeConv('c1', 'main', null, 'c1')];
+    const tr = new Map<string, TranscriptStats>();
+    tr.set('c1', {
+      turnLedger: [
+        { stepIndex: 1, tsMs: now - 10 * 60_000, model: 'gemini-4-neon-high', inputTokens: 1000, cacheReadTokens: 4000, outputTokens: 200, isCheckpoint: false, isQuotaError: false },
+        { stepIndex: 2, tsMs: now - 90 * 60_000, model: 'gemini-4-neon-high', inputTokens: 2000, cacheReadTokens: 0, outputTokens: 300, isCheckpoint: false, isQuotaError: false },
+      ],
+      quotaHits: [],
+    } as unknown as TranscriptStats);
+
+    const w1h = computeUsageAnalytics(convs, tr, '1h', now, [], 0);
+    expect(w1h.window).toBe('1h');
+    expect(w1h.kpis.turns).toBe(1);
+    expect(w1h.timelineBuckets.every((b) => /^\d{2}:\d{2}$/.test(b.label))).toBe(true);
+    expect(w1h.timelineBuckets.length).toBeGreaterThanOrEqual(12);
+
+    const w12h = computeUsageAnalytics(convs, tr, '12h', now, [], 0);
+    expect(w12h.window).toBe('12h');
+    expect(w12h.kpis.turns).toBe(2);
+    expect(w12h.timelineBuckets.every((b) => /^\d{2}:00$/.test(b.label))).toBe(true);
+
+    const w48h = computeUsageAnalytics(convs, tr, '48h', now, [], 0);
+    expect(w48h.window).toBe('48h');
+    expect(w48h.timelineBuckets.every((b) => /^\d+\/\d+ \d{2}:00$/.test(b.label))).toBe(true);
   });
 });

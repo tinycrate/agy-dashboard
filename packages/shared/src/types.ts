@@ -353,8 +353,37 @@ export interface SwarmBoardResponse {
   messages: SwarmBoardMessage[];
 }
 
-export type AnalyticsWindow = '5h' | '24h' | '7d' | 'all';
-export type PulseRange = '24h' | '3d' | '7d' | '30d' | 'all';
+export type AnalyticsWindow = string;
+export type PulseRange = string;
+
+export interface ParsedTimeRange {
+  range: string;
+  durationMs: number | null;
+  label: string;
+}
+
+const MIN_TIME_RANGE_MS = 5 * 60_000;
+const MAX_TIME_RANGE_MS = 365 * 86_400_000;
+const TIME_RANGE_RE = /^(\d+)(m|h|d)$/i;
+
+export function parseTimeRange(raw: string | undefined | null): ParsedTimeRange | null {
+  if (!raw) return null;
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) return null;
+  if (trimmed === 'all') {
+    return { range: 'all', durationMs: null, label: 'All' };
+  }
+  const match = TIME_RANGE_RE.exec(trimmed);
+  if (!match) return null;
+  const amount = Number.parseInt(match[1]!, 10);
+  if (!Number.isFinite(amount) || amount <= 0) return null;
+  const unit = match[2] as 'm' | 'h' | 'd';
+  const unitMs = unit === 'm' ? 60_000 : unit === 'h' ? 3_600_000 : 86_400_000;
+  const durationMs = amount * unitMs;
+  if (durationMs < MIN_TIME_RANGE_MS || durationMs > MAX_TIME_RANGE_MS) return null;
+  const range = `${amount}${unit}`;
+  return { range, durationMs, label: range };
+}
 
 export interface UsageBreakdownItem {
   key: string;

@@ -26,7 +26,7 @@ import type {
   UsageAnalyticsKpis,
   UsageAnalyticsResponse,
 } from '@agy-dashboard/shared';
-import { estimateTokenCostUsd, getModelInfo, normalizeUtcIso } from '@agy-dashboard/shared';
+import { estimateTokenCostUsd, getModelInfo, normalizeUtcIso, parseTimeRange } from '@agy-dashboard/shared';
 import type { AppConfig } from './config.js';
 import { CONV_UUID_RE } from './config.js';
 import {
@@ -42,14 +42,6 @@ import { readAllAnnotations, readAllProjects, readAllSubagentMetas } from './rea
 import { SwarmReader } from './readers/swarmReader.js';
 import { downsampleSparklineCurve, TranscriptIndexer, type TranscriptStats } from './readers/transcriptIndex.js';
 import { WalSnapshotReader } from './readers/walSnapshot.js';
-
-const PULSE_RANGE_MS: Record<PulseRange, number | null> = {
-  '24h': 24 * 60 * 60 * 1000,
-  '3d': 3 * 24 * 60 * 60 * 1000,
-  '7d': 7 * 24 * 60 * 60 * 1000,
-  '30d': 30 * 24 * 60 * 60 * 1000,
-  all: null,
-};
 
 const STALL_THRESHOLD_MS = 4 * 60 * 1000;
 const RUNAWAY_BURN_10M = 1_500_000;
@@ -758,14 +750,16 @@ export class DashboardState {
 
   getPulse(range: PulseRange = '7d'): PulseResponse {
     const nowMs = Date.now();
-    const span = PULSE_RANGE_MS[range];
+    const parsedRange = parseTimeRange(range) ?? parseTimeRange('7d')!;
+    const normalizedRange = parsedRange.range;
+    const span = parsedRange.durationMs;
     const cutoffMs = span !== null ? nowMs - span : null;
 
     const health = this.getPulseHealth();
     const allStats = this.transcriptIndexer.getAllStats();
     const w5Kpis = this.computeRangeKpis(nowMs - 5 * 3600_000, nowMs);
     const w24Kpis = this.computeRangeKpis(nowMs - 24 * 3600_000, nowMs);
-    const wRangeKpis = range === '24h' ? w24Kpis : this.computeRangeKpis(cutoffMs, nowMs);
+    const wRangeKpis = normalizedRange === '24h' ? w24Kpis : this.computeRangeKpis(cutoffMs, nowMs);
     const velocity5h = compute5hVelocityAndRollOff(allStats, nowMs);
 
     const convsInRange = this.conversations.filter((c) => {
@@ -924,7 +918,7 @@ export class DashboardState {
 
     return {
       generatedAt: new Date(nowMs).toISOString(),
-      range,
+      range: normalizedRange,
       daemon: health.daemon,
       transport: health.remoteControl.transport,
       activeMeshSessions: health.remoteControl.activeMeshSessions,
