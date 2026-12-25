@@ -3042,17 +3042,6 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                           }
                         }
 
-                        const controlSlot: 'link-row' | 'thinking-row' | 'header' | 'above-content' | null =
-                          !hasContent
-                            ? null
-                            : links.length > 0
-                              ? 'link-row'
-                              : s.thinking
-                                ? 'thinking-row'
-                                : s.inputTokens === null
-                                  ? 'header'
-                                  : 'above-content';
-
                         const contentControls = hasContent ? (
                           <div className="inline-flex items-center gap-1 shrink-0">
                             <button
@@ -3286,7 +3275,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                                   {s.inputTokens !== null ? `in ${formatTokens(s.inputTokens)} · cr ${formatTokens(s.cacheReadTokens)} · out ${formatTokens(s.outputTokens)} · ` : ''}
                                   {formatShortDateTime(s.createdAt)}
                                 </span>
-                                {controlSlot === 'header' && (
+                                {hasContent && (
                                   <span
                                     className="inline-flex items-center border-l pl-2"
                                     style={{ borderColor: 'color-mix(in srgb, var(--agy-border) 60%, transparent)' }}
@@ -3299,29 +3288,26 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
 
                             {s.thinking && (
                               <div className="text-[12px] min-w-0 max-w-full">
-                                <div className="flex items-center justify-between gap-2">
-                                  <button
-                                    type="button"
-                                    aria-expanded={isThinkingOpen}
-                                    onClick={() =>
-                                      setOpenThinkingSeqs((prev) => {
-                                        const next = new Set(prev);
-                                        if (next.has(s.seq)) next.delete(s.seq);
-                                        else next.add(s.seq);
-                                        return next;
-                                      })
-                                    }
-                                    className="inline-flex items-center gap-1 select-none cursor-pointer hover:opacity-90"
-                                    style={{ color: 'var(--agy-fg-muted)' }}
-                                  >
-                                    <ChevronRight
-                                      className={`w-3.5 h-3.5 shrink-0 transition-transform ${isThinkingOpen ? 'rotate-90' : ''}`}
-                                      aria-hidden="true"
-                                    />
-                                    <span>Thinking trace</span>
-                                  </button>
-                                  {controlSlot === 'thinking-row' && contentControls}
-                                </div>
+                                <button
+                                  type="button"
+                                  aria-expanded={isThinkingOpen}
+                                  onClick={() =>
+                                    setOpenThinkingSeqs((prev) => {
+                                      const next = new Set(prev);
+                                      if (next.has(s.seq)) next.delete(s.seq);
+                                      else next.add(s.seq);
+                                      return next;
+                                    })
+                                  }
+                                  className="inline-flex items-center gap-1 select-none cursor-pointer hover:opacity-90"
+                                  style={{ color: 'var(--agy-fg-muted)' }}
+                                >
+                                  <ChevronRight
+                                    className={`w-3.5 h-3.5 shrink-0 transition-transform ${isThinkingOpen ? 'rotate-90' : ''}`}
+                                    aria-hidden="true"
+                                  />
+                                  <span>Thinking trace</span>
+                                </button>
                                 {isThinkingOpen && (
                                   shouldRenderThinkingMd ? (
                                     <div className="mt-1.5 p-2.5 rounded-lg min-w-0 max-w-full max-h-80 overflow-y-auto overflow-x-auto" style={{ background: 'var(--agy-bg)' }}>
@@ -3377,10 +3363,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                             )}
 
                             {links.length > 0 && (
-                              <div className="flex flex-wrap items-center justify-between gap-2 min-w-0 max-w-full">
-                                <div className="flex flex-wrap gap-1.5 min-w-0">{links}</div>
-                                {controlSlot === 'link-row' && contentControls}
-                              </div>
+                              <div className="flex flex-wrap gap-1.5 min-w-0 max-w-full">{links}</div>
                             )}
 
                             {s.error && (
@@ -3390,26 +3373,21 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                             )}
 
                             {hasContent && (
-                              <div className="min-w-0 max-w-full">
-                                {controlSlot === 'above-content' && (
-                                  <div className="flex justify-end mb-1">{contentControls}</div>
-                                )}
-                                {shouldRenderMd ? (
-                                  <div
-                                    className={`p-2.5 rounded-lg min-w-0 max-w-full overflow-x-auto ${heightCapClass}`}
-                                    style={{ background: 'var(--agy-bg)' }}
-                                  >
-                                    <MarkdownView content={prepareMarkdownContent(displayContent, s.type)} compact />
-                                  </div>
-                                ) : (
-                                  <pre
-                                    className={`p-2.5 rounded-lg text-[12px] min-w-0 max-w-full overflow-x-auto whitespace-pre-wrap [overflow-wrap:anywhere] ${heightCapClass}`}
-                                    style={{ background: 'var(--agy-bg)', color: 'var(--agy-fg-2)' }}
-                                  >
-                                    {displayContent}
-                                  </pre>
-                                )}
-                              </div>
+                              shouldRenderMd ? (
+                                <div
+                                  className={`p-2.5 rounded-lg min-w-0 max-w-full overflow-x-auto ${heightCapClass}`}
+                                  style={{ background: 'var(--agy-bg)' }}
+                                >
+                                  <MarkdownView content={prepareMarkdownContent(displayContent, s.type)} compact />
+                                </div>
+                              ) : (
+                                <pre
+                                  className={`p-2.5 rounded-lg text-[12px] min-w-0 max-w-full overflow-x-auto whitespace-pre-wrap [overflow-wrap:anywhere] ${heightCapClass}`}
+                                  style={{ background: 'var(--agy-bg)', color: 'var(--agy-fg-2)' }}
+                                >
+                                  {displayContent}
+                                </pre>
+                              )
                             )}
 
                             {isTruncatedContent && (
