@@ -1,4 +1,5 @@
 import type { ContextMetrics, ModelCacheHitStats } from '@agy-dashboard/shared';
+import type { ReactNode } from 'react';
 import { formatTokens } from '../lib/format';
 import { CacheHitPopover } from './CacheHitPopover';
 
@@ -7,6 +8,7 @@ interface ContextGaugeProps {
   compact?: boolean;
   showCompactionBadge?: boolean;
   cacheHitByModel?: ModelCacheHitStats[];
+  footerAction?: ReactNode;
 }
 
 export function ContextGauge({
@@ -14,6 +16,7 @@ export function ContextGauge({
   compact = false,
   showCompactionBadge = false,
   cacheHitByModel,
+  footerAction,
 }: ContextGaugeProps) {
   const limit = Math.max(1, metrics.contextLimit);
   const justCompacted = Boolean(metrics.justCompacted);
@@ -56,15 +59,23 @@ export function ContextGauge({
           />
         </div>
         {!compact && (
-          <div className="flex items-center justify-between gap-2 mt-1 text-[10.5px] tabular-nums" style={{ color: 'var(--agy-fg-faint)' }}>
+          <div className="flex items-center justify-between gap-2 flex-wrap mt-1 text-[10.5px] tabular-nums" style={{ color: 'var(--agy-fg-faint)' }}>
             <span>Previous turn summarized · next turn will establish fresh cached prefix</span>
-            {cacheHitByModel && cacheHitByModel.length > 0 ? (
-              <CacheHitPopover items={cacheHitByModel}>
+            <span className="inline-flex items-center gap-1.5 shrink-0">
+              {cacheHitByModel && cacheHitByModel.length > 0 ? (
+                <CacheHitPopover items={cacheHitByModel}>
+                  <span>Session Hit {metrics.cacheHitPct.toFixed(0)}%</span>
+                </CacheHitPopover>
+              ) : (
                 <span>Session Hit {metrics.cacheHitPct.toFixed(0)}%</span>
-              </CacheHitPopover>
-            ) : (
-              <span>Session Hit {metrics.cacheHitPct.toFixed(0)}%</span>
-            )}
+              )}
+              {footerAction && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  {footerAction}
+                </>
+              )}
+            </span>
           </div>
         )}
       </div>
@@ -149,13 +160,21 @@ export function ContextGauge({
               <span> ({metrics.latestTurnCacheHitPct.toFixed(0)}% hit)</span>
             )}
           </span>
-          {cacheHitByModel && cacheHitByModel.length > 0 ? (
-            <CacheHitPopover items={cacheHitByModel}>
+          <span className="inline-flex items-center gap-1.5 shrink-0">
+            {cacheHitByModel && cacheHitByModel.length > 0 ? (
+              <CacheHitPopover items={cacheHitByModel}>
+                <span style={{ color: 'var(--agy-fg-muted)' }}>Session Hit {metrics.cacheHitPct.toFixed(0)}%</span>
+              </CacheHitPopover>
+            ) : (
               <span style={{ color: 'var(--agy-fg-muted)' }}>Session Hit {metrics.cacheHitPct.toFixed(0)}%</span>
-            </CacheHitPopover>
-          ) : (
-            <span style={{ color: 'var(--agy-fg-muted)' }}>Session Hit {metrics.cacheHitPct.toFixed(0)}%</span>
-          )}
+            )}
+            {footerAction && (
+              <>
+                <span aria-hidden="true">·</span>
+                {footerAction}
+              </>
+            )}
+          </span>
         </div>
       )}
     </div>

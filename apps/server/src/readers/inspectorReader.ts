@@ -23,16 +23,28 @@ const MAX_PARSED_CACHE = 4;
 const MAX_FULL_STEP_CHARS = 512_000;
 
 const CONTEXT_COMPOSITION_META: Record<ContextCompositionCategoryKey, { label: string; color: string }> = {
-  tool_outputs: { label: 'Tool Outputs', color: '#fb923c' },
   system_overhead: { label: 'System / Schemas / Rules', color: '#64748b' },
+  skills: { label: 'Skills', color: '#2dd4bf' },
+  checkpoint_summary: { label: 'Compaction Summary', color: '#f59e0b' },
   system_messages: { label: 'System Messages', color: '#34d399' },
-  tool_calls: { label: 'Tool Calls', color: '#38bdf8' },
+  user_input: { label: 'User Prompts', color: '#60a5fa' },
   assistant_text: { label: 'Assistant Text', color: '#8ab4f8' },
   thinking: { label: 'Thinking', color: '#c084fc' },
-  checkpoint_summary: { label: 'Checkpoint Summary', color: '#f59e0b' },
-  skills: { label: 'Skills', color: '#2dd4bf' },
-  user_input: { label: 'User Input', color: '#60a5fa' },
+  tool_calls: { label: 'Tool Calls', color: '#38bdf8' },
+  tool_outputs: { label: 'Tool Outputs', color: '#fb923c' },
 };
+
+const CONTEXT_COMPOSITION_ORDER: ContextCompositionCategoryKey[] = [
+  'system_overhead',
+  'skills',
+  'checkpoint_summary',
+  'system_messages',
+  'user_input',
+  'assistant_text',
+  'thinking',
+  'tool_calls',
+  'tool_outputs',
+];
 
 function isSkillReadCall(name: string, args: unknown): boolean {
   if (name !== 'read_file' && name !== 'view_file') return false;
@@ -647,8 +659,7 @@ export class InspectorReader {
     estByKey.system_overhead = overhead;
     const denom = Math.max(actualContextTokens, estimatedTranscriptTokens, 1);
 
-    const allKeys: ContextCompositionCategoryKey[] = [...transcriptKeys, 'system_overhead'];
-    const categories: ContextCompositionCategory[] = allKeys
+    const categories: ContextCompositionCategory[] = CONTEXT_COMPOSITION_ORDER
       .map((key) => {
         const estimatedTokens = estByKey[key] ?? 0;
         const meta = CONTEXT_COMPOSITION_META[key];
@@ -661,8 +672,7 @@ export class InspectorReader {
           ...(itemsByKey[key] !== undefined ? { itemCount: itemsByKey[key] } : {}),
         };
       })
-      .filter((c) => c.estimatedTokens > 0)
-      .sort((a, b) => b.estimatedTokens - a.estimatedTokens);
+      .filter((c) => c.estimatedTokens > 0);
 
     return {
       conversationId: convId,

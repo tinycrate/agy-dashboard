@@ -1639,37 +1639,41 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                   metrics={detail.contextMetrics}
                   showCompactionBadge
                   cacheHitByModel={detail.cacheHitByModel}
-                />
-                {detail.contextMetrics.currentContextTokens > 0 && (
-                  <>
-                    <div className="flex justify-end">
+                  footerAction={
+                    detail.contextMetrics.currentContextTokens > 0 ? (
                       <button
                         type="button"
                         aria-expanded={compositionOpen}
                         onClick={() => setCompositionOpen((v) => !v)}
-                        className="text-[11.5px] font-medium hover:underline cursor-pointer"
+                        className="font-medium hover:underline cursor-pointer"
                         style={{ color: compositionOpen ? 'var(--agy-primary)' : 'var(--agy-fg-muted)' }}
                       >
-                        {compositionOpen ? 'Context breakdown ▴' : 'Context breakdown ▾'}
+                        {compositionOpen ? 'Breakdown ▴' : 'Breakdown ▾'}
                       </button>
-                    </div>
-                    {compositionOpen && (
-                      <div className="pt-2.5 border-t" style={{ borderColor: 'var(--agy-border)' }}>
-                        {compositionLoading && !compositionData && (
-                          <div className="space-y-2 py-1" aria-label="Loading context breakdown">
-                            <div className="h-3 rounded-full animate-pulse" style={{ background: 'var(--agy-bg)' }} />
-                            <div className="h-5 w-2/3 rounded animate-pulse" style={{ background: 'var(--agy-bg)' }} />
-                          </div>
-                        )}
-                        {compositionError && !compositionData && (
-                          <div className="text-[11.5px]" style={{ color: 'var(--agy-error)' }}>
-                            {compositionError}
-                          </div>
-                        )}
-                        {compositionData && <ContextCompositionBar data={compositionData} />}
+                    ) : undefined
+                  }
+                />
+                {detail.contextMetrics.currentContextTokens > 0 && compositionOpen && (
+                  <div className="pt-2.5 border-t" style={{ borderColor: 'var(--agy-border)' }}>
+                    {compositionLoading && !compositionData && (
+                      <div className="space-y-2 py-1" aria-label="Loading context breakdown">
+                        <div className="h-3 rounded-full animate-pulse" style={{ background: 'var(--agy-bg)' }} />
+                        <div className="h-5 w-2/3 rounded animate-pulse" style={{ background: 'var(--agy-bg)' }} />
                       </div>
                     )}
-                  </>
+                    {compositionError && !compositionData && (
+                      <div className="text-[11.5px]" style={{ color: 'var(--agy-error)' }}>
+                        {compositionError}
+                      </div>
+                    )}
+                    {compositionData && (
+                      <ContextCompositionBar
+                        data={compositionData}
+                        contextLimit={detail.contextMetrics.contextLimit}
+                        softCompactionLimit={detail.contextMetrics.softCompactionLimit}
+                      />
+                    )}
+                  </div>
                 )}
               </div>
             </div>

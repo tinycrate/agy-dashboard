@@ -107,6 +107,7 @@ export function SwarmsPage({ streamVersion }: SwarmsPageProps) {
   );
 
   const [board, setBoard] = useState<SwarmBoardResponse | null>(null);
+  const [overviewBoard, setOverviewBoard] = useState<SwarmBoardResponse | null>(null);
   const [olderMessages, setOlderMessages] = useState<SwarmBoardMessage[]>([]);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [hasMoreOlder, setHasMoreOlder] = useState(false);
@@ -129,6 +130,7 @@ export function SwarmsPage({ streamVersion }: SwarmsPageProps) {
     setDebouncedBoardQuery('');
     setHoveredNode(null);
     setBoard(null);
+    setOverviewBoard(null);
     setOlderMessages([]);
     setHasMoreOlder(false);
     setLoadingOlder(false);
@@ -184,6 +186,23 @@ export function SwarmsPage({ streamVersion }: SwarmsPageProps) {
       active = false;
     };
   }, [activeId, detailEndpoint, streamVersion]);
+
+  // Lightweight live board preview for Overview tab (independent of full board pagination state)
+  useEffect(() => {
+    if (!activeId || tab !== 'overview' || !detail || detail.headSeq <= 0) return;
+    const overviewEndpoint = `/api/swarms/${activeId}/board?limit=5`;
+    const cached = getCached<SwarmBoardResponse>(overviewEndpoint);
+    if (cached) setOverviewBoard(cached);
+    let active = true;
+    apiFetchSWR<SwarmBoardResponse>(overviewEndpoint, streamVersion)
+      .then((res) => {
+        if (active) setOverviewBoard(res);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [activeId, tab, detail?.headSeq, streamVersion]);
 
   useEffect(() => {
     if (!activeId || tab !== 'board') return;
@@ -596,6 +615,85 @@ export function SwarmsPage({ streamVersion }: SwarmsPageProps) {
                   </div>
                 ))}
               </div>
+
+              {detail.headSeq > 0 && (
+                <section className="p-4 rounded-xl border space-y-2.5" style={{ background: 'var(--agy-card)' }}>
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <div className="flex items-baseline gap-2">
+                      <h3 className="text-[13.5px] font-semibold">Latest Board Activity</h3>
+                      <span className="text-[11px] tabular-nums" style={{ color: 'var(--agy-fg-faint)' }}>
+                        Latest {Math.min(5, overviewBoard?.messages.length || detail.headSeq)} of {detail.headSeq}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setTab('board')}
+                      className="text-[11.5px] font-medium hover:underline cursor-pointer"
+                      style={{ color: 'var(--agy-primary)' }}
+                    >
+                      View full board →
+                    </button>
+                  </div>
+
+                  {!overviewBoard ? (
+                    <div className="space-y-2 py-1" aria-label="Loading latest board messages">
+                      <div className="h-10 rounded-lg animate-pulse" style={{ background: 'var(--agy-bg)' }} />
+                      <div className="h-10 rounded-lg animate-pulse" style={{ background: 'var(--agy-bg)' }} />
+                    </div>
+                  ) : overviewBoard.messages.length === 0 ? (
+                    <div className="text-[12.5px] py-2" style={{ color: 'var(--agy-fg-faint)' }}>
+                      No board messages yet.
+                    </div>
+                  ) : (
+                    <div className="divide-y rounded-lg border overflow-hidden" style={{ borderColor: 'var(--agy-border)', background: 'var(--agy-bg)' }}>
+                      {[...overviewBoard.messages]
+                        .reverse()
+                        .slice(0, 5)
+                        .map((msg) => (
+                          <button
+                            key={msg.seq}
+                            type="button"
+                            onClick={() => setTab('board')}
+                            className="w-full text-left px-3 py-2.5 space-y-1 hover:opacity-90 transition-opacity cursor-pointer"
+                          >
+                            <div className="flex items-center justify-between gap-2 text-[11.5px]">
+                              <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
+                                <span
+                                  className="font-mono text-[10.5px] px-1.5 py-0.2 rounded"
+                                  style={{ background: 'var(--agy-elevated)', color: 'var(--agy-fg-muted)' }}
+                                >
+                                  #{msg.seq}
+                                </span>
+                                <span
+                                  className="text-[10.5px] px-1.5 py-0.2 rounded"
+                                  style={{ background: 'var(--agy-elevated)', color: 'var(--agy-fg-2)' }}
+                                >
+                                  #{msg.channel}
+                                </span>
+                                <span className="font-mono font-semibold" style={{ color: 'var(--agy-primary)' }}>
+                                  @{msg.agent}
+                                </span>
+                              </div>
+                              <span
+                                className="text-[10.5px] tabular-nums shrink-0"
+                                style={{ color: 'var(--agy-fg-faint)' }}
+                                title={formatShortDateTime(msg.time)}
+                              >
+                                {formatRelativeTime(msg.time)}
+                              </span>
+                            </div>
+                            <p
+                              className="text-[12px] leading-snug line-clamp-2 whitespace-pre-wrap break-words"
+                              style={{ color: 'var(--agy-fg-2)' }}
+                            >
+                              {msg.text}
+                            </p>
+                          </button>
+                        ))}
+                    </div>
+                  )}
+                </section>
+              )}
 
               {detail.plan && detail.plan.threads.length > 0 && (
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3">

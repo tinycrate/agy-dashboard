@@ -256,10 +256,20 @@ describe('InspectorReader pairing, order=desc, errorsOnly & minimap (Bug #13, FR
     expect(expectedResidual).toBeGreaterThan(0);
     expect(byKey.get('system_overhead')?.estimatedTokens).toBe(expectedResidual);
 
-    // Categories sorted descending
-    for (let i = 1; i < comp.categories.length; i++) {
-      expect(comp.categories[i - 1]!.estimatedTokens).toBeGreaterThanOrEqual(comp.categories[i]!.estimatedTokens);
-    }
+    // Fixed left-to-right KV-prefix structural order (dsh-context convention)
+    expect(comp.categories.map((c) => c.key)).toEqual([
+      'system_overhead',
+      'skills',
+      'checkpoint_summary',
+      'system_messages',
+      'user_input',
+      'assistant_text',
+      'thinking',
+      'tool_calls',
+      'tool_outputs',
+    ]);
+    expect(byKey.get('checkpoint_summary')?.label).toBe('Compaction Summary');
+    expect(byKey.get('user_input')?.label).toBe('User Prompts');
     expect(await reader.getContextComposition('not-a-uuid')).toBeNull();
   });
 });
