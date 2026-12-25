@@ -78,6 +78,7 @@ type TimelineOrder = 'desc' | 'asc';
 const TIMELINE_ORDER_KEY = 'agy-timeline-order';
 const TIMELINE_COMPACT_KEY = 'agy-timeline-compact';
 const TIMELINE_MARKDOWN_KEY = 'agy-timeline-markdown';
+const TIMELINE_SHOW_UNDONE_KEY = 'agy-timeline-show-undone';
 const STEP_CHUNK_SIZE = 60;
 const STEP_MAX_WINDOW = 240;
 
@@ -175,6 +176,14 @@ function readSavedMarkdown(): boolean {
     return localStorage.getItem(TIMELINE_MARKDOWN_KEY) !== 'false';
   } catch {
     return true;
+  }
+}
+
+function readSavedShowUndone(): boolean {
+  try {
+    return localStorage.getItem(TIMELINE_SHOW_UNDONE_KEY) === '1';
+  } catch {
+    return false;
   }
 }
 
@@ -317,9 +326,16 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
   const [execErrorCount, setExecErrorCount] = useState<number | null>(null);
   const [nonZeroExitCount, setNonZeroExitCount] = useState(0);
   const [showUndone, setShowUndone] = useState(
-    () => searchParams.get('undone') === '1' || searchParams.get('undone') === 'true',
+    () =>
+      readSavedShowUndone() ||
+      searchParams.get('undone') === '1' ||
+      searchParams.get('undone') === 'true',
+  );
+  const [undoneOnly, setUndoneOnly] = useState(
+    () => searchParams.get('undoneOnly') === '1' || searchParams.get('undoneOnly') === 'true',
   );
   const [undoneCount, setUndoneCount] = useState(0);
+  const lastMinimapIncludeUndoneRef = useRef<boolean | null>(null);
   const [stepSearch, setStepSearch] = useState('');
   const [debouncedStepSearch, setDebouncedStepSearch] = useState('');
   const [stepOrder, setStepOrder] = useState<TimelineOrder>(readSavedOrder);
@@ -399,7 +415,8 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
   loadingBelowRef.current = loadingBelow;
   loadingInitialRef.current = loadingInitial;
 
-  const queryKey = `${selectedId ?? ''}|${stepOrder}|${stepTypeFilter}|${errorsOnly ? (includeNonZeroExits ? 'e1' : 'e0') : '0'}|${showUndone ? '1' : '0'}|${debouncedStepSearch.trim()}`;
+  const effectiveIncludeUndone = showUndone || undoneOnly;
+  const queryKey = `${selectedId ?? ''}|${stepOrder}|${stepTypeFilter}|${errorsOnly ? (includeNonZeroExits ? 'e1' : 'e0') : '0'}|${undoneOnly ? 'u1' : 'u0'}|${effectiveIncludeUndone ? 'i1' : 'i0'}|${debouncedStepSearch.trim()}`;
 
   useEffect(() => {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
@@ -660,6 +677,8 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
     prevLinkKeyRef.current = linkKey;
 
     const paramUndone = searchParams.get('undone') === '1' || searchParams.get('undone') === 'true';
+    const paramUndoneOnly =
+      searchParams.get('undoneOnly') === '1' || searchParams.get('undoneOnly') === 'true';
     if (convChanged) {
       fetchGenRef.current += 1;
       scrollAnchorRef.current = null;
@@ -671,7 +690,9 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
       setPendingNewSteps(0);
       setJumpRequest(null);
       setMinimap([]);
-      setShowUndone(paramUndone);
+      lastMinimapIncludeUndoneRef.current = null;
+      setShowUndone(readSavedShowUndone() || paramUndone);
+      setUndoneOnly(paramUndoneOnly);
       setUndoneCount(0);
       setExecErrorCount(null);
       setNonZeroExitCount(0);
@@ -714,6 +735,9 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
     if (!convChanged && paramUndone) {
       setShowUndone(true);
     }
+    if (!convChanged && searchParams.has('undoneOnly')) {
+      setUndoneOnly(paramUndoneOnly);
+    }
     const paramTab = searchParams.get('tab') as InspectorTab | null;
     if (paramTab && ['overview', 'timeline', 'context', 'cache_ttl', 'tasks', 'messages', 'files', 'artifacts'].includes(paramTab)) {
       setTab(paramTab);
@@ -731,7 +755,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
         const curWin = timelineWindowRef.current;
         const matchedMounted =
           curWin &&
-          curWin.queryKey === `${selectedId ?? ''}|${stepOrder}|${stepTypeFilter}|${errorsOnly ? (includeNonZeroExits ? 'e1' : 'e0') : '0'}|${showUndone ? '1' : '0'}|${debouncedStepSearch.trim()}`
+          curWin.queryKey === `${selectedId ?? ''}|${stepOrder}|${stepTypeFilter}|${errorsOnly ? (includeNonZeroExits ? 'e1' : 'e0') : '0'}|${undoneOnly ? 'u1' : 'u0'}|${effectiveIncludeUndone ? 'i1' : 'i0'}|${debouncedStepSearch.trim()}`
             ? findTargetStepInList(curWin.steps, stepNum)
             : undefined;
         if (matchedMounted) {
@@ -749,6 +773,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
             setStepSearch('');
             setDebouncedStepSearch('');
             setErrorsOnly(false);
+            setUndoneOnly(false);
             setJumpRequest({ offset: centeredOffset, targetStep: stepNum, targetSeq: null, seq: ++jumpSeqRef.current });
           }
         }
@@ -758,7 +783,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
     if (convChanged || hasErrorsParam) {
       setErrorsOnly(searchParams.get('errorsOnly') === '1' || searchParams.get('errorsOnly') === 'true');
     }
-  }, [selectedId, searchParamsStr, searchParams, stepOrder, stepTypeFilter, errorsOnly, showUndone, debouncedStepSearch, scrollAndFlashStep]);
+  }, [selectedId, searchParamsStr, searchParams, stepOrder, stepTypeFilter, errorsOnly, includeNonZeroExits, undoneOnly, effectiveIncludeUndone, debouncedStepSearch, scrollAndFlashStep]);
 
   // Live SSE trigger for active tab when session is RUNNING or stepCount changed
   const [liveRefreshTick, setLiveRefreshTick] = useState(0);
@@ -783,7 +808,9 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
     const myGen = ++fetchGenRef.current;
     const isJump = jumpRequest !== null && jumpRequest.seq > 0;
     const reqOffset = isJump ? jumpRequest.offset : 0;
-    const wantMinimap = minimapRef.current.length === 0;
+    const wantMinimap =
+      minimapRef.current.length === 0 ||
+      lastMinimapIncludeUndoneRef.current !== effectiveIncludeUndone;
 
     setLoadingInitial(true);
     setLoadingAbove(false);
@@ -796,7 +823,8 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
       order: stepOrder,
       includeMinimap: wantMinimap ? 'true' : 'false',
     });
-    if (showUndone) params.set('includeUndone', 'true');
+    if (effectiveIncludeUndone) params.set('includeUndone', 'true');
+    if (undoneOnly) params.set('undoneOnly', '1');
     if (stepTypeFilter) params.set('type', stepTypeFilter);
     if (errorsOnly) {
       params.set('errorsOnly', 'true');
@@ -808,7 +836,10 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
       .then((res) => {
         if (ctrl.signal.aborted || myGen !== fetchGenRef.current) return;
         const nextMinimap = res.minimap && res.minimap.length > 0 ? res.minimap : minimapRef.current;
-        if (res.minimap && res.minimap.length > 0) setMinimap(res.minimap);
+        if (res.minimap) {
+          setMinimap(res.minimap);
+          lastMinimapIncludeUndoneRef.current = effectiveIncludeUndone;
+        }
         if (typeof res.undoneCount === 'number') setUndoneCount(res.undoneCount);
         if (typeof res.executionErrorCount === 'number') setExecErrorCount(res.executionErrorCount);
         if (typeof res.nonZeroExitCount === 'number') setNonZeroExitCount(res.nonZeroExitCount);
@@ -863,12 +894,13 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
               lastAutoOffsetKeyRef.current = targetKey;
               const posInOrder = stepOrder === 'desc' ? nextMinimap.length - 1 - idxAsc : idxAsc;
               const centeredOffset = Math.max(0, posInOrder - 20);
-              const clearedFilter = Boolean(stepTypeFilter || stepSearch || errorsOnly);
+              const clearedFilter = Boolean(stepTypeFilter || stepSearch || errorsOnly || undoneOnly);
               autoLoadUnlockAtRef.current = Date.now() + 600;
               setStepTypeFilter('');
               setStepSearch('');
               setDebouncedStepSearch('');
               setErrorsOnly(false);
+              setUndoneOnly(false);
               if (centeredOffset !== res.offset || clearedFilter) {
                 if (centeredOffset !== res.offset) {
                   setJumpRequest({
@@ -894,7 +926,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
       });
 
     return () => ctrl.abort();
-  }, [selectedId, tab, queryKey, stepOrder, stepTypeFilter, errorsOnly, includeNonZeroExits, showUndone, debouncedStepSearch, jumpRequest?.seq, getTimelineScroller, scrollAndFlashStep]);
+  }, [selectedId, tab, queryKey, stepOrder, stepTypeFilter, errorsOnly, includeNonZeroExits, undoneOnly, effectiveIncludeUndone, debouncedStepSearch, jumpRequest?.seq, getTimelineScroller, scrollAndFlashStep]);
 
   // Bidirectional sliding-window loaders
   const loadAbove = useCallback(() => {
@@ -915,7 +947,8 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
       order: win.order,
       includeMinimap: 'false',
     });
-    if (showUndone) params.set('includeUndone', 'true');
+    if (effectiveIncludeUndone) params.set('includeUndone', 'true');
+    if (undoneOnly) params.set('undoneOnly', '1');
     if (stepTypeFilter) params.set('type', stepTypeFilter);
     if (errorsOnly) {
       params.set('errorsOnly', 'true');
@@ -950,7 +983,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
       .finally(() => {
         if (myGen === fetchGenRef.current) setLoadingAbove(false);
       });
-  }, [selectedId, tab, queryKey, stepTypeFilter, errorsOnly, includeNonZeroExits, showUndone, debouncedStepSearch, captureVisibleAnchor]);
+  }, [selectedId, tab, queryKey, stepTypeFilter, errorsOnly, includeNonZeroExits, undoneOnly, effectiveIncludeUndone, debouncedStepSearch, captureVisibleAnchor]);
 
   const loadBelow = useCallback(() => {
     const win = timelineWindowRef.current;
@@ -967,7 +1000,8 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
       order: win.order,
       includeMinimap: 'false',
     });
-    if (showUndone) params.set('includeUndone', 'true');
+    if (effectiveIncludeUndone) params.set('includeUndone', 'true');
+    if (undoneOnly) params.set('undoneOnly', '1');
     if (stepTypeFilter) params.set('type', stepTypeFilter);
     if (errorsOnly) {
       params.set('errorsOnly', 'true');
@@ -1007,7 +1041,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
       .finally(() => {
         if (myGen === fetchGenRef.current) setLoadingBelow(false);
       });
-  }, [selectedId, tab, queryKey, stepTypeFilter, errorsOnly, includeNonZeroExits, showUndone, debouncedStepSearch, captureVisibleAnchor]);
+  }, [selectedId, tab, queryKey, stepTypeFilter, errorsOnly, includeNonZeroExits, undoneOnly, effectiveIncludeUndone, debouncedStepSearch, captureVisibleAnchor]);
 
   // Live SSE updates for Timeline without scroll yank
   useEffect(() => {
@@ -1016,12 +1050,13 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
     const myGen = fetchGenRef.current;
 
     // 1. Lightweight minimap refresh
-    const mmUrl = `/api/conversations/${selectedId}/steps/minimap${showUndone ? '?includeUndone=true' : ''}`;
+    const mmUrl = `/api/conversations/${selectedId}/steps/minimap${effectiveIncludeUndone ? '?includeUndone=true' : ''}`;
     apiFetch<{ minimap: StepMinimapItem[]; undoneCount?: number }>(mmUrl, ctrl.signal)
       .then((res) => {
         if (ctrl.signal.aborted || myGen !== fetchGenRef.current) return;
         const prevLen = minimapRef.current.length;
         setMinimap(res.minimap);
+        lastMinimapIncludeUndoneRef.current = effectiveIncludeUndone;
         if (typeof res.undoneCount === 'number') setUndoneCount(res.undoneCount);
 
         const win = timelineWindowRef.current;
@@ -1035,7 +1070,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
           const delta = Math.max(0, res.minimap.length - Math.max(prevLen, win.totalSteps));
           if (delta > 0) {
             setPendingNewSteps((p) => p + delta);
-            if (win.order === 'desc' && !stepTypeFilter && !errorsOnly && !debouncedStepSearch.trim()) {
+            if (win.order === 'desc' && !stepTypeFilter && !errorsOnly && !undoneOnly && !debouncedStepSearch.trim()) {
               setTimelineWindow((cur) =>
                 cur && cur.queryKey === queryKey
                   ? {
@@ -1079,7 +1114,8 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
       order: win.order,
       includeMinimap: 'false',
     });
-    if (showUndone) params.set('includeUndone', 'true');
+    if (effectiveIncludeUndone) params.set('includeUndone', 'true');
+    if (undoneOnly) params.set('undoneOnly', '1');
     if (stepTypeFilter) params.set('type', stepTypeFilter);
     if (errorsOnly) {
       params.set('errorsOnly', 'true');
@@ -1133,7 +1169,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
       .catch(() => {});
 
     return () => ctrl.abort();
-  }, [selectedId, tab, liveRefreshTick, queryKey, stepTypeFilter, errorsOnly, includeNonZeroExits, showUndone, debouncedStepSearch, detail?.stepCount, getTimelineScroller, captureVisibleAnchor]);
+  }, [selectedId, tab, liveRefreshTick, queryKey, stepTypeFilter, errorsOnly, includeNonZeroExits, undoneOnly, effectiveIncludeUndone, debouncedStepSearch, detail?.stepCount, getTimelineScroller, captureVisibleAnchor]);
 
   // On-demand fetch for context composition breakdown (only when opened)
   useEffect(() => {
@@ -1341,6 +1377,20 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
     });
   };
 
+  const toggleShowUndone = () => {
+    setShowUndone((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(TIMELINE_SHOW_UNDONE_KEY, next ? '1' : '0');
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+    setJumpRequest(null);
+    autoLoadUnlockAtRef.current = Date.now() + 350;
+  };
+
   useEffect(() => {
     return () => {
       if (stepCopyTimerRef.current !== null) window.clearTimeout(stepCopyTimerRef.current);
@@ -1381,7 +1431,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
     autoLoadUnlockAtRef.current = Date.now() + 600;
 
     const targetErrorsOnly = forceErrorsOnly;
-    const sameFilters = !stepTypeFilter && !debouncedStepSearch.trim() && errorsOnly === targetErrorsOnly;
+    const sameFilters = !stepTypeFilter && !debouncedStepSearch.trim() && errorsOnly === targetErrorsOnly && !undoneOnly;
     const cur = timelineWindowRef.current;
     const matched = cur && sameFilters ? findTargetStepInList(cur.steps, stepIndex, seq) : undefined;
     if (matched) {
@@ -1404,6 +1454,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
     setStepSearch('');
     setDebouncedStepSearch('');
     setErrorsOnly(targetErrorsOnly);
+    setUndoneOnly(false);
 
     // Compute centered window offset using minimap (20 steps context above, ~39 below)
     if (minimapRef.current.length > 0 && !targetErrorsOnly) {
@@ -1434,6 +1485,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
     setStepSearch('');
     setDebouncedStepSearch('');
     setErrorsOnly(true);
+    setUndoneOnly(false);
     setIncludeNonZeroExits((detail?.errorCount ?? 0) === 0);
     setJumpRequest(null);
     autoLoadUnlockAtRef.current = Date.now() + 350;
@@ -1451,8 +1503,9 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
 
   const handleStepBadgeClick = (e: MouseEvent, step: StepItem) => {
     e.stopPropagation();
-    const hasFilter = Boolean(stepTypeFilter || errorsOnly || stepSearch.trim() || debouncedStepSearch.trim());
+    const hasFilter = Boolean(stepTypeFilter || errorsOnly || undoneOnly || stepSearch.trim() || debouncedStepSearch.trim());
     if (hasFilter) {
+      if (step.undone && !showUndone) setShowUndone(true);
       jumpToStep(step.stepIndex, false, step.seq);
       return;
     }
@@ -1474,12 +1527,14 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
       next.delete('step');
       next.delete('errorsOnly');
       next.delete('undone');
+      next.delete('undoneOnly');
     } else {
       next.set('tab', nextTab);
       if (nextTab !== 'timeline') {
         next.delete('step');
         next.delete('errorsOnly');
         next.delete('undone');
+        next.delete('undoneOnly');
       }
     }
     prevLinkKeyRef.current = `${selectedId ?? ''}?${next.toString()}`;
@@ -1606,6 +1661,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
       timelineWindow.steps.length >= minimap.length ||
       stepTypeFilter ||
       errorsOnly ||
+      undoneOnly ||
       debouncedStepSearch.trim()
     ) {
       return null;
@@ -1617,7 +1673,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
       if (s.seq > max) max = s.seq;
     }
     return Number.isFinite(min) && Number.isFinite(max) ? { min, max } : null;
-  }, [timelineWindow, minimap.length, stepTypeFilter, errorsOnly, debouncedStepSearch]);
+  }, [timelineWindow, minimap.length, stepTypeFilter, errorsOnly, undoneOnly, debouncedStepSearch]);
   const loadedRangeLabel = useMemo(() => {
     if (loadedSteps.length === 0) return null;
     const first = loadedSteps[0]!.stepIndex;
@@ -2038,39 +2094,64 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
 
                   return (
                   <div className="space-y-2">
-                    {minimap.length > 0 && (
+                    {minimap.length > 0 ? (
                       <StepSwimlaneMinimap
+                        conversationId={selectedId}
                         minimap={minimap}
                         childrenList={[...detail.children, ...detail.sideQuestions]}
                         onJumpToStep={(idx, seq) => jumpToStep(idx, false, seq)}
                         activeStepIndex={highlightedStep}
                         activeSeq={highlightedSeq}
                         loadedSeqRange={loadedSeqRange}
+                        isUpdating={
+                          loadingInitial &&
+                          lastMinimapIncludeUndoneRef.current !== effectiveIncludeUndone
+                        }
                       />
-                    )}
+                    ) : (detail?.stepCount ?? 0) > 0 ? (
+                      <div
+                        className="min-h-[96px] rounded-xl border animate-pulse"
+                        style={{ background: 'var(--agy-card)', borderColor: 'var(--agy-border)' }}
+                        aria-hidden="true"
+                      />
+                    ) : null}
 
                     <div className="flex items-center justify-between gap-2 flex-wrap">
                       <div className="flex items-center gap-1.5 flex-wrap">
-                        {['', 'USER_INPUT', 'PLANNER_RESPONSE', 'GENERIC', 'SYSTEM_MESSAGE', 'CHECKPOINT'].map((t) => (
+                        {([
+                          ['', 'All', undefined],
+                          ['USER_INPUT', 'User', 'USER_INPUT'],
+                          ['PLANNER_RESPONSE', 'Model', 'PLANNER_RESPONSE'],
+                          ['GENERIC', 'Tools', 'GENERIC'],
+                          ['SYSTEM_MESSAGE', 'System', 'SYSTEM_MESSAGE'],
+                          ['CHECKPOINT', 'Compact', 'CHECKPOINT'],
+                        ] as const).map(([val, label, rawTitle]) => (
                           <button
-                            key={t || 'all'}
+                            key={val || 'all'}
                             type="button"
+                            title={rawTitle}
                             onClick={() => {
-                              setStepTypeFilter(t);
+                              setStepTypeFilter(val);
                               setErrorsOnly(false);
+                              setUndoneOnly(false);
                               setJumpRequest(null);
                               autoLoadUnlockAtRef.current = Date.now() + 350;
                             }}
                             className="px-2 py-1 rounded-md text-[11px] border cursor-pointer"
                             style={{
-                              background: stepTypeFilter === t && !errorsOnly ? 'var(--agy-primary-soft)' : 'var(--agy-card)',
-                              borderColor: stepTypeFilter === t && !errorsOnly ? 'var(--agy-primary)' : 'var(--agy-border)',
-                              color: stepTypeFilter === t && !errorsOnly ? 'var(--agy-primary)' : 'var(--agy-fg-muted)',
+                              background: stepTypeFilter === val && !errorsOnly && !undoneOnly ? 'var(--agy-primary-soft)' : 'var(--agy-card)',
+                              borderColor: stepTypeFilter === val && !errorsOnly && !undoneOnly ? 'var(--agy-primary)' : 'var(--agy-border)',
+                              color: stepTypeFilter === val && !errorsOnly && !undoneOnly ? 'var(--agy-primary)' : 'var(--agy-fg-muted)',
                             }}
                           >
-                            {t || 'All'}
+                            {label}
                           </button>
                         ))}
+                        <span
+                          aria-hidden="true"
+                          className="h-4 w-px mx-0.5 self-center"
+                          style={{ background: 'var(--agy-border)' }}
+                        />
                         <button
                           type="button"
                           aria-pressed={errorsOnly}
@@ -2079,6 +2160,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                               setErrorsOnly(false);
                             } else {
                               setStepTypeFilter('');
+                              setUndoneOnly(false);
                               setErrorsOnly(true);
                             }
                             setJumpRequest(null);
@@ -2094,6 +2176,32 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                         >
                           Issues ({issuesLabelCount})
                         </button>
+                        {undoneCount > 0 && (
+                          <button
+                            type="button"
+                            aria-pressed={undoneOnly}
+                            onClick={() => {
+                              if (undoneOnly) {
+                                setUndoneOnly(false);
+                              } else {
+                                setStepTypeFilter('');
+                                setErrorsOnly(false);
+                                setUndoneOnly(true);
+                              }
+                              setJumpRequest(null);
+                              autoLoadUnlockAtRef.current = Date.now() + 350;
+                            }}
+                            title="Show only rewound / undone steps"
+                            className="px-2 py-1 rounded-md text-[11px] border cursor-pointer font-medium"
+                            style={{
+                              background: undoneOnly ? 'var(--agy-primary-soft)' : 'var(--agy-card)',
+                              borderColor: undoneOnly ? 'var(--agy-primary)' : 'var(--agy-border)',
+                              color: undoneOnly ? 'var(--agy-primary)' : 'var(--agy-fg-muted)',
+                            }}
+                          >
+                            Undone ({undoneCount})
+                          </button>
+                        )}
                         {errorsOnly && nonZeroExitCount > 0 && (
                           <button
                             type="button"
@@ -2146,26 +2254,21 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                             type="button"
                             role="switch"
                             aria-checked={showUndone}
-                            onClick={() => {
-                              setShowUndone((v) => !v);
-                              setMinimap([]);
-                              setJumpRequest(null);
-                              autoLoadUnlockAtRef.current = Date.now() + 350;
-                            }}
+                            onClick={toggleShowUndone}
                             className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md text-[11px] border cursor-pointer"
                             style={{
-                              background: showUndone ? 'rgba(245, 158, 11, 0.14)' : 'var(--agy-card)',
-                              borderColor: showUndone ? '#f59e0b' : 'var(--agy-border)',
-                              color: showUndone ? '#fbbf24' : 'var(--agy-fg-2)',
+                              background: showUndone ? 'var(--agy-primary-soft)' : 'var(--agy-card)',
+                              borderColor: showUndone ? 'var(--agy-primary)' : 'var(--agy-border)',
+                              color: showUndone ? 'var(--agy-primary)' : 'var(--agy-fg-2)',
                             }}
                             title="Include rewound / undone steps in the timeline (tokens still counted in quota)"
                           >
                             <span
                               className="w-3.5 h-3.5 rounded flex items-center justify-center border shrink-0"
                               style={{
-                                background: showUndone ? '#f59e0b' : 'transparent',
-                                borderColor: showUndone ? '#f59e0b' : 'var(--agy-border-strong)',
-                                color: '#111214',
+                                background: showUndone ? 'var(--agy-primary)' : 'transparent',
+                                borderColor: showUndone ? 'var(--agy-primary)' : 'var(--agy-border-strong)',
+                                color: 'var(--agy-primary-fg)',
                               }}
                               aria-hidden="true"
                             >

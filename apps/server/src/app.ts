@@ -171,6 +171,7 @@ export async function buildApp(config: AppConfig, opts?: { startPoller?: boolean
       order?: string;
       includeMinimap?: string;
       includeUndone?: string;
+      undoneOnly?: string;
       stepIndex?: string;
       seq?: string;
       full?: string;
@@ -180,6 +181,7 @@ export async function buildApp(config: AppConfig, opts?: { startPoller?: boolean
     const stepIndex = parseOptionalInt(q.stepIndex);
     const seq = parseOptionalInt(q.seq);
     const includeUndone = q.includeUndone === 'true' || q.includeUndone === '1';
+    const undoneOnly = q.undoneOnly === 'true' || q.undoneOnly === '1';
     const includeNonZeroExits =
       q.includeNonZeroExits === undefined
         ? true
@@ -199,6 +201,7 @@ export async function buildApp(config: AppConfig, opts?: { startPoller?: boolean
       order: q.order === 'desc' ? 'desc' : 'asc',
       includeMinimap: q.includeMinimap === 'true' || q.includeMinimap === '1',
       includeUndone,
+      undoneOnly,
       stepIndex,
       seq,
       full: false,

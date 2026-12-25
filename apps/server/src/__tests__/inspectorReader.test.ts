@@ -162,6 +162,14 @@ describe('InspectorReader pairing, order=desc, errorsOnly & minimap (Bug #13, FR
     expect(reader.getMinimap(cid)?.minimap).toHaveLength(3);
     expect(reader.getMinimap(cid)?.undoneCount).toBe(2);
     expect(reader.getMinimap(cid, { includeUndone: true })?.minimap).toHaveLength(5);
+
+    // undoneOnly=true isolates only rewound/undone steps while preserving undoneCount
+    const undoneOnly = reader.getSteps(cid, { order: 'asc', undoneOnly: true, includeMinimap: true })!;
+    expect(undoneOnly.undoneCount).toBe(2);
+    expect(undoneOnly.totalSteps).toBe(2);
+    expect(undoneOnly.steps.map((s) => s.seq)).toEqual([1, 2]);
+    expect(undoneOnly.steps.every((s) => s.undone)).toBe(true);
+    expect(undoneOnly.minimap).toHaveLength(5);
   });
 
   it('splits executionErrorCount and nonZeroExitCount and respects includeNonZeroExits', () => {

@@ -1317,6 +1317,7 @@ export class InspectorReader {
       order?: 'asc' | 'desc';
       includeMinimap?: boolean;
       includeUndone?: boolean;
+      undoneOnly?: boolean;
       stepIndex?: number;
       seq?: number;
       full?: boolean;
@@ -1325,7 +1326,7 @@ export class InspectorReader {
     if (!this.assertValidConvId(convId)) return null;
 
     const { steps: allPaired, minimap: allMinimap, undoneCount } = this.loadParsed(convId);
-    const includeUndone = Boolean(opts.includeUndone);
+    const includeUndone = Boolean(opts.includeUndone || opts.undoneOnly);
     const visibleMinimap = includeUndone ? allMinimap : allMinimap.filter((m) => !m.undone);
 
     if (opts.seq !== undefined) {
@@ -1378,7 +1379,11 @@ export class InspectorReader {
     const errorsOnly = Boolean(opts.errorsOnly);
     const includeNonZeroExits = opts.includeNonZeroExits !== false;
 
-    const baseSteps = includeUndone ? allPaired : allPaired.filter((s) => !s.undone);
+    const baseSteps = opts.undoneOnly
+      ? allPaired.filter((s) => s.undone)
+      : includeUndone
+        ? allPaired
+        : allPaired.filter((s) => !s.undone);
     let executionErrorCount = 0;
     let nonZeroExitCount = 0;
     for (const s of baseSteps) {
