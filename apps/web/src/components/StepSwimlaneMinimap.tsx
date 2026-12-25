@@ -78,22 +78,22 @@ export function StepSwimlaneMinimap({
 
   return (
     <div className="p-3 rounded-xl border space-y-2" style={{ background: 'var(--agy-card)' }}>
-      <div className="flex items-center justify-between gap-2 flex-wrap text-[11px]">
-        <span className="font-semibold" style={{ color: 'var(--agy-fg-2)' }}>
+      <div className="flex items-center justify-between gap-2 flex-wrap sm:flex-nowrap min-h-[24px] text-[11px]">
+        <span className="font-semibold shrink-0" style={{ color: 'var(--agy-fg-2)' }}>
           Step Swimlane Minimap <span className="font-normal" style={{ color: 'var(--agy-fg-faint)' }}>({minimap.length} steps · left = oldest)</span>
         </span>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 min-w-0">
           {hovered ? (
-            <span className="font-mono text-[10.5px] truncate max-w-[260px]" style={{ color: 'var(--agy-fg-muted)' }}>
+            <span className="font-mono text-[10.5px] truncate min-w-0 max-w-[260px]" style={{ color: 'var(--agy-fg-muted)' }}>
               #{hovered.stepIndex} {hovered.type}
               {hovered.model ? ` · ${getShortModelLabel(hovered.model)}` : ''}
               {hovered.durationMs ? ` · ${formatDurationMs(hovered.durationMs)}` : ''}
               {hovered.summary ? ` — ${hovered.summary}` : ''}
             </span>
           ) : (
-            <span className="hidden sm:inline" style={{ color: 'var(--agy-fg-faint)' }}>Click any block to jump</span>
+            <span className="hidden sm:inline shrink-0" style={{ color: 'var(--agy-fg-faint)' }}>Click any block to jump</span>
           )}
-          <div className="inline-flex rounded border overflow-hidden" style={{ borderColor: 'var(--agy-border)' }}>
+          <div className="inline-flex rounded border overflow-hidden shrink-0" style={{ borderColor: 'var(--agy-border)' }}>
             <button
               type="button"
               onClick={() => setWidthMode('steps')}

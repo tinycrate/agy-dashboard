@@ -110,34 +110,40 @@ function formatCompactArgs(args: Record<string, unknown> | undefined): string {
 }
 
 /**
- * Awaits the native Promise returned by scrollIntoView() where supported
- * (Chrome 150+/Edge 150+), falling back to scrollend + 100ms scroll-idle timer
- * per Modern Web Guidance.
+ * Programmatically scrolls the single active scroller to an exact offset
+ * and resolves on scrollend, 120ms scroll-idle debounce, or 900ms safety cap.
  */
-function scrollIntoViewAsync(
-  element: HTMLElement,
-  options: ScrollIntoViewOptions,
-  scroller: HTMLElement | Window,
+function scrollToPositionAsync(
+  scroller: HTMLElement | null,
+  top: number,
+  behavior: ScrollBehavior,
 ): Promise<void> {
-  const result = element.scrollIntoView(options) as unknown;
-  if (result instanceof Promise) {
-    return result;
+  const target: HTMLElement | Window = scroller ?? window;
+  target.scrollTo({ top, behavior });
+  if (behavior === 'instant') {
+    return Promise.resolve();
   }
   return new Promise((resolve) => {
-    let timeoutId = 0;
+    let idleId = 0;
+    let maxId = 0;
+    let done = false;
     const finish = () => {
-      window.clearTimeout(timeoutId);
-      scroller.removeEventListener('scrollend', finish);
-      scroller.removeEventListener('scroll', onScroll);
+      if (done) return;
+      done = true;
+      window.clearTimeout(idleId);
+      window.clearTimeout(maxId);
+      target.removeEventListener('scrollend', finish);
+      target.removeEventListener('scroll', onScroll);
       resolve();
     };
     const onScroll = () => {
-      window.clearTimeout(timeoutId);
-      timeoutId = window.setTimeout(finish, 100);
+      window.clearTimeout(idleId);
+      idleId = window.setTimeout(finish, 120);
     };
-    scroller.addEventListener('scrollend', finish, { once: true });
-    scroller.addEventListener('scroll', onScroll, { passive: true });
-    timeoutId = window.setTimeout(finish, 100);
+    target.addEventListener('scrollend', finish, { once: true });
+    target.addEventListener('scroll', onScroll, { passive: true });
+    idleId = window.setTimeout(finish, 120);
+    maxId = window.setTimeout(finish, 900);
   });
 }
 
@@ -221,6 +227,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
   const loadingBelowRef = useRef(false);
   const loadingInitialRef = useRef(false);
   const pendingEdgeScrollRef = useRef<'top' | 'bottom' | null>(null);
+  const isJumpScrollingRef = useRef(false);
 
   minimapRef.current = minimap;
   timelineWindowRef.current = timelineWindow;
@@ -341,24 +348,91 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
     }
   }, [timelineWindow, getTimelineScroller]);
 
+  const computeDesiredCardTop = useCallback(
+    (scroller: HTMLElement | null): number => {
+      const stickyH = pinnedHeaderRef.current
+        ? Math.ceil(pinnedHeaderRef.current.getBoundingClientRect().height)
+        : stickyPadPx;
+      if (scroller) {
+        return scroller.getBoundingClientRect().top + stickyH + 12;
+      }
+      const hdr = document.querySelector('header');
+      const hdrH = hdr ? Math.ceil(hdr.getBoundingClientRect().height) : 53;
+      return hdrH + stickyH + 12;
+    },
+    [stickyPadPx],
+  );
+
   const scrollAndFlashStep = useCallback(async (stepIndex: number) => {
     const el = document.getElementById(`step-${stepIndex}`);
     if (!el) return;
     const token = ++scrollTokenRef.current;
-    const scroller: HTMLElement | Window = getTimelineScroller() ?? window;
+    const scroller = getTimelineScroller();
 
+    isJumpScrollingRef.current = true;
+    autoLoadUnlockAtRef.current = Date.now() + 2000;
     setHighlightedStep(stepIndex);
     setJumpFlash(null);
-    await scrollIntoViewAsync(el, { behavior: 'smooth', block: 'start' }, scroller);
-    if (token !== scrollTokenRef.current) return;
 
-    el.focus({ preventScroll: true });
-    setJumpFlash({ stepIndex, seq: token });
-    if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current);
-    flashTimerRef.current = window.setTimeout(() => {
-      setJumpFlash((cur) => (cur?.seq === token ? null : cur));
-    }, 1800);
-  }, [getTimelineScroller]);
+    try {
+      const desiredTop = computeDesiredCardTop(scroller);
+      const currentScrollTop = scroller ? scroller.scrollTop : window.scrollY;
+      const targetTop = Math.max(0, currentScrollTop + (el.getBoundingClientRect().top - desiredTop));
+
+      await scrollToPositionAsync(scroller, targetTop, 'smooth');
+      if (token !== scrollTokenRef.current) return;
+
+      // Post-scroll precision verification & instant snap if residual > 2px
+      const refreshedEl = document.getElementById(`step-${stepIndex}`);
+      if (!refreshedEl) return;
+      const finalDesiredTop = computeDesiredCardTop(scroller);
+      const residual = refreshedEl.getBoundingClientRect().top - finalDesiredTop;
+      if (Math.abs(residual) > 2) {
+        if (scroller) {
+          scroller.scrollTop = Math.max(0, scroller.scrollTop + residual);
+        } else {
+          window.scrollBy({ top: residual, behavior: 'instant' });
+        }
+      }
+
+      refreshedEl.focus({ preventScroll: true });
+      refreshedEl.classList.remove('step-jump-flash');
+      void refreshedEl.offsetWidth;
+      setJumpFlash({ stepIndex, seq: token });
+      if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current);
+      flashTimerRef.current = window.setTimeout(() => {
+        setJumpFlash((cur) => (cur?.seq === token ? null : cur));
+      }, 1800);
+    } finally {
+      if (token === scrollTokenRef.current) {
+        isJumpScrollingRef.current = false;
+        autoLoadUnlockAtRef.current = Date.now() + 300;
+      }
+    }
+  }, [getTimelineScroller, computeDesiredCardTop]);
+
+  // Complete pending cross-tab jump once the Timeline tab mounts the target step
+  useEffect(() => {
+    if (tab !== 'timeline') return;
+    const target = pendingScrollStepRef.current;
+    if (target === null || !timelineWindow) return;
+    if (!timelineWindow.steps.some((s) => s.stepIndex === target)) return;
+    let raf1 = 0;
+    let raf2 = 0;
+    raf1 = window.requestAnimationFrame(() => {
+      raf2 = window.requestAnimationFrame(() => {
+        if (pendingScrollStepRef.current === target) {
+          pendingScrollStepRef.current = null;
+          lastAutoOffsetStepRef.current = null;
+          void scrollAndFlashStep(target);
+        }
+      });
+    });
+    return () => {
+      window.cancelAnimationFrame(raf1);
+      window.cancelAnimationFrame(raf2);
+    };
+  }, [tab, timelineWindow, scrollAndFlashStep]);
 
   useEffect(() => {
     let active = true;
@@ -754,7 +828,14 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
 
     // 2. Seamless live-edge merge when at the live edge
     const win = timelineWindowRef.current;
-    if (!win || win.queryKey !== queryKey || loadingInitialRef.current || loadingAboveRef.current || loadingBelowRef.current) {
+    if (
+      !win ||
+      win.queryKey !== queryKey ||
+      loadingInitialRef.current ||
+      loadingAboveRef.current ||
+      loadingBelowRef.current ||
+      isJumpScrollingRef.current
+    ) {
       return () => ctrl.abort();
     }
     const atLiveEdge =
@@ -859,6 +940,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
           !loadingInitialRef.current &&
           !loadingBelowRef.current &&
           !loadingAboveRef.current &&
+          !isJumpScrollingRef.current &&
           pendingScrollStepRef.current === null &&
           Date.now() >= autoLoadUnlockAtRef.current
         ) {
@@ -968,8 +1050,12 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
     const alreadyVisible =
       cur && sameFilters && cur.steps.some((s) => s.stepIndex === stepIndex);
     if (alreadyVisible) {
-      pendingScrollStepRef.current = null;
-      void scrollAndFlashStep(stepIndex);
+      if (tab === 'timeline') {
+        pendingScrollStepRef.current = null;
+        void scrollAndFlashStep(stepIndex);
+      }
+      // If switching from another tab, leave pendingScrollStepRef set so the
+      // [tab, timelineWindow] effect scrolls once Timeline DOM mounts.
       return;
     }
 
@@ -1084,7 +1170,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
   }, [loadedSteps]);
 
   return (
-    <div className="flex flex-col md:flex-row h-full md:h-dvh">
+    <div className="flex flex-col md:flex-row h-full md:h-dvh md:-mb-6">
       {/* Left Conversation Tree Pane */}
       <div
         className={`${showListOnMobile ? 'flex' : 'hidden'} md:flex flex-col md:w-80 lg:w-96 md:shrink-0 border-r min-h-0 md:h-dvh`}
@@ -1271,7 +1357,6 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
       <div
         ref={rightPaneRef}
         className={`${showListOnMobile ? 'hidden md:flex' : 'flex'} flex-1 flex-col min-w-0 md:h-dvh md:overflow-y-auto`}
-        style={{ scrollPaddingTop: `${stickyPadPx}px`, ['--inspector-sticky-h' as string]: `${stickyPadPx}px` }}
       >
         {selectedId && !detailLoaded ? (
           <div className="p-6 max-w-5xl w-full mx-auto space-y-4">
@@ -1784,7 +1869,6 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                         const isFlashing = jumpFlash?.stepIndex === s.stepIndex;
                         const isExpandedCompact = expandedCompactSteps.has(s.stepIndex);
                         const hasErr = Boolean(s.error || s.status === 'ERROR' || (s.exitCode !== null && s.exitCode !== 0));
-                        const cvClass = idx >= 8 ? 'step-item-cv ' : '';
 
                         if (compactMode && !isExpandedCompact) {
                           const preview = s.pairedToolCall
@@ -1794,7 +1878,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                               : (s.error || s.content || '').replace(/\s+/g, ' ').slice(0, 120);
                           return (
                             <button
-                              key={isFlashing ? `${s.stepIndex}-${jumpFlash.seq}` : s.stepIndex}
+                              key={s.stepIndex}
                               id={`step-${s.stepIndex}`}
                               tabIndex={-1}
                               type="button"
@@ -1808,7 +1892,6 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                               className={`w-full h-9 px-3 flex items-center gap-2 text-left text-[11.5px] hover:opacity-90 cursor-pointer ${isFlashing ? 'step-jump-flash' : ''}`}
                               style={{
                                 background: isHighlighted ? 'var(--agy-primary-soft)' : hasErr ? 'var(--agy-error-soft)' : 'transparent',
-                                scrollMarginTop: 'var(--inspector-sticky-h, 220px)',
                               }}
                             >
                               <span className="font-mono text-[10.5px] w-10 shrink-0 tabular-nums" style={{ color: 'var(--agy-fg-faint)' }}>
@@ -1848,14 +1931,13 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                               </div>
                             )}
                             <div
-                              key={isFlashing ? `card-${s.stepIndex}-${jumpFlash.seq}` : `card-${s.stepIndex}`}
+                              key={`card-${s.stepIndex}`}
                               id={`step-${s.stepIndex}`}
                               tabIndex={-1}
-                              className={`${cvClass}p-3 rounded-xl border space-y-2 focus:outline-none ${isFlashing ? 'step-jump-flash' : ''}`}
+                              className={`p-3 rounded-xl border space-y-2 focus:outline-none ${isFlashing ? 'step-jump-flash' : ''}`}
                             style={{
                               background: 'var(--agy-card)',
                               borderColor: isHighlighted ? 'var(--agy-primary)' : hasErr ? 'var(--agy-error)' : 'var(--agy-border)',
-                              scrollMarginTop: 'var(--inspector-sticky-h, 220px)',
                             }}
                           >
                             <div className="flex items-center justify-between gap-2 flex-wrap">
