@@ -1,11 +1,12 @@
 import type { ContextPoint, ModelCacheHitStats } from '@agy-dashboard/shared';
 import { getModelInfo, getShortModelLabel } from '@agy-dashboard/shared';
-import { useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bar,
   BarChart,
   CartesianGrid,
   Cell,
+  ReferenceArea,
   ReferenceLine,
   ResponsiveContainer,
   Tooltip,
@@ -55,6 +56,13 @@ export function ContextTrajectoryChart({
   const [modelFilter, setModelFilter] = useState<string>('all');
   const [bridgeMode, setBridgeMode] = useState<BridgeMode>('auto');
   const [zoom, setZoom] = useState<ZoomMode>(curve.length > 150 ? '150' : 'all');
+  const [customRange, setCustomRange] = useState<[number, number] | null>(null);
+  const [dragStartIdx, setDragStartIdx] = useState<number | null>(null);
+  const [dragCurrentIdx, setDragCurrentIdx] = useState<number | null>(null);
+  const dragStartRef = useRef<number | null>(null);
+  const dragCurrentRef = useRef<number | null>(null);
+  dragStartRef.current = dragStartIdx;
+  dragCurrentRef.current = dragCurrentIdx;
   const [hoveredKey, setHoveredKey] = useState<string | null>(null);
 
   // Build per-model cache hit lookup & distinct models present in curve
@@ -82,15 +90,17 @@ export function ContextTrajectoryChart({
       ? modelFilter
       : 'all';
 
-  const { points, bridges, checkpoints, stepByPointKey } = useMemo(() => {
+  const { enriched, allBridges, cps, stepByPointKey, enrichedIdxByKey } = useMemo(() => {
     const lastByModel = new Map<string, { pointKey: string; tsMs: number; prevCtx: number }>();
-    const allBridges: BridgeLine[] = [];
-    const cps: string[] = [];
+    const bridgesAcc: BridgeLine[] = [];
+    const cpsAcc: string[] = [];
     const labelMap = new Map<string, number>();
+    const idxMap = new Map<string, number>();
 
-    const enriched: EnrichedPoint[] = curve.map((p, i) => {
+    const out: EnrichedPoint[] = curve.map((p, i) => {
       const pointKey = String(p.seq ?? i);
       labelMap.set(pointKey, p.stepIndex);
+      idxMap.set(pointKey, i);
       const info = getModelInfo(p.model);
       const prevAny = i > 0 ? curve[i - 1]! : null;
       const isSwitch = Boolean(prevAny && !p.isCheckpoint && !prevAny.isCheckpoint && p.model !== prevAny.model);
@@ -103,7 +113,7 @@ export function ContextTrajectoryChart({
       let reprefillTokens = 0;
 
       if (p.isCheckpoint) {
-        cps.push(pointKey);
+        cpsAcc.push(pointKey);
         lastByModel.clear();
       } else {
         const prevSame = lastByModel.get(p.model);
@@ -114,7 +124,7 @@ export function ContextTrajectoryChart({
           if (ratio >= 0.5) {
             if (hadGap) {
               bridgeStatus = `Cache survived pause (${formatDurationMs(gapMs)})`;
-              allBridges.push({
+              bridgesAcc.push({
                 x1: prevSame.pointKey,
                 x2: pointKey,
                 y: Math.min(prevSame.prevCtx, p.cacheReadTokens),
@@ -154,17 +164,59 @@ export function ContextTrajectoryChart({
       };
     });
 
-    // Apply zoom window
-    const limit = zoom === '60' ? 60 : zoom === '150' ? 150 : enriched.length;
-    const sliced = enriched.slice(Math.max(0, enriched.length - limit));
+    return { enriched: out, allBridges: bridgesAcc, cps: cpsAcc, stepByPointKey: labelMap, enrichedIdxByKey: idxMap };
+  }, [curve, effectiveModelFilter]);
+
+  const { points, bridges, checkpoints } = useMemo(() => {
+    let sliced: EnrichedPoint[];
+    if (customRange !== null && enriched.length > 0) {
+      const start = Math.max(0, Math.min(enriched.length - 1, customRange[0]));
+      const end = Math.max(start, Math.min(enriched.length - 1, customRange[1]));
+      sliced = enriched.slice(start, end + 1);
+    } else {
+      const limit = zoom === '60' ? 60 : zoom === '150' ? 150 : enriched.length;
+      sliced = enriched.slice(Math.max(0, enriched.length - limit));
+    }
     const visibleKeys = new Set(sliced.map((p) => p.pointKey));
     const visibleBridges = allBridges.filter(
       (b) => visibleKeys.has(b.x1) && visibleKeys.has(b.x2) && (effectiveModelFilter === 'all' || b.model === effectiveModelFilter),
     );
     const visibleCps = cps.filter((k) => visibleKeys.has(k));
 
-    return { points: sliced, bridges: visibleBridges, checkpoints: visibleCps, stepByPointKey: labelMap };
-  }, [curve, effectiveModelFilter, zoom]);
+    return { points: sliced, bridges: visibleBridges, checkpoints: visibleCps };
+  }, [enriched, allBridges, cps, effectiveModelFilter, zoom, customRange]);
+
+  const commitDrag = useCallback(() => {
+    const start = dragStartRef.current;
+    const end = dragCurrentRef.current;
+    if (start !== null && end !== null) {
+      const lo = Math.min(start, end);
+      const hi = Math.max(start, end);
+      if (hi - lo >= 1) {
+        setCustomRange([lo, hi]);
+      }
+    }
+    dragStartRef.current = null;
+    dragCurrentRef.current = null;
+    setDragStartIdx(null);
+    setDragCurrentIdx(null);
+  }, []);
+
+  useEffect(() => {
+    if (dragStartIdx === null) return;
+    window.addEventListener('mouseup', commitDrag);
+    return () => window.removeEventListener('mouseup', commitDrag);
+  }, [dragStartIdx, commitDrag]);
+
+  const isDraggingSelection =
+    dragStartIdx !== null && dragCurrentIdx !== null && dragStartIdx !== dragCurrentIdx;
+  const selectionRangeKeys =
+    isDraggingSelection && enriched.length > 0
+      ? {
+          x1: enriched[Math.max(0, Math.min(enriched.length - 1, Math.min(dragStartIdx, dragCurrentIdx)))]!.pointKey,
+          x2: enriched[Math.max(0, Math.min(enriched.length - 1, Math.max(dragStartIdx, dragCurrentIdx)))]!.pointKey,
+        }
+      : null;
 
   const showBridgesDefault =
     bridgeMode === 'on' || (bridgeMode === 'auto' && bridges.length > 0 && bridges.length <= 8);
@@ -244,17 +296,37 @@ export function ContextTrajectoryChart({
               Bridges: {bridgeMode} ({bridges.length})
             </button>
           )}
+          {customRange !== null && points.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setCustomRange(null)}
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border font-medium tabular-nums cursor-pointer"
+              style={{
+                background: 'var(--agy-primary-soft)',
+                borderColor: 'var(--agy-primary)',
+                color: 'var(--agy-primary)',
+              }}
+              title="Clear dragged zoom range"
+            >
+              <span>
+                #{points[0]!.stepIndex}–#{points[points.length - 1]!.stepIndex} ×
+              </span>
+            </button>
+          )}
           {curve.length > 80 && (
             <div className="inline-flex rounded border overflow-hidden" style={{ borderColor: 'var(--agy-border)' }}>
               {([['60', 'Last 60'], ['150', '150'], ['all', 'All']] as const).map(([k, lbl]) => (
                 <button
                   key={k}
                   type="button"
-                  onClick={() => setZoom(k)}
+                  onClick={() => {
+                    setCustomRange(null);
+                    setZoom(k);
+                  }}
                   className="px-2 py-0.5 cursor-pointer"
                   style={{
-                    background: zoom === k ? 'var(--agy-primary-soft)' : 'var(--agy-bg)',
-                    color: zoom === k ? 'var(--agy-primary)' : 'var(--agy-fg-muted)',
+                    background: customRange === null && zoom === k ? 'var(--agy-primary-soft)' : 'var(--agy-bg)',
+                    color: customRange === null && zoom === k ? 'var(--agy-primary)' : 'var(--agy-fg-muted)',
                   }}
                 >
                   {lbl}
@@ -265,16 +337,40 @@ export function ContextTrajectoryChart({
         </div>
       </div>
 
-      <div className="h-64 w-full">
+      <div
+        className={`h-64 w-full select-none ${dragStartIdx !== null ? 'cursor-crosshair' : ''}`}
+        onDoubleClick={() => {
+          if (customRange !== null) setCustomRange(null);
+        }}
+      >
         <ResponsiveContainer width="100%" height="100%">
           <BarChart
             data={points}
             margin={{ top: 12, right: 12, left: 0, bottom: 0 }}
             barCategoryGap={tightBars ? 0 : '14%'}
+            onMouseDown={(state) => {
+              const rawKey = state?.activeLabel;
+              if (rawKey === undefined || rawKey === null || points.length <= 2) return;
+              const idx = enrichedIdxByKey.get(String(rawKey));
+              if (idx === undefined) return;
+              dragStartRef.current = idx;
+              dragCurrentRef.current = idx;
+              setDragStartIdx(idx);
+              setDragCurrentIdx(idx);
+            }}
             onMouseMove={(state) => {
               const key = state?.activeLabel;
-              setHoveredKey(key !== undefined && key !== null ? String(key) : null);
+              const keyStr = key !== undefined && key !== null ? String(key) : null;
+              setHoveredKey(keyStr);
+              if (dragStartRef.current !== null && keyStr !== null) {
+                const idx = enrichedIdxByKey.get(keyStr);
+                if (idx !== undefined) {
+                  dragCurrentRef.current = idx;
+                  setDragCurrentIdx(idx);
+                }
+              }
             }}
+            onMouseUp={commitDrag}
             onMouseLeave={() => setHoveredKey(null)}
           >
             <CartesianGrid stroke="var(--agy-border)" strokeDasharray="3 3" vertical={false} />
@@ -295,7 +391,7 @@ export function ContextTrajectoryChart({
             <Tooltip
               cursor={BAR_CHART_CURSOR}
               content={({ active, payload }) => {
-                if (!active || !payload?.length) return null;
+                if (isDraggingSelection || !active || !payload?.length) return null;
                 const d = payload[0]?.payload as EnrichedPoint | undefined;
                 if (!d) return null;
                 return (
@@ -342,6 +438,16 @@ export function ContextTrajectoryChart({
                 );
               }}
             />
+            {selectionRangeKeys && (
+              <ReferenceArea
+                x1={selectionRangeKeys.x1}
+                x2={selectionRangeKeys.x2}
+                strokeOpacity={0.6}
+                stroke="var(--agy-primary)"
+                fill="var(--agy-primary)"
+                fillOpacity={0.18}
+              />
+            )}
             <ReferenceLine
               y={softCompactionLimit}
               stroke="var(--agy-warning)"
@@ -399,7 +505,12 @@ export function ContextTrajectoryChart({
       </div>
       <div className="flex items-center justify-between gap-2 text-[11px] flex-wrap" style={{ color: 'var(--agy-fg-faint)' }}>
         <span>Translucent lower = cached read · Vivid upper = fresh input</span>
-        <span>Dashed amber = soft compaction (~{formatTokens(softCompactionLimit)})</span>
+        <span className="flex items-center gap-2.5">
+          <span className="hidden sm:inline">
+            {customRange !== null ? 'Double-click or click preset to reset' : 'Drag chart to zoom'}
+          </span>
+          <span>Dashed amber = soft compaction (~{formatTokens(softCompactionLimit)})</span>
+        </span>
       </div>
     </div>
   );

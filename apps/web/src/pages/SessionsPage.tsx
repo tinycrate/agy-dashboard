@@ -200,6 +200,13 @@ function scrollToPositionAsync(
   });
 }
 
+function sortByLastActiveDesc(a: ConversationSummary, b: ConversationSummary): number {
+  if (a.status !== b.status) return a.status === 'RUNNING' ? -1 : 1;
+  const aMs = Date.parse(a.lastStepAt || a.lastModifiedTime || '');
+  const bMs = Date.parse(b.lastStepAt || b.lastModifiedTime || '');
+  return (Number.isFinite(bMs) ? bMs : 0) - (Number.isFinite(aMs) ? aMs : 0);
+}
+
 export function SessionsPage({ streamVersion }: SessionsPageProps) {
   const { id: selectedId } = useParams();
   const navigate = useNavigate();
@@ -270,7 +277,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
   const [selectedTask, setSelectedTask] = useState<TaskLogContentResponse | null>(null);
   const [messages, setMessages] = useState<AgentMessageItem[] | null>(null);
   const [artifacts, setArtifacts] = useState<BrainArtifact[] | null>(null);
-  const [selectedMd, setSelectedMd] = useState<{ name: string; content: string } | null>(null);
+  const [selectedMd, setSelectedMd] = useState<{ relPath: string; name: string; content: string } | null>(null);
   const [lightbox, setLightbox] = useState<{ src: string; caption: string } | null>(null);
   const [errorsOpen, setErrorsOpen] = useState(false);
 
@@ -1240,12 +1247,16 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
 
   const openArtifactMd = async (art: BrainArtifact) => {
     if (!selectedId) return;
+    if (selectedMd?.relPath === art.relPath) {
+      setSelectedMd(null);
+      return;
+    }
     setActionError(null);
     try {
       const res = await apiFetch<{ content: string }>(
         `/api/conversations/${selectedId}/artifacts/content?path=${encodeURIComponent(art.relPath)}`,
       );
-      setSelectedMd({ name: art.name, content: res.content });
+      setSelectedMd({ relPath: art.relPath, name: art.name, content: res.content });
     } catch (err) {
       setActionError(`Failed to load artifact ${art.name}: ${(err as Error).message}`);
     }
@@ -1362,7 +1373,8 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
           {topLevel.map((c) => {
             const kids = [...c.childIds, ...c.sideQuestionIds]
               .map((cid) => byId.get(cid))
-              .filter((x): x is ConversationSummary => Boolean(x));
+              .filter((x): x is ConversationSummary => Boolean(x))
+              .sort(sortByLastActiveDesc);
             const isExp = expanded.has(c.id) || kids.some((k) => k.id === selectedId);
             const isSel = c.id === selectedId;
             return (
@@ -1883,7 +1895,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
 
             {/* Tab: Overview */}
             {tab === 'overview' && (() => {
-              const allSubagents: ChildConversationSummary[] = [...detail.children, ...detail.sideQuestions];
+              const allSubagents: ChildConversationSummary[] = [...detail.children, ...detail.sideQuestions].sort(sortByLastActiveDesc);
               const ttlBuckets = detail.cacheTtl?.bucketsByProvider?.all ?? [];
               const hasTtlEvents = ttlBuckets.some((b) => b.total > 0);
               const ttlEvictions =
@@ -2734,15 +2746,19 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                   <div className="space-y-2">
                     <h3 className="text-[13px] font-semibold">Documents</h3>
                     <div className="flex flex-wrap gap-2">
-                      {artifacts.filter((a) => a.kind === 'markdown').map((a) => (
+                      {artifacts.filter((a) => a.kind === 'markdown').map((a) => {
+                        const isOpen = selectedMd?.relPath === a.relPath;
+                        return (
                         <button
                           key={a.relPath}
                           type="button"
+                          aria-pressed={isOpen}
+                          title={isOpen ? 'Click to close preview' : 'Click to preview'}
                           onClick={() => openArtifactMd(a)}
                           className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-[12.5px] cursor-pointer"
                           style={{
-                            background: selectedMd?.name === a.name ? 'var(--agy-primary-soft)' : 'var(--agy-card)',
-                            borderColor: 'var(--agy-border)',
+                            background: isOpen ? 'var(--agy-primary-soft)' : 'var(--agy-card)',
+                            borderColor: isOpen ? 'var(--agy-primary)' : 'var(--agy-border)',
                           }}
                         >
                           <FileText className="w-3.5 h-3.5" />
@@ -2751,7 +2767,8 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                             {formatBytes(a.sizeBytes)}
                           </span>
                         </button>
-                      ))}
+                        );
+                      })}
                     </div>
                     {selectedMd && (
                       <div className="p-5 rounded-xl border" style={{ background: 'var(--agy-card)' }}>
