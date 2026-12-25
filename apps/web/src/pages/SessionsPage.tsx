@@ -6,6 +6,7 @@ import type {
   ContextCompositionResponse,
   ConversationDetail,
   ConversationSummary,
+  ResolveMessageStepResponse,
   StepItem,
   StepMinimapItem,
   StepsResponse,
@@ -32,7 +33,7 @@ import {
   PieChart,
   Terminal,
 } from 'lucide-react';
-import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, type MouseEvent, type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { CacheHitPopover } from '../components/CacheHitPopover';
 import { CacheTtlTab } from '../components/CacheTtlTab';
@@ -159,6 +160,43 @@ function readSavedCompact(): boolean {
   }
 }
 
+const UUID_LIKE_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function unwrapToolArg(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  let s = raw.trim();
+  if (s.length >= 2 && s.startsWith('"') && s.endsWith('"')) {
+    try {
+      const parsed = JSON.parse(s);
+      if (typeof parsed === 'string') return parsed;
+    } catch {
+      s = s.slice(1, -1);
+    }
+  }
+  return s;
+}
+
+function parseSystemMessageMeta(
+  content: string,
+): { timestamp: string | undefined; sender: string; content: string } | null {
+  if (!content.includes('[Message]')) return null;
+  const senderMatch = /sender=([^\s\]]+)/i.exec(content);
+  const sender = senderMatch?.[1] ?? '';
+  if (!UUID_LIKE_RE.test(sender)) return null;
+  const tsMatch = /timestamp=([^ \n]+)/i.exec(content);
+  const bodyMatch = /content=([\s\S]*)$/i.exec(content);
+  return {
+    timestamp: tsMatch?.[1],
+    sender,
+    content: bodyMatch?.[1]?.trim() ?? content,
+  };
+}
+
+function extractSpawnedConvId(content: string): string | null {
+  const m = /"conversationId"\s*:\s*"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"/i.exec(content);
+  return m?.[1] ?? null;
+}
+
 function formatCompactArgs(args: Record<string, unknown> | undefined): string {
   if (!args) return '';
   const summary = args.toolSummary ?? args.Path ?? args.CommandLine ?? args.query;
@@ -267,6 +305,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
   const [highlightedSeq, setHighlightedSeq] = useState<number | null>(null);
   const [jumpFlash, setJumpFlash] = useState<{ seq: number; token: number } | null>(null);
   const [expandedStepFull, setExpandedStepFull] = useState<Record<number, string>>({});
+  const [resolvingLinkKey, setResolvingLinkKey] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [isDesktopViewport, setIsDesktopViewport] = useState(
     () => (typeof window !== 'undefined' ? window.innerWidth >= 768 : true),
@@ -1334,6 +1373,61 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
     next.set('tab', 'timeline');
     next.set('errorsOnly', '1');
     setSearchParams(next, { replace: true });
+  };
+
+  const formatPeerLabel = (convId: string): string => {
+    const peer = byId.get(convId);
+    if (!peer) return convId.slice(0, 8);
+    return peer.subagentRole || peer.title || convId.slice(0, 8);
+  };
+
+  const handleStepBadgeClick = (e: MouseEvent, step: StepItem) => {
+    e.stopPropagation();
+    const hasFilter = Boolean(stepTypeFilter || errorsOnly || stepSearch.trim() || debouncedStepSearch.trim());
+    if (hasFilter) {
+      jumpToStep(step.stepIndex, false, step.seq);
+      return;
+    }
+    setHighlightedStep(step.stepIndex);
+    setHighlightedSeq(step.seq);
+    void scrollAndFlashStep(step.seq, step.stepIndex);
+    const next = new URLSearchParams(searchParams);
+    next.set('tab', 'timeline');
+    next.set('step', String(step.stepIndex));
+    prevLinkKeyRef.current = `${selectedId ?? ''}?${next.toString()}`;
+    setSearchParams(next, { replace: true });
+  };
+
+  const resolveAndJumpToPeerMessage = async (
+    linkKey: string,
+    targetId: string,
+    direction: 'received' | 'sent',
+    peerId: string,
+    timestamp?: string,
+    snippet?: string,
+  ) => {
+    if (!UUID_LIKE_RE.test(targetId) || !UUID_LIKE_RE.test(peerId)) {
+      navigate(`/sessions/${targetId}?tab=timeline`);
+      return;
+    }
+    setResolvingLinkKey(linkKey);
+    try {
+      const params = new URLSearchParams({ direction, peerId });
+      if (timestamp) params.set('timestamp', timestamp);
+      if (snippet) params.set('snippet', snippet.slice(0, 120));
+      const res = await apiFetch<ResolveMessageStepResponse>(
+        `/api/conversations/${targetId}/resolve-message-step?${params.toString()}`,
+      );
+      if (res.matched && res.stepIndex !== null) {
+        navigate(`/sessions/${targetId}?tab=timeline&step=${res.stepIndex}`);
+      } else {
+        navigate(`/sessions/${targetId}?tab=timeline`);
+      }
+    } catch {
+      navigate(`/sessions/${targetId}?tab=timeline`);
+    } finally {
+      setResolvingLinkKey((cur) => (cur === linkKey ? null : cur));
+    }
   };
 
   const openTaskLog = async (name: string) => {
@@ -2603,11 +2697,11 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                               ? `${s.toolCalls.map((c) => c.name).join(', ')} ${(s.content || '').replace(/\s+/g, ' ').slice(0, 60)}`
                               : (s.error || s.content || '').replace(/\s+/g, ' ').slice(0, 120);
                           return (
-                            <button
+                            <div
                               key={s.seq}
                               id={`step-seq-${s.seq}`}
+                              role="button"
                               tabIndex={-1}
-                              type="button"
                               onClick={() =>
                                 setExpandedCompactSeqs((prev) => {
                                   const next = new Set(prev);
@@ -2615,14 +2709,30 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                                   return next;
                                 })
                               }
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter' || e.key === ' ') {
+                                  e.preventDefault();
+                                  setExpandedCompactSeqs((prev) => {
+                                    const next = new Set(prev);
+                                    next.add(s.seq);
+                                    return next;
+                                  });
+                                }
+                              }}
                               className={`w-full h-9 px-3 flex items-center gap-2 text-left text-[11.5px] hover:opacity-90 cursor-pointer ${isUndone ? 'opacity-75' : ''} ${isFlashing ? 'step-jump-flash' : ''}`}
                               style={{
                                 background: isHighlighted ? 'var(--agy-primary-soft)' : hasErr ? 'var(--agy-error-soft)' : 'transparent',
                               }}
                             >
-                              <span className="font-mono text-[10.5px] w-10 shrink-0 tabular-nums" style={{ color: 'var(--agy-fg-faint)' }}>
+                              <button
+                                type="button"
+                                onClick={(e) => handleStepBadgeClick(e, s)}
+                                title={`Show #${s.stepIndex} in full Timeline (All)`}
+                                className="font-mono text-[10.5px] w-10 shrink-0 tabular-nums text-left hover:underline cursor-pointer"
+                                style={{ color: 'var(--agy-fg-faint)' }}
+                              >
                                 #{s.stepIndex}
-                              </span>
+                              </button>
                               {isUndone && (
                                 <span
                                   className="px-1 py-0.2 rounded text-[9.5px] font-semibold uppercase shrink-0"
@@ -2647,7 +2757,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                               <span className="text-[10.5px] tabular-nums shrink-0 hidden md:inline" style={{ color: 'var(--agy-fg-faint)' }}>
                                 {formatShortDateTime(s.createdAt)}
                               </span>
-                            </button>
+                            </div>
                           );
                         }
 
@@ -2692,9 +2802,15 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                                     collapse
                                   </button>
                                 )}
-                                <span className="font-mono text-[11px] px-1.5 py-0.5 rounded" style={{ background: 'var(--agy-elevated)' }}>
+                                <button
+                                  type="button"
+                                  onClick={(e) => handleStepBadgeClick(e, s)}
+                                  title={`Show #${s.stepIndex} in full Timeline (All)`}
+                                  className="font-mono text-[11px] px-1.5 py-0.5 rounded hover:underline cursor-pointer"
+                                  style={{ background: 'var(--agy-elevated)' }}
+                                >
                                   #{s.stepIndex}
-                                </span>
+                                </button>
                                 {isUndone && (
                                   <span
                                     className="px-1.5 py-0.5 rounded text-[10px] font-semibold uppercase"
@@ -2709,6 +2825,21 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                                   <span className="font-mono text-[11px] px-1.5 py-0.5 rounded" style={{ background: 'rgba(251, 146, 60, 0.14)', color: '#fb923c' }}>
                                     {s.pairedToolCall.name}
                                   </span>
+                                )}
+                                {s.pairedPlannerStepIndex !== undefined && (
+                                  <button
+                                    type="button"
+                                    onClick={() => jumpToStep(s.pairedPlannerStepIndex!, false, s.pairedPlannerSeq)}
+                                    className="font-mono text-[10.5px] px-1.5 py-0.5 rounded border hover:underline cursor-pointer"
+                                    style={{
+                                      background: 'var(--agy-bg)',
+                                      borderColor: 'var(--agy-border)',
+                                      color: 'var(--agy-primary)',
+                                    }}
+                                    title={`Jump to ${s.pairedOriginLabel ?? 'Called by'} step #${s.pairedPlannerStepIndex}`}
+                                  >
+                                    ← {s.pairedOriginLabel ?? 'Called by'} #{s.pairedPlannerStepIndex}
+                                  </button>
                                 )}
                                 {s.model && <ModelBadge model={s.model} />}
                                 {s.exitCode !== null && s.exitCode !== 0 && (
@@ -2736,18 +2867,130 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
 
                             {s.toolCalls.length > 0 && (
                               <div className="flex flex-wrap gap-1.5 min-w-0 max-w-full">
-                                {s.toolCalls.map((tc, i) => (
-                                  <details key={i} className="text-[11.5px] min-w-0 max-w-full open:w-full">
-                                    <summary className="cursor-pointer px-2 py-0.5 rounded font-mono inline-block max-w-full truncate align-bottom" style={{ background: 'var(--agy-elevated)', color: 'var(--agy-fg-2)' }}>
-                                      {tc.name}
-                                    </summary>
-                                    <pre className="mt-1 p-2 rounded min-w-0 max-w-full overflow-x-auto whitespace-pre-wrap [overflow-wrap:anywhere] text-[11px]" style={{ background: 'var(--agy-bg)' }}>
-                                      {JSON.stringify(tc.args, null, 2)}
-                                    </pre>
-                                  </details>
-                                ))}
+                                {s.toolCalls.map((tc, i) => {
+                                  const resStep = s.pairedResultSteps?.[i];
+                                  return (
+                                    <div key={i} className="inline-flex items-start flex-wrap gap-1 min-w-0 max-w-full has-[details[open]]:w-full">
+                                      <details className="text-[11.5px] min-w-0 max-w-full open:w-full">
+                                        <summary className="cursor-pointer px-2 py-0.5 rounded font-mono inline-block max-w-full truncate align-bottom" style={{ background: 'var(--agy-elevated)', color: 'var(--agy-fg-2)' }}>
+                                          {tc.name}
+                                        </summary>
+                                        <pre className="mt-1 p-2 rounded min-w-0 max-w-full overflow-x-auto whitespace-pre-wrap [overflow-wrap:anywhere] text-[11px]" style={{ background: 'var(--agy-bg)' }}>
+                                          {JSON.stringify(tc.args, null, 2)}
+                                        </pre>
+                                      </details>
+                                      {resStep && (
+                                        <button
+                                          type="button"
+                                          onClick={() => jumpToStep(resStep.stepIndex, false, resStep.seq)}
+                                          className="font-mono text-[10.5px] px-1.5 py-0.5 rounded border hover:underline cursor-pointer shrink-0"
+                                          style={{
+                                            background: resStep.isError ? 'var(--agy-error-soft)' : 'var(--agy-bg)',
+                                            borderColor: resStep.isError ? 'var(--agy-error)' : 'var(--agy-border)',
+                                            color: resStep.isError ? 'var(--agy-error)' : 'var(--agy-primary)',
+                                          }}
+                                          title={`Jump to ${resStep.toolName} result at step #${resStep.stepIndex}`}
+                                        >
+                                          → #{resStep.stepIndex}
+                                        </button>
+                                      )}
+                                    </div>
+                                  );
+                                })}
                               </div>
                             )}
+
+                            {(() => {
+                              const links: ReactNode[] = [];
+                              if (s.type === 'PLANNER_RESPONSE') {
+                                s.toolCalls.forEach((tc, i) => {
+                                  if (tc.name !== 'send_message') return;
+                                  const recipientId = unwrapToolArg(tc.args?.Recipient);
+                                  if (!UUID_LIKE_RE.test(recipientId)) return;
+                                  const msgSnippet = unwrapToolArg(tc.args?.Message);
+                                  const linkKey = `sent-${s.seq}-${i}`;
+                                  links.push(
+                                    <div key={linkKey} className="inline-flex items-center gap-2 flex-wrap px-2 py-1 rounded-md border text-[11px]" style={{ background: 'var(--agy-bg)', borderColor: 'var(--agy-border)' }}>
+                                      <Link
+                                        to={`/sessions/${recipientId}`}
+                                        className="font-medium hover:underline"
+                                        style={{ color: 'var(--agy-primary)' }}
+                                      >
+                                        → To {formatPeerLabel(recipientId)}
+                                      </Link>
+                                      <button
+                                        type="button"
+                                        disabled={resolvingLinkKey === linkKey}
+                                        onClick={() =>
+                                          void resolveAndJumpToPeerMessage(
+                                            linkKey,
+                                            recipientId,
+                                            'received',
+                                            detail.id,
+                                            s.createdAt ?? undefined,
+                                            msgSnippet,
+                                          )
+                                        }
+                                        className="hover:underline cursor-pointer disabled:opacity-60"
+                                        style={{ color: 'var(--agy-fg-muted)' }}
+                                      >
+                                        {resolvingLinkKey === linkKey ? 'Locating…' : 'Jump to received step →'}
+                                      </button>
+                                    </div>,
+                                  );
+                                });
+                              } else if (s.type === 'GENERIC' && s.pairedToolCall?.name === 'invoke_subagent') {
+                                const childId = extractSpawnedConvId(expandedStepFull[s.seq] ?? s.content);
+                                if (childId) {
+                                  links.push(
+                                    <Link
+                                      key={`spawn-${s.seq}`}
+                                      to={`/sessions/${childId}`}
+                                      className="inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] font-medium hover:underline"
+                                      style={{ background: 'var(--agy-bg)', borderColor: 'var(--agy-border)', color: 'var(--agy-primary)' }}
+                                    >
+                                      Spawned {formatPeerLabel(childId)} ↗
+                                    </Link>,
+                                  );
+                                }
+                              } else if (s.type === 'SYSTEM_MESSAGE') {
+                                const meta = parseSystemMessageMeta(expandedStepFull[s.seq] ?? s.content);
+                                if (meta) {
+                                  const linkKey = `recv-${s.seq}`;
+                                  links.push(
+                                    <div key={linkKey} className="inline-flex items-center gap-2 flex-wrap px-2 py-1 rounded-md border text-[11px]" style={{ background: 'var(--agy-bg)', borderColor: 'var(--agy-border)' }}>
+                                      <Link
+                                        to={`/sessions/${meta.sender}`}
+                                        className="font-medium hover:underline"
+                                        style={{ color: 'var(--agy-primary)' }}
+                                      >
+                                        ← From {formatPeerLabel(meta.sender)}
+                                      </Link>
+                                      <button
+                                        type="button"
+                                        disabled={resolvingLinkKey === linkKey}
+                                        onClick={() =>
+                                          void resolveAndJumpToPeerMessage(
+                                            linkKey,
+                                            meta.sender,
+                                            'sent',
+                                            detail.id,
+                                            meta.timestamp ?? s.createdAt ?? undefined,
+                                            meta.content,
+                                          )
+                                        }
+                                        className="hover:underline cursor-pointer disabled:opacity-60"
+                                        style={{ color: 'var(--agy-fg-muted)' }}
+                                      >
+                                        {resolvingLinkKey === linkKey ? 'Locating…' : 'Jump to sender step →'}
+                                      </button>
+                                    </div>,
+                                  );
+                                }
+                              }
+                              if (links.length === 0) return null;
+                              return <div className="flex flex-wrap gap-1.5 min-w-0 max-w-full">{links}</div>;
+                            })()}
 
                             {s.error && (
                               <div className="p-2 rounded-lg text-[12px] font-mono min-w-0 max-w-full overflow-x-auto whitespace-pre-wrap [overflow-wrap:anywhere]" style={{ background: 'var(--agy-error-soft)', color: 'var(--agy-error)' }}>
@@ -2857,11 +3100,44 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                     No inter-agent messages recorded.
                   </div>
                 )}
-                {messages?.map((m) => (
+                {messages?.map((m) => {
+                  const senderIsUuid = UUID_LIKE_RE.test(m.sender);
+                  const linkKey = `msg-${m.id}`;
+                  return (
                   <div key={m.id} className="p-3.5 rounded-xl border space-y-1.5" style={{ background: 'var(--agy-card)' }}>
                     <div className="flex items-center justify-between gap-2 flex-wrap text-[12px]">
-                      <div className="flex items-center gap-2">
-                        <span className="font-medium">{m.title || `From ${m.sender.slice(0, 8)}`}</span>
+                      <div className="flex items-center gap-2 flex-wrap">
+                        {senderIsUuid ? (
+                          <Link
+                            to={`/sessions/${m.sender}`}
+                            className="font-medium hover:underline"
+                            style={{ color: 'var(--agy-primary)' }}
+                          >
+                            {m.title ? `${m.title} · ` : ''}From {formatPeerLabel(m.sender)}
+                          </Link>
+                        ) : (
+                          <span className="font-medium">{m.title || `From ${m.sender.slice(0, 8)}`}</span>
+                        )}
+                        {senderIsUuid && (
+                          <button
+                            type="button"
+                            disabled={resolvingLinkKey === linkKey}
+                            onClick={() =>
+                              void resolveAndJumpToPeerMessage(
+                                linkKey,
+                                m.sender,
+                                'sent',
+                                detail.id,
+                                m.timestamp,
+                                m.content,
+                              )
+                            }
+                            className="text-[11px] hover:underline cursor-pointer disabled:opacity-60"
+                            style={{ color: 'var(--agy-fg-muted)' }}
+                          >
+                            {resolvingLinkKey === linkKey ? 'Locating…' : 'Jump to sender step →'}
+                          </button>
+                        )}
                         {m.undelivered && (
                           <span className="px-1.5 py-0.5 rounded text-[10px]" style={{ background: 'var(--agy-warning-soft)', color: 'var(--agy-warning)' }}>
                             undelivered
@@ -2877,11 +3153,12 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                         {formatShortDateTime(m.timestamp)}
                       </span>
                     </div>
-                    <pre className="p-2.5 rounded-lg text-[12px] whitespace-pre-wrap break-words max-h-60 overflow-y-auto" style={{ background: 'var(--agy-bg)' }}>
+                    <pre className="p-2.5 rounded-lg text-[12px] min-w-0 max-w-full overflow-x-auto whitespace-pre-wrap [overflow-wrap:anywhere] max-h-60 overflow-y-auto" style={{ background: 'var(--agy-bg)' }}>
                       {m.content}
                     </pre>
                   </div>
-                ))}
+                  );
+                })}
               </div>
             )}
 

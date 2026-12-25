@@ -247,6 +247,24 @@ export async function buildApp(config: AppConfig, opts?: { startPoller?: boolean
     return res;
   });
 
+  app.get<{
+    Params: { id: string };
+    Querystring: { direction?: string; peerId?: string; timestamp?: string; snippet?: string };
+  }>(p('/api/conversations/:id/resolve-message-step'), async (req, reply) => {
+    const { direction, peerId, timestamp, snippet } = req.query;
+    if ((direction !== 'received' && direction !== 'sent') || !peerId) {
+      return reply.code(400).send({ error: 'Invalid direction or peerId' });
+    }
+    const res = state.inspector.resolveMessageStep(req.params.id, {
+      direction,
+      peerId,
+      timestamp,
+      snippet,
+    });
+    if (!res) return reply.code(400).send({ error: 'Invalid conversation or peer ID' });
+    return res;
+  });
+
   app.get<{ Params: { id: string } }>(p('/api/conversations/:id/tasks'), async (req, reply) => {
     const tasks = state.inspector.listTasks(req.params.id);
     if (!tasks) return reply.code(400).send({ error: 'Invalid conversation ID' });

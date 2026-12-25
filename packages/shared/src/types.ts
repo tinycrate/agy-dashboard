@@ -161,6 +161,10 @@ export interface StepItem {
   thinking: string | null;
   toolCalls: ToolCallItem[];
   pairedToolCall?: ToolCallItem | null;
+  pairedPlannerStepIndex?: number;
+  pairedPlannerSeq?: number;
+  pairedOriginLabel?: string;
+  pairedResultSteps?: Array<{ stepIndex: number; seq: number; toolName: string; isError?: boolean }>;
   error: string | null;
   exitCode: number | null;
   mediaCount: number;
@@ -780,4 +784,11 @@ export interface ContextCompositionResponse {
   items?: ContextBrowserItem[];
   rules?: ContextRuleInfo[];
   activeMcpServers?: ContextMcpOverheadInfo[];
+}
+
+export interface ResolveMessageStepResponse {
+  conversationId: string;
+  matched: boolean;
+  stepIndex: number | null;
+  seq: number | null;
 }

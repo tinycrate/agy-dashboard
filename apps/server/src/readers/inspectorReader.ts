@@ -11,6 +11,7 @@ import type {
   ContextCompositionResponse,
   ContextMcpOverheadInfo,
   ContextRuleInfo,
+  ResolveMessageStepResponse,
   StepItem,
   StepMinimapItem,
   StepsResponse,
@@ -19,6 +20,7 @@ import type {
   ToolCallItem,
 } from '@agy-dashboard/shared';
 import { BLOCKED_SENSITIVE_NAMES, CONV_UUID_RE } from '../config.js';
+import { unwrapArgString } from './transcriptIndex.js';
 
 const TASK_NAME_RE = /^task-[A-Za-z0-9_-]+\.log$/;
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif']);
@@ -363,8 +365,10 @@ function parseTranscriptAscending(rawText: string): {
   // CRITICAL: Pair PLANNER_RESPONSE.tool_calls[] -> subsequent GENERIC steps in ascending order FIRST!
   // Reset pending tool calls on rewind so tool pairing never bleeds across rewound revisions.
   let pendingToolCalls: ToolCallItem[] = [];
+  let pendingPlannerStep: StepItem | null = null;
   let pendingIdx = 0;
   let prevStepIndex: number | null = null;
+  const bgTaskOriginById = new Map<string, { stepIndex: number; seq: number }>();
 
   for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
     const line = lines[lineIdx]!;
@@ -378,19 +382,55 @@ function parseTranscriptAscending(rawText: string): {
     const step = sanitizeStep(obj, lineIdx);
     if (prevStepIndex !== null && step.stepIndex <= prevStepIndex) {
       pendingToolCalls = [];
+      pendingPlannerStep = null;
       pendingIdx = 0;
+      for (const [tid, origin] of bgTaskOriginById) {
+        if (origin.stepIndex >= step.stepIndex) bgTaskOriginById.delete(tid);
+      }
     }
     prevStepIndex = step.stepIndex;
 
     if (step.type === 'PLANNER_RESPONSE') {
       pendingToolCalls = step.toolCalls;
+      pendingPlannerStep = step;
       pendingIdx = 0;
     } else if (step.type === 'USER_INPUT') {
       pendingToolCalls = [];
+      pendingPlannerStep = null;
       pendingIdx = 0;
-    } else if (step.type === 'GENERIC' && pendingIdx < pendingToolCalls.length) {
-      step.pairedToolCall = pendingToolCalls[pendingIdx] ?? null;
-      pendingIdx += 1;
+    } else if (step.type === 'GENERIC') {
+      if (pendingIdx < pendingToolCalls.length) {
+        const paired = pendingToolCalls[pendingIdx] ?? null;
+        step.pairedToolCall = paired;
+        if (paired && pendingPlannerStep) {
+          step.pairedPlannerStepIndex = pendingPlannerStep.stepIndex;
+          step.pairedPlannerSeq = pendingPlannerStep.seq;
+          step.pairedOriginLabel = 'Called by';
+          (pendingPlannerStep.pairedResultSteps ??= []).push({
+            stepIndex: step.stepIndex,
+            seq: step.seq,
+            toolName: paired.name,
+            ...(isStepError(step) ? { isError: true } : {}),
+          });
+        }
+        pendingIdx += 1;
+      }
+      if (step.content && (step.status === 'RUNNING' || step.content.includes('running as a background task'))) {
+        const taskMatch = /task id:\s*([^\s\n]+)/i.exec(step.content);
+        if (taskMatch?.[1]) {
+          bgTaskOriginById.set(taskMatch[1], { stepIndex: step.stepIndex, seq: step.seq });
+        }
+      }
+    } else if (step.type === 'SYSTEM_MESSAGE' && step.content) {
+      const doneMatch = /Task id "([^"]+)" finished/i.exec(step.content);
+      if (doneMatch?.[1]) {
+        const origin = bgTaskOriginById.get(doneMatch[1]);
+        if (origin) {
+          step.pairedPlannerStepIndex = origin.stepIndex;
+          step.pairedPlannerSeq = origin.seq;
+          step.pairedOriginLabel = 'Started by';
+        }
+      }
     }
     steps.push(step);
   }
@@ -1147,6 +1187,107 @@ export class InspectorReader {
     const parsed = this.loadParsed(convId);
     const minimap = opts?.includeUndone ? parsed.minimap : parsed.minimap.filter((m) => !m.undone);
     return { minimap, undoneCount: parsed.undoneCount };
+  }
+
+  resolveMessageStep(
+    targetConvId: string,
+    opts: { direction: 'received' | 'sent'; peerId: string; timestamp?: string; snippet?: string },
+  ): ResolveMessageStepResponse | null {
+    if (!this.assertValidConvId(targetConvId) || !this.assertValidConvId(opts.peerId)) return null;
+    const allSteps = this.loadParsed(targetConvId).steps;
+    const norm = (raw: string) => raw.replace(/\s+/g, ' ').trim().toLowerCase();
+    const normSnippet = opts.snippet ? norm(opts.snippet).slice(0, 80) : '';
+    const targetMs = opts.timestamp ? Date.parse(opts.timestamp) : NaN;
+
+    interface Candidate {
+      step: StepItem;
+      snippetMatch: boolean;
+      timeDiffMs: number;
+    }
+
+    const collectCandidates = (pool: StepItem[]): Candidate[] => {
+      const out: Candidate[] = [];
+      const peerLower = opts.peerId.toLowerCase();
+
+      if (opts.direction === 'received') {
+        for (const s of pool) {
+          if (s.type !== 'SYSTEM_MESSAGE' || !s.content.includes('[Message]')) continue;
+          const senderMatch = /sender=([^\s\]]+)/i.exec(s.content);
+          if (!senderMatch?.[1] || senderMatch[1].toLowerCase() !== peerLower) continue;
+
+          const tsMatch = /timestamp=([^ \n]+)/i.exec(s.content);
+          const bodyMatch = /content=([\s\S]*)$/i.exec(s.content);
+          const msgMs = tsMatch?.[1] ? Date.parse(tsMatch[1]) : (s.createdAt ? Date.parse(s.createdAt) : NaN);
+          const timeDiffMs = Number.isFinite(targetMs) && Number.isFinite(msgMs) ? Math.abs(msgMs - targetMs) : Infinity;
+
+          const normContent = bodyMatch?.[1] ? norm(bodyMatch[1]) : norm(s.content);
+          const snippetMatch =
+            normSnippet.length > 0 &&
+            (normContent.startsWith(normSnippet) || (normSnippet.length >= 12 && normContent.includes(normSnippet)));
+
+          out.push({ step: s, snippetMatch, timeDiffMs });
+        }
+      } else {
+        const resultBySeq = new Map<number, StepItem>();
+        for (const s of pool) resultBySeq.set(s.seq, s);
+
+        for (const s of pool) {
+          if (s.type !== 'PLANNER_RESPONSE' || s.toolCalls.length === 0) continue;
+          for (let idx = 0; idx < s.toolCalls.length; idx++) {
+            const tc = s.toolCalls[idx]!;
+            if (tc.name !== 'send_message') continue;
+            const recipient = unwrapArgString(tc.args?.Recipient);
+            if (!recipient || recipient.toLowerCase() !== peerLower) continue;
+
+            const msgText = unwrapArgString(tc.args?.Message);
+            const normMsg = norm(msgText);
+            const snippetMatch =
+              normSnippet.length > 0 &&
+              (normMsg.startsWith(normSnippet) || (normSnippet.length >= 12 && normMsg.includes(normSnippet)));
+
+            let refMs = s.createdAt ? Date.parse(s.createdAt) : NaN;
+            const resMeta = s.pairedResultSteps?.[idx];
+            if (resMeta) {
+              const resStep = resultBySeq.get(resMeta.seq);
+              const completedM = resStep?.content
+                ? /Completed At:\s*(\d{4}-\d{2}-\d{2}T[0-9:.]+Z)/i.exec(resStep.content)
+                : null;
+              if (completedM?.[1]) {
+                const parsed = Date.parse(completedM[1]);
+                if (Number.isFinite(parsed)) refMs = parsed;
+              }
+            }
+            const timeDiffMs = Number.isFinite(targetMs) && Number.isFinite(refMs) ? Math.abs(refMs - targetMs) : Infinity;
+            out.push({ step: s, snippetMatch, timeDiffMs });
+          }
+        }
+      }
+      return out;
+    };
+
+    const pickBest = (candidates: Candidate[]): StepItem | null => {
+      if (candidates.length === 0) return null;
+      const snippetHits = candidates.filter((c) => c.snippetMatch);
+      if (snippetHits.length > 0) {
+        const within60s = snippetHits.filter((c) => c.timeDiffMs <= 60_000);
+        const ranked = (within60s.length > 0 ? within60s : snippetHits).sort((a, b) => a.timeDiffMs - b.timeDiffMs);
+        return ranked[0]!.step;
+      }
+      const closeHits = candidates
+        .filter((c) => c.timeDiffMs <= 15_000)
+        .sort((a, b) => a.timeDiffMs - b.timeDiffMs);
+      return closeHits[0]?.step ?? null;
+    };
+
+    const activePool = allSteps.filter((s) => !s.undone);
+    const best = pickBest(collectCandidates(activePool)) ?? pickBest(collectCandidates(allSteps.filter((s) => s.undone)));
+
+    return {
+      conversationId: targetConvId,
+      matched: Boolean(best),
+      stepIndex: best?.stepIndex ?? null,
+      seq: best?.seq ?? null,
+    };
   }
 
   getSteps(

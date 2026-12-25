@@ -331,4 +331,106 @@ describe('InspectorReader pairing, order=desc, errorsOnly & minimap (Bug #13, FR
 
     expect(await reader.getContextComposition('not-a-uuid')).toBeNull();
   });
+
+  it('pairs intra-session planner/result/background-task links and resolves cross-agent message steps', () => {
+    const appData = makeTmp();
+    const senderCid = '11111111-1111-1111-1111-111111111111';
+    const recvCid = '22222222-2222-2222-2222-222222222222';
+    mkdirSync(join(appData, 'brain', senderCid, '.system_generated', 'logs'), { recursive: true });
+    mkdirSync(join(appData, 'brain', recvCid, '.system_generated', 'logs'), { recursive: true });
+
+    writeFileSync(
+      join(appData, 'brain', senderCid, '.system_generated', 'logs', 'transcript.jsonl'),
+      [
+        JSON.stringify({
+          step_index: 0,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: '2026-12-25T10:00:00Z',
+          tool_calls: [
+            { name: 'run_command', args: { CommandLine: 'npm test' } },
+            {
+              name: 'send_message',
+              args: {
+                Recipient: JSON.stringify(recvCid),
+                Message: JSON.stringify('Please verify the build and report exact results.'),
+              },
+            },
+          ],
+        }),
+        JSON.stringify({
+          step_index: 1,
+          type: 'GENERIC',
+          status: 'RUNNING',
+          created_at: '2026-12-25T10:00:01Z',
+          content: 'Tool is running as a background task with task id: task-42\nLogs: /tmp/task-42.log',
+        }),
+        JSON.stringify({
+          step_index: 2,
+          type: 'GENERIC',
+          status: 'DONE',
+          created_at: '2026-12-25T10:00:02Z',
+          content: 'Created At: 2026-12-25T10:00:02Z\nCompleted At: 2026-12-25T10:00:04Z\nMessage sent.',
+        }),
+        JSON.stringify({
+          step_index: 3,
+          type: 'SYSTEM_MESSAGE',
+          status: 'DONE',
+          created_at: '2026-12-25T10:00:10Z',
+          content: 'Task id "task-42" finished with result: exit 0',
+        }),
+      ].join('\n') + '\n',
+    );
+
+    writeFileSync(
+      join(appData, 'brain', recvCid, '.system_generated', 'logs', 'transcript.jsonl'),
+      [
+        JSON.stringify({
+          step_index: 0,
+          type: 'SYSTEM_MESSAGE',
+          status: 'DONE',
+          created_at: '2026-12-25T10:00:05Z',
+          content: `[Message] timestamp=2026-12-25T10:00:04Z sender=${senderCid} priority=MESSAGE_PRIORITY_HIGH content=Please verify the build and report exact results.`,
+        }),
+      ].join('\n') + '\n',
+    );
+
+    const reader = new InspectorReader(appData);
+    const senderSteps = reader.getSteps(senderCid, { order: 'asc' })!.steps;
+    expect(senderSteps[0]!.pairedResultSteps).toEqual([
+      { stepIndex: 1, seq: 1, toolName: 'run_command' },
+      { stepIndex: 2, seq: 2, toolName: 'send_message' },
+    ]);
+    expect(senderSteps[1]!.pairedPlannerStepIndex).toBe(0);
+    expect(senderSteps[1]!.pairedPlannerSeq).toBe(0);
+    expect(senderSteps[1]!.pairedOriginLabel).toBe('Called by');
+    expect(senderSteps[3]!.pairedPlannerStepIndex).toBe(1);
+    expect(senderSteps[3]!.pairedPlannerSeq).toBe(1);
+    expect(senderSteps[3]!.pairedOriginLabel).toBe('Started by');
+
+    const recvMatch = reader.resolveMessageStep(recvCid, {
+      direction: 'received',
+      peerId: senderCid,
+      timestamp: '2026-12-25T10:00:04Z',
+      snippet: 'Please verify the build',
+    });
+    expect(recvMatch).toEqual({ conversationId: recvCid, matched: true, stepIndex: 0, seq: 0 });
+
+    const sentMatch = reader.resolveMessageStep(senderCid, {
+      direction: 'sent',
+      peerId: recvCid,
+      timestamp: '2026-12-25T10:00:04Z',
+      snippet: 'Please verify the build',
+    });
+    expect(sentMatch).toEqual({ conversationId: senderCid, matched: true, stepIndex: 0, seq: 0 });
+
+    const noMatch = reader.resolveMessageStep(recvCid, {
+      direction: 'received',
+      peerId: senderCid,
+      timestamp: '2026-12-25T12:00:00Z',
+      snippet: 'completely unrelated text that never existed',
+    });
+    expect(noMatch).toEqual({ conversationId: recvCid, matched: false, stepIndex: null, seq: null });
+    expect(reader.resolveMessageStep('bad-id', { direction: 'received', peerId: senderCid })).toBeNull();
+  });
 });
