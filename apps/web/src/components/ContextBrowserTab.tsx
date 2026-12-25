@@ -363,7 +363,7 @@ export function ContextBrowserTab({
                 </div>
               ) : (
                 <pre
-                  className="max-h-96 overflow-auto p-3 rounded-lg border text-[11.5px] leading-relaxed font-mono whitespace-pre-wrap break-words"
+                  className="max-h-96 min-w-0 max-w-full overflow-auto overflow-x-auto p-3 rounded-lg border text-[11.5px] leading-relaxed font-mono whitespace-pre-wrap [overflow-wrap:anywhere]"
                   style={{ background: 'var(--agy-bg)', borderColor: 'var(--agy-border)', color: 'var(--agy-fg-2)' }}
                 >
                   {bodyText || '(empty)'}

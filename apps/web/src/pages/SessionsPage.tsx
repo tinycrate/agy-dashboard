@@ -1606,7 +1606,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
       {/* Right Detail & Inspector Pane */}
       <div
         ref={rightPaneRef}
-        className={`${showListOnMobile ? 'hidden md:flex' : 'flex'} flex-1 flex-col min-w-0 md:h-dvh md:overflow-y-auto`}
+        className={`${showListOnMobile ? 'hidden md:flex' : 'flex'} flex-1 flex-col min-w-0 overflow-x-hidden md:h-dvh md:overflow-y-auto`}
       >
         {selectedId && !detailLoaded ? (
           <div className="p-6 max-w-5xl w-full mx-auto space-y-4">
@@ -1624,7 +1624,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
             </div>
           </div>
         ) : (
-          <div className="p-4 md:p-6 max-w-5xl w-full mx-auto space-y-4 inspector-sticky-parent">
+          <div className="p-4 md:p-6 max-w-5xl w-full min-w-0 mx-auto space-y-4 inspector-sticky-parent">
             {/* Mobile back button */}
             <button
               type="button"
@@ -2553,7 +2553,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
 
             {/* Tab: Continuous Sliding-Window Timeline (controls & minimap parked/pinned above) */}
             {tab === 'timeline' && (
-              <div className="space-y-3">
+              <div className="space-y-3 min-w-0">
                 {!timelineWindow ? (
                   <div className="p-6 text-center text-[13px]" style={{ color: 'var(--agy-fg-muted)' }}>Loading steps…</div>
                 ) : loadedSteps.length === 0 ? (
@@ -2584,7 +2584,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                       </button>
                     )}
 
-                    <div className={compactMode ? 'divide-y rounded-xl border overflow-hidden' : 'space-y-2'} style={compactMode ? { background: 'var(--agy-card)', borderColor: 'var(--agy-border)' } : undefined}>
+                    <div className={compactMode ? 'divide-y rounded-xl border overflow-hidden min-w-0' : 'space-y-2 min-w-0'} style={compactMode ? { background: 'var(--agy-card)', borderColor: 'var(--agy-border)' } : undefined}>
                       {loadedSteps.map((s, idx) => {
                         const prevStep = idx > 0 ? loadedSteps[idx - 1]! : null;
                         const isModelSwitch =
@@ -2652,7 +2652,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                         }
 
                         return (
-                          <div key={s.seq}>
+                          <div key={s.seq} className="min-w-0">
                             {(isModelSwitch || isHandoff) && (
                               <div className="my-1 px-3 py-1 text-[10.5px] font-medium flex items-center gap-2" style={{ color: '#22d3ee' }}>
                                 <span className="flex-1 border-t border-dashed" style={{ borderColor: 'rgba(34, 211, 238, 0.4)' }} />
@@ -2668,7 +2668,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                               key={`card-${s.seq}`}
                               id={`step-seq-${s.seq}`}
                               tabIndex={-1}
-                              className={`p-3 rounded-xl border space-y-2 focus:outline-none ${isUndone ? 'opacity-75 border-dashed' : ''} ${isFlashing ? 'step-jump-flash' : ''}`}
+                              className={`p-3 rounded-xl border space-y-2 min-w-0 max-w-full overflow-hidden focus:outline-none ${isUndone ? 'opacity-75 border-dashed' : ''} ${isFlashing ? 'step-jump-flash' : ''}`}
                             style={{
                               background: 'var(--agy-card)',
                               borderColor: isHighlighted ? 'var(--agy-primary)' : hasErr ? 'var(--agy-error)' : isUndone ? '#f59e0b' : 'var(--agy-border)',
@@ -2724,24 +2724,24 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                             </div>
 
                             {s.thinking && (
-                              <details className="text-[12px]">
+                              <details className="text-[12px] min-w-0 max-w-full">
                                 <summary className="cursor-pointer select-none" style={{ color: 'var(--agy-fg-muted)' }}>
                                   Thinking trace
                                 </summary>
-                                <pre className="mt-1.5 p-2.5 rounded-lg overflow-x-auto whitespace-pre-wrap text-[11.5px]" style={{ background: 'var(--agy-bg)', color: 'var(--agy-fg-2)' }}>
+                                <pre className="mt-1.5 p-2.5 rounded-lg min-w-0 max-w-full overflow-x-auto whitespace-pre-wrap [overflow-wrap:anywhere] text-[11.5px]" style={{ background: 'var(--agy-bg)', color: 'var(--agy-fg-2)' }}>
                                   {s.thinking}
                                 </pre>
                               </details>
                             )}
 
                             {s.toolCalls.length > 0 && (
-                              <div className="flex flex-wrap gap-1.5">
+                              <div className="flex flex-wrap gap-1.5 min-w-0 max-w-full">
                                 {s.toolCalls.map((tc, i) => (
-                                  <details key={i} className="text-[11.5px]">
-                                    <summary className="cursor-pointer px-2 py-0.5 rounded font-mono inline-block" style={{ background: 'var(--agy-elevated)', color: 'var(--agy-fg-2)' }}>
+                                  <details key={i} className="text-[11.5px] min-w-0 max-w-full open:w-full">
+                                    <summary className="cursor-pointer px-2 py-0.5 rounded font-mono inline-block max-w-full truncate align-bottom" style={{ background: 'var(--agy-elevated)', color: 'var(--agy-fg-2)' }}>
                                       {tc.name}
                                     </summary>
-                                    <pre className="mt-1 p-2 rounded max-w-full overflow-x-auto text-[11px]" style={{ background: 'var(--agy-bg)' }}>
+                                    <pre className="mt-1 p-2 rounded min-w-0 max-w-full overflow-x-auto whitespace-pre-wrap [overflow-wrap:anywhere] text-[11px]" style={{ background: 'var(--agy-bg)' }}>
                                       {JSON.stringify(tc.args, null, 2)}
                                     </pre>
                                   </details>
@@ -2750,13 +2750,13 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                             )}
 
                             {s.error && (
-                              <div className="p-2 rounded-lg text-[12px] font-mono" style={{ background: 'var(--agy-error-soft)', color: 'var(--agy-error)' }}>
+                              <div className="p-2 rounded-lg text-[12px] font-mono min-w-0 max-w-full overflow-x-auto whitespace-pre-wrap [overflow-wrap:anywhere]" style={{ background: 'var(--agy-error-soft)', color: 'var(--agy-error)' }}>
                                 {s.error}
                               </div>
                             )}
 
                             {(expandedStepFull[s.seq] ?? s.content) && (
-                              <pre className="p-2.5 rounded-lg text-[12px] whitespace-pre-wrap break-words max-h-80 overflow-y-auto" style={{ background: 'var(--agy-bg)', color: 'var(--agy-fg-2)' }}>
+                              <pre className="p-2.5 rounded-lg text-[12px] min-w-0 max-w-full overflow-x-auto whitespace-pre-wrap [overflow-wrap:anywhere] max-h-80 overflow-y-auto" style={{ background: 'var(--agy-bg)', color: 'var(--agy-fg-2)' }}>
                                 {expandedStepFull[s.seq] ?? s.content}
                               </pre>
                             )}
