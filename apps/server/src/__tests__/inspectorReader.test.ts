@@ -163,4 +163,37 @@ describe('InspectorReader pairing, order=desc, errorsOnly & minimap (Bug #13, FR
     expect(reader.getMinimap(cid)?.undoneCount).toBe(2);
     expect(reader.getMinimap(cid, { includeUndone: true })?.minimap).toHaveLength(5);
   });
+
+  it('splits executionErrorCount and nonZeroExitCount and respects includeNonZeroExits', () => {
+    const appData = makeTmp();
+    const cid = '55555555-6666-7777-8888-999999999999';
+    const logsDir = join(appData, 'brain', cid, '.system_generated', 'logs');
+    mkdirSync(logsDir, { recursive: true });
+
+    const lines = [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', status: 'DONE', content: 'run tests' }),
+      JSON.stringify({ step_index: 1, type: 'ERROR_MESSAGE', status: 'ERROR', content: 'boom' }),
+      JSON.stringify({ step_index: 2, type: 'GENERIC', status: 'DONE', exit_code: 1, content: 'grep miss' }),
+      JSON.stringify({ step_index: 3, type: 'GENERIC', status: 'DONE', exit_code: 2, content: 'rg miss' }),
+      JSON.stringify({ step_index: 4, type: 'GENERIC', status: 'ERROR', exit_code: 1, content: 'both err and exit' }),
+    ];
+    writeFileSync(join(logsDir, 'transcript.jsonl'), lines.join('\n') + '\n');
+
+    const reader = new InspectorReader(appData);
+    const all = reader.getSteps(cid, { order: 'asc' })!;
+    expect(all.executionErrorCount).toBe(2); // step 1 & step 4
+    expect(all.nonZeroExitCount).toBe(2);    // step 2 & step 3
+
+    const strictErrs = reader.getSteps(cid, { order: 'asc', errorsOnly: true, includeNonZeroExits: false })!;
+    expect(strictErrs.steps.map((s) => s.stepIndex)).toEqual([1, 4]);
+    expect(strictErrs.executionErrorCount).toBe(2);
+    expect(strictErrs.nonZeroExitCount).toBe(2);
+
+    const withExits = reader.getSteps(cid, { order: 'asc', errorsOnly: true, includeNonZeroExits: true })!;
+    expect(withExits.steps.map((s) => s.stepIndex)).toEqual([1, 2, 3, 4]);
+
+    // Default when omitted stays backwards-compatible (includes non-zero exits)
+    const defaultErrs = reader.getSteps(cid, { order: 'asc', errorsOnly: true })!;
+    expect(defaultErrs.steps.map((s) => s.stepIndex)).toEqual([1, 2, 3, 4]);
+  });
 });

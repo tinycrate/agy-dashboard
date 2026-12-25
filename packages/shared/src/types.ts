@@ -193,6 +193,8 @@ export interface StepsResponse {
   steps: StepItem[];
   minimap?: StepMinimapItem[];
   undoneCount?: number;
+  executionErrorCount?: number;
+  nonZeroExitCount?: number;
   isFull?: boolean;
 }
 

@@ -94,8 +94,16 @@ function shortSummaryOf(step: StepItem): string {
   return text.slice(0, 80);
 }
 
+function isExecutionError(step: StepItem): boolean {
+  return Boolean(step.error || step.type === 'ERROR_MESSAGE' || step.status === 'ERROR');
+}
+
+function isNonZeroExit(step: StepItem): boolean {
+  return Boolean(!isExecutionError(step) && step.exitCode !== null && step.exitCode !== 0);
+}
+
 function isStepError(step: StepItem): boolean {
-  return Boolean(step.error || step.status === 'ERROR' || (step.exitCode !== null && step.exitCode !== 0));
+  return isExecutionError(step) || isNonZeroExit(step);
 }
 
 function parseTranscriptAscending(rawText: string): {
@@ -389,6 +397,7 @@ export class InspectorReader {
       type?: string;
       search?: string;
       errorsOnly?: boolean;
+      includeNonZeroExits?: boolean;
       order?: 'asc' | 'desc';
       includeMinimap?: boolean;
       includeUndone?: boolean;
@@ -451,11 +460,21 @@ export class InspectorReader {
     const typeFilter = opts.type?.trim().toUpperCase() || '';
     const searchLower = opts.search?.trim().toLowerCase() || '';
     const errorsOnly = Boolean(opts.errorsOnly);
+    const includeNonZeroExits = opts.includeNonZeroExits !== false;
 
-    const filtered = allPaired.filter((s) => {
-      if (!includeUndone && s.undone) return false;
+    const baseSteps = includeUndone ? allPaired : allPaired.filter((s) => !s.undone);
+    let executionErrorCount = 0;
+    let nonZeroExitCount = 0;
+    for (const s of baseSteps) {
+      if (isExecutionError(s)) executionErrorCount += 1;
+      else if (isNonZeroExit(s)) nonZeroExitCount += 1;
+    }
+
+    const filtered = baseSteps.filter((s) => {
       if (typeFilter && s.type.toUpperCase() !== typeFilter) return false;
-      if (errorsOnly && !isStepError(s)) return false;
+      if (errorsOnly) {
+        if (includeNonZeroExits ? !isStepError(s) : !isExecutionError(s)) return false;
+      }
       if (searchLower) {
         const hay = `${s.content} ${s.thinking ?? ''} ${s.error ?? ''} ${JSON.stringify(s.toolCalls)} ${JSON.stringify(s.pairedToolCall ?? '')}`.toLowerCase();
         if (!hay.includes(searchLower)) return false;
@@ -479,6 +498,8 @@ export class InspectorReader {
       steps: ordered.slice(offset, offset + limit),
       minimap: opts.includeMinimap ? visibleMinimap : undefined,
       undoneCount,
+      executionErrorCount,
+      nonZeroExitCount,
       isFull: false,
     };
   }

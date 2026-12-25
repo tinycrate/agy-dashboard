@@ -167,6 +167,7 @@ export async function buildApp(config: AppConfig, opts?: { startPoller?: boolean
       type?: string;
       search?: string;
       errorsOnly?: string;
+      includeNonZeroExits?: string;
       order?: string;
       includeMinimap?: string;
       includeUndone?: string;
@@ -179,6 +180,10 @@ export async function buildApp(config: AppConfig, opts?: { startPoller?: boolean
     const stepIndex = parseOptionalInt(q.stepIndex);
     const seq = parseOptionalInt(q.seq);
     const includeUndone = q.includeUndone === 'true' || q.includeUndone === '1';
+    const includeNonZeroExits =
+      q.includeNonZeroExits === undefined
+        ? true
+        : q.includeNonZeroExits === 'true' || q.includeNonZeroExits === '1';
     if (q.full === 'true' && (stepIndex !== undefined || seq !== undefined)) {
       const fullRes = await state.inspector.getFullStep(req.params.id, stepIndex ?? -1, seq);
       if (!fullRes) return reply.code(400).send({ error: 'Invalid conversation ID' });
@@ -190,6 +195,7 @@ export async function buildApp(config: AppConfig, opts?: { startPoller?: boolean
       type: q.type,
       search: q.search,
       errorsOnly: q.errorsOnly === 'true' || q.errorsOnly === '1',
+      includeNonZeroExits,
       order: q.order === 'desc' ? 'desc' : 'asc',
       includeMinimap: q.includeMinimap === 'true' || q.includeMinimap === '1',
       includeUndone,

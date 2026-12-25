@@ -14,6 +14,7 @@ import {
   AlertTriangle,
   ArrowDownUp,
   ArrowLeft,
+  Check,
   ChevronDown,
   ChevronRight,
   ChevronUp,
@@ -237,6 +238,9 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
   const [minimap, setMinimap] = useState<StepMinimapItem[]>([]);
   const [stepTypeFilter, setStepTypeFilter] = useState('');
   const [errorsOnly, setErrorsOnly] = useState(() => searchParams.get('errorsOnly') === '1' || searchParams.get('errorsOnly') === 'true');
+  const [includeNonZeroExits, setIncludeNonZeroExits] = useState(true);
+  const [execErrorCount, setExecErrorCount] = useState<number | null>(null);
+  const [nonZeroExitCount, setNonZeroExitCount] = useState(0);
   const [showUndone, setShowUndone] = useState(false);
   const [undoneCount, setUndoneCount] = useState(0);
   const [stepSearch, setStepSearch] = useState('');
@@ -259,7 +263,9 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
   // A1 & B1 Overview states
   const [ttlScope, setTtlScope] = useState<'self' | 'tree'>('self');
   const [selectedTrajectoryAgentId, setSelectedTrajectoryAgentId] = useState<string | null>(null);
-  const [expandedSubagentId, setExpandedSubagentId] = useState<string | null>(null);
+  const [expandedSubagentIds, setExpandedSubagentIds] = useState<Set<string>>(() => new Set());
+  const [showGantt, setShowGantt] = useState(false);
+  const [subagentFilter, setSubagentFilter] = useState<'all' | 'running'>('all');
 
   const [tasks, setTasks] = useState<TaskLogSummary[] | null>(null);
   const [selectedTask, setSelectedTask] = useState<TaskLogContentResponse | null>(null);
@@ -297,7 +303,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
   loadingBelowRef.current = loadingBelow;
   loadingInitialRef.current = loadingInitial;
 
-  const queryKey = `${selectedId ?? ''}|${stepOrder}|${stepTypeFilter}|${errorsOnly ? '1' : '0'}|${showUndone ? '1' : '0'}|${debouncedStepSearch.trim()}`;
+  const queryKey = `${selectedId ?? ''}|${stepOrder}|${stepTypeFilter}|${errorsOnly ? (includeNonZeroExits ? 'e1' : 'e0') : '0'}|${showUndone ? '1' : '0'}|${debouncedStepSearch.trim()}`;
 
   useEffect(() => {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
@@ -570,12 +576,17 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
       setMinimap([]);
       setShowUndone(false);
       setUndoneCount(0);
+      setExecErrorCount(null);
+      setNonZeroExitCount(0);
+      setIncludeNonZeroExits(true);
       setHighlightedSeq(null);
       setExpandedStepFull({});
       setExpandedCompactSeqs(new Set());
       setTtlScope('self');
       setSelectedTrajectoryAgentId(null);
-      setExpandedSubagentId(null);
+      setExpandedSubagentIds(new Set());
+      setShowGantt(false);
+      setSubagentFilter('all');
       setTasks(null);
       setSelectedTask(null);
       setMessages(null);
@@ -607,7 +618,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
         const curWin = timelineWindowRef.current;
         const matchedMounted =
           curWin &&
-          curWin.queryKey === `${selectedId ?? ''}|${stepOrder}|${stepTypeFilter}|${errorsOnly ? '1' : '0'}|${showUndone ? '1' : '0'}|${debouncedStepSearch.trim()}`
+          curWin.queryKey === `${selectedId ?? ''}|${stepOrder}|${stepTypeFilter}|${errorsOnly ? (includeNonZeroExits ? 'e1' : 'e0') : '0'}|${showUndone ? '1' : '0'}|${debouncedStepSearch.trim()}`
             ? findTargetStepInList(curWin.steps, stepNum)
             : undefined;
         if (matchedMounted) {
@@ -674,7 +685,10 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
     });
     if (showUndone) params.set('includeUndone', 'true');
     if (stepTypeFilter) params.set('type', stepTypeFilter);
-    if (errorsOnly) params.set('errorsOnly', 'true');
+    if (errorsOnly) {
+      params.set('errorsOnly', 'true');
+      if (!includeNonZeroExits) params.set('includeNonZeroExits', 'false');
+    }
     if (debouncedStepSearch.trim()) params.set('search', debouncedStepSearch.trim());
 
     apiFetch<StepsResponse>(`/api/conversations/${selectedId}/steps?${params.toString()}`, ctrl.signal)
@@ -683,6 +697,8 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
         const nextMinimap = res.minimap && res.minimap.length > 0 ? res.minimap : minimapRef.current;
         if (res.minimap && res.minimap.length > 0) setMinimap(res.minimap);
         if (typeof res.undoneCount === 'number') setUndoneCount(res.undoneCount);
+        if (typeof res.executionErrorCount === 'number') setExecErrorCount(res.executionErrorCount);
+        if (typeof res.nonZeroExitCount === 'number') setNonZeroExitCount(res.nonZeroExitCount);
 
         const nextWindow: TimelineWindow = {
           steps: dedupeBySeq(res.steps),
@@ -765,7 +781,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
       });
 
     return () => ctrl.abort();
-  }, [selectedId, tab, queryKey, stepOrder, stepTypeFilter, errorsOnly, showUndone, debouncedStepSearch, jumpRequest?.seq, getTimelineScroller, scrollAndFlashStep]);
+  }, [selectedId, tab, queryKey, stepOrder, stepTypeFilter, errorsOnly, includeNonZeroExits, showUndone, debouncedStepSearch, jumpRequest?.seq, getTimelineScroller, scrollAndFlashStep]);
 
   // Bidirectional sliding-window loaders
   const loadAbove = useCallback(() => {
@@ -788,7 +804,10 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
     });
     if (showUndone) params.set('includeUndone', 'true');
     if (stepTypeFilter) params.set('type', stepTypeFilter);
-    if (errorsOnly) params.set('errorsOnly', 'true');
+    if (errorsOnly) {
+      params.set('errorsOnly', 'true');
+      if (!includeNonZeroExits) params.set('includeNonZeroExits', 'false');
+    }
     if (debouncedStepSearch.trim()) params.set('search', debouncedStepSearch.trim());
 
     apiFetch<StepsResponse>(`/api/conversations/${selectedId}/steps?${params.toString()}`)
@@ -797,6 +816,8 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
         const cur = timelineWindowRef.current;
         if (!cur || cur.queryKey !== queryKey) return;
         if (typeof res.undoneCount === 'number') setUndoneCount(res.undoneCount);
+        if (typeof res.executionErrorCount === 'number') setExecErrorCount(res.executionErrorCount);
+        if (typeof res.nonZeroExitCount === 'number') setNonZeroExitCount(res.nonZeroExitCount);
 
         scrollAnchorRef.current = captureVisibleAnchor(cur.steps, false);
         let merged = dedupeBySeq([...res.steps, ...cur.steps]);
@@ -816,7 +837,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
       .finally(() => {
         if (myGen === fetchGenRef.current) setLoadingAbove(false);
       });
-  }, [selectedId, tab, queryKey, stepTypeFilter, errorsOnly, showUndone, debouncedStepSearch, captureVisibleAnchor]);
+  }, [selectedId, tab, queryKey, stepTypeFilter, errorsOnly, includeNonZeroExits, showUndone, debouncedStepSearch, captureVisibleAnchor]);
 
   const loadBelow = useCallback(() => {
     const win = timelineWindowRef.current;
@@ -835,7 +856,10 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
     });
     if (showUndone) params.set('includeUndone', 'true');
     if (stepTypeFilter) params.set('type', stepTypeFilter);
-    if (errorsOnly) params.set('errorsOnly', 'true');
+    if (errorsOnly) {
+      params.set('errorsOnly', 'true');
+      if (!includeNonZeroExits) params.set('includeNonZeroExits', 'false');
+    }
     if (debouncedStepSearch.trim()) params.set('search', debouncedStepSearch.trim());
 
     apiFetch<StepsResponse>(`/api/conversations/${selectedId}/steps?${params.toString()}`)
@@ -844,6 +868,8 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
         const cur = timelineWindowRef.current;
         if (!cur || cur.queryKey !== queryKey) return;
         if (typeof res.undoneCount === 'number') setUndoneCount(res.undoneCount);
+        if (typeof res.executionErrorCount === 'number') setExecErrorCount(res.executionErrorCount);
+        if (typeof res.nonZeroExitCount === 'number') setNonZeroExitCount(res.nonZeroExitCount);
 
         let merged = dedupeBySeq([...cur.steps, ...res.steps]);
         let nextStart = cur.startOffset;
@@ -868,7 +894,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
       .finally(() => {
         if (myGen === fetchGenRef.current) setLoadingBelow(false);
       });
-  }, [selectedId, tab, queryKey, stepTypeFilter, errorsOnly, showUndone, debouncedStepSearch, captureVisibleAnchor]);
+  }, [selectedId, tab, queryKey, stepTypeFilter, errorsOnly, includeNonZeroExits, showUndone, debouncedStepSearch, captureVisibleAnchor]);
 
   // Live SSE updates for Timeline without scroll yank
   useEffect(() => {
@@ -942,7 +968,10 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
     });
     if (showUndone) params.set('includeUndone', 'true');
     if (stepTypeFilter) params.set('type', stepTypeFilter);
-    if (errorsOnly) params.set('errorsOnly', 'true');
+    if (errorsOnly) {
+      params.set('errorsOnly', 'true');
+      if (!includeNonZeroExits) params.set('includeNonZeroExits', 'false');
+    }
     if (debouncedStepSearch.trim()) params.set('search', debouncedStepSearch.trim());
 
     apiFetch<StepsResponse>(`/api/conversations/${selectedId}/steps?${params.toString()}`, ctrl.signal)
@@ -951,6 +980,8 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
         const cur = timelineWindowRef.current;
         if (!cur || cur.queryKey !== queryKey) return;
         if (typeof res.undoneCount === 'number') setUndoneCount(res.undoneCount);
+        if (typeof res.executionErrorCount === 'number') setExecErrorCount(res.executionErrorCount);
+        if (typeof res.nonZeroExitCount === 'number') setNonZeroExitCount(res.nonZeroExitCount);
         const freshSeqs = new Set(res.steps.map((s) => s.seq));
 
         if (cur.order === 'desc') {
@@ -989,7 +1020,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
       .catch(() => {});
 
     return () => ctrl.abort();
-  }, [selectedId, tab, liveRefreshTick, queryKey, stepTypeFilter, errorsOnly, showUndone, debouncedStepSearch, detail?.stepCount, getTimelineScroller, captureVisibleAnchor]);
+  }, [selectedId, tab, liveRefreshTick, queryKey, stepTypeFilter, errorsOnly, includeNonZeroExits, showUndone, debouncedStepSearch, detail?.stepCount, getTimelineScroller, captureVisibleAnchor]);
 
   // Lazy load non-Timeline tabs (Tasks / Messages / Artifacts)
   useEffect(() => {
@@ -1187,6 +1218,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
     setStepSearch('');
     setDebouncedStepSearch('');
     setErrorsOnly(true);
+    setIncludeNonZeroExits((detail?.errorCount ?? 0) === 0);
     setJumpRequest(null);
     autoLoadUnlockAtRef.current = Date.now() + 350;
     const next = new URLSearchParams(searchParams);
@@ -1590,16 +1622,16 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                         detail.cacheTtl.kpis.evictionsShortGap +
                         detail.cacheTtl.kpis.evictionsSysOnlyPartial
                       : 0;
-                    const items: Array<[InspectorTab, string, typeof Layers, number?]> = [
+                    const items: Array<[InspectorTab, string, typeof Layers]> = [
                       ['overview', 'Overview', Layers],
                       ['timeline', 'Timeline', FileText],
-                      ['cache_ttl', 'Cache TTL', Clock3, ttlEvictions],
+                      ['cache_ttl', ttlEvictions > 0 ? `Cache TTL (${ttlEvictions})` : 'Cache TTL', Clock3],
                       ['tasks', 'Task Logs', Terminal],
                       ['messages', 'Messages', Mail],
                       ['files', `Files (${detail.touchedFiles.length})`, FileCode2],
                       ['artifacts', 'Artifacts', ImageIcon],
                     ];
-                    return items.map(([key, label, Icon, badgeCount]) => {
+                    return items.map(([key, label, Icon]) => {
                       const active = tab === key;
                       return (
                         <button
@@ -1615,21 +1647,21 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                         >
                           <Icon className="w-3.5 h-3.5" />
                           <span>{label}</span>
-                          {badgeCount !== undefined && badgeCount > 0 && (
-                            <span
-                              className="px-1.5 py-0.2 rounded-full text-[10px] font-semibold tabular-nums"
-                              style={{ background: 'var(--agy-warning-soft)', color: 'var(--agy-warning)' }}
-                            >
-                              {badgeCount}
-                            </span>
-                          )}
                         </button>
                       );
                     });
                   })()}
                 </div>
 
-                {tab === 'timeline' && (
+                {tab === 'timeline' && (() => {
+                  const effectiveExecErrors = execErrorCount ?? detail.errorCount;
+                  const totalIssues = effectiveExecErrors + nonZeroExitCount;
+                  const issuesLabelCount = errorsOnly
+                    ? (includeNonZeroExits ? totalIssues : effectiveExecErrors)
+                    : totalIssues;
+                  const issuesTooltip = `${effectiveExecErrors} execution error(s) · ${nonZeroExitCount} non-zero exit(s)`;
+
+                  return (
                   <div className="space-y-2">
                     {minimap.length > 0 && (
                       <StepSwimlaneMinimap
@@ -1666,11 +1698,18 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                         ))}
                         <button
                           type="button"
+                          aria-pressed={errorsOnly}
                           onClick={() => {
-                            setErrorsOnly((v) => !v);
+                            if (errorsOnly) {
+                              setErrorsOnly(false);
+                            } else {
+                              setStepTypeFilter('');
+                              setErrorsOnly(true);
+                            }
                             setJumpRequest(null);
                             autoLoadUnlockAtRef.current = Date.now() + 350;
                           }}
+                          title={issuesTooltip}
                           className="px-2 py-1 rounded-md text-[11px] border cursor-pointer font-medium"
                           style={{
                             background: errorsOnly ? 'var(--agy-error-soft)' : 'var(--agy-card)',
@@ -1678,27 +1717,38 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                             color: errorsOnly ? 'var(--agy-error)' : 'var(--agy-fg-muted)',
                           }}
                         >
-                          Errors ({detail.errorCount})
+                          Issues ({issuesLabelCount})
                         </button>
-                        {undoneCount > 0 && (
+                        {errorsOnly && nonZeroExitCount > 0 && (
                           <button
                             type="button"
-                            aria-pressed={showUndone}
+                            role="switch"
+                            aria-checked={includeNonZeroExits}
                             onClick={() => {
-                              setShowUndone((v) => !v);
-                              setMinimap([]);
+                              setIncludeNonZeroExits((v) => !v);
                               setJumpRequest(null);
                               autoLoadUnlockAtRef.current = Date.now() + 350;
                             }}
-                            className="px-2 py-1 rounded-md text-[11px] border cursor-pointer font-medium"
+                            className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md text-[11px] border cursor-pointer"
                             style={{
-                              background: showUndone ? 'rgba(245, 158, 11, 0.14)' : 'var(--agy-card)',
-                              borderColor: showUndone ? '#f59e0b' : 'var(--agy-border)',
-                              color: showUndone ? '#fbbf24' : 'var(--agy-fg-muted)',
+                              background: includeNonZeroExits ? 'var(--agy-warning-soft)' : 'var(--agy-card)',
+                              borderColor: includeNonZeroExits ? 'var(--agy-warning)' : 'var(--agy-border)',
+                              color: includeNonZeroExits ? 'var(--agy-warning)' : 'var(--agy-fg-muted)',
                             }}
-                            title="Toggle rewound / undone turns (still counted in quota)"
+                            title="Include commands that exited non-zero without a runtime ERROR status"
                           >
-                            Undone ({undoneCount})
+                            <span
+                              className="w-3.5 h-3.5 rounded flex items-center justify-center border shrink-0"
+                              style={{
+                                background: includeNonZeroExits ? 'var(--agy-warning)' : 'transparent',
+                                borderColor: includeNonZeroExits ? 'var(--agy-warning)' : 'var(--agy-border-strong)',
+                                color: '#111214',
+                              }}
+                              aria-hidden="true"
+                            >
+                              {includeNonZeroExits && <Check className="w-2.5 h-2.5" strokeWidth={3} />}
+                            </span>
+                            <span>Include non-zero exits ({nonZeroExitCount})</span>
                           </button>
                         )}
                       </div>
@@ -1716,6 +1766,39 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                           className="px-2 py-1 rounded-md text-[11.5px] border w-36"
                           style={{ background: 'var(--agy-card)', borderColor: 'var(--agy-border)', color: 'var(--agy-fg)' }}
                         />
+                        {undoneCount > 0 && (
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={showUndone}
+                            onClick={() => {
+                              setShowUndone((v) => !v);
+                              setMinimap([]);
+                              setJumpRequest(null);
+                              autoLoadUnlockAtRef.current = Date.now() + 350;
+                            }}
+                            className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md text-[11px] border cursor-pointer"
+                            style={{
+                              background: showUndone ? 'rgba(245, 158, 11, 0.14)' : 'var(--agy-card)',
+                              borderColor: showUndone ? '#f59e0b' : 'var(--agy-border)',
+                              color: showUndone ? '#fbbf24' : 'var(--agy-fg-2)',
+                            }}
+                            title="Include rewound / undone steps in the timeline (tokens still counted in quota)"
+                          >
+                            <span
+                              className="w-3.5 h-3.5 rounded flex items-center justify-center border shrink-0"
+                              style={{
+                                background: showUndone ? '#f59e0b' : 'transparent',
+                                borderColor: showUndone ? '#f59e0b' : 'var(--agy-border-strong)',
+                                color: '#111214',
+                              }}
+                              aria-hidden="true"
+                            >
+                              {showUndone && <Check className="w-2.5 h-2.5" strokeWidth={3} />}
+                            </span>
+                            <span>Show undone ({undoneCount})</span>
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={toggleSortOrder}
@@ -1779,7 +1862,8 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                       </div>
                     )}
                   </div>
-                )}
+                  );
+                })()}
               </div>
             </div>
 
@@ -2075,17 +2159,104 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                   </section>
                 )}
 
-                {/* FR #8 & B1: Subagent / Swarm Execution Gantt + Table with Live Sparklines */}
-                {allSubagents.length > 0 && (
-                  <section className="p-4 rounded-xl border space-y-4" style={{ background: 'var(--agy-card)' }}>
-                    <h3 className="text-[13.5px] font-semibold">
-                      Subagents &amp; Side Questions ({allSubagents.length})
-                    </h3>
+                {/* FR #8 & B1: Subagent / Swarm Sparklines Table FIRST + Collapsible Gantt */}
+                {allSubagents.length > 0 && (() => {
+                  const runningSubagents = allSubagents.filter((c) => c.status === 'RUNNING');
+                  const runningCount = runningSubagents.length;
+                  const pinnedSubagents = [
+                    ...runningSubagents,
+                    ...allSubagents.filter((c) => c.status !== 'RUNNING'),
+                  ];
+                  const displayedSubagents =
+                    subagentFilter === 'running' && runningCount > 0
+                      ? runningSubagents
+                      : pinnedSubagents;
+                  const toggleSubagentDrawer = (id: string) => {
+                    setExpandedSubagentIds((prev) => {
+                      const next = new Set(prev);
+                      if (next.has(id)) next.delete(id);
+                      else next.add(id);
+                      return next;
+                    });
+                  };
 
-                    <SessionGanttChart
-                      parent={detail}
-                      childrenList={allSubagents}
-                    />
+                  return (
+                  <section className="p-4 rounded-xl border space-y-3" style={{ background: 'var(--agy-card)' }}>
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <div className="flex items-center gap-2.5 flex-wrap">
+                        <h3 className="text-[13.5px] font-semibold">
+                          Subagents &amp; Side Questions ({allSubagents.length})
+                        </h3>
+                        {runningCount > 0 && allSubagents.length > 2 && (
+                          <div
+                            role="group"
+                            aria-label="Filter subagents"
+                            className="inline-flex p-0.5 rounded-lg border text-[11px]"
+                            style={{ background: 'var(--agy-bg)', borderColor: 'var(--agy-border)' }}
+                          >
+                            <button
+                              type="button"
+                              aria-pressed={subagentFilter === 'all'}
+                              onClick={() => setSubagentFilter('all')}
+                              className="px-2 py-0.5 rounded font-medium cursor-pointer tabular-nums"
+                              style={{
+                                background: subagentFilter === 'all' ? 'var(--agy-primary-soft)' : 'transparent',
+                                color: subagentFilter === 'all' ? 'var(--agy-primary)' : 'var(--agy-fg-muted)',
+                              }}
+                            >
+                              All ({allSubagents.length})
+                            </button>
+                            <button
+                              type="button"
+                              aria-pressed={subagentFilter === 'running'}
+                              onClick={() => setSubagentFilter('running')}
+                              className="px-2 py-0.5 rounded font-medium cursor-pointer tabular-nums"
+                              style={{
+                                background: subagentFilter === 'running' ? 'var(--agy-success-soft)' : 'transparent',
+                                color: subagentFilter === 'running' ? 'var(--agy-success)' : 'var(--agy-fg-muted)',
+                              }}
+                            >
+                              Running ({runningCount})
+                            </button>
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        {expandedSubagentIds.size > 1 && (
+                          <button
+                            type="button"
+                            onClick={() => setExpandedSubagentIds(new Set())}
+                            className="px-2 py-1 rounded-md border text-[11px] font-medium cursor-pointer"
+                            style={{ background: 'var(--agy-bg)', borderColor: 'var(--agy-border)', color: 'var(--agy-fg-muted)' }}
+                          >
+                            Collapse all ({expandedSubagentIds.size})
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          aria-expanded={showGantt}
+                          onClick={() => setShowGantt((v) => !v)}
+                          className="px-2.5 py-1 rounded-md border text-[11.5px] font-medium cursor-pointer"
+                          style={{
+                            background: showGantt ? 'var(--agy-primary-soft)' : 'var(--agy-bg)',
+                            borderColor: showGantt ? 'var(--agy-primary)' : 'var(--agy-border)',
+                            color: showGantt ? 'var(--agy-primary)' : 'var(--agy-fg-2)',
+                          }}
+                        >
+                          {showGantt ? 'Gantt ▾' : 'Gantt ▸'}
+                        </button>
+                      </div>
+                    </div>
+
+                    {showGantt && (
+                      <div className="max-h-56 overflow-y-auto pr-1 pt-1 border-t" style={{ borderColor: 'var(--agy-border)' }}>
+                        <SessionGanttChart
+                          parent={detail}
+                          childrenList={allSubagents}
+                        />
+                      </div>
+                    )}
 
                     <div className="table-wrapper responsive-table">
                       <table>
@@ -2100,8 +2271,8 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                           </tr>
                         </thead>
                         <tbody className="divide-y" style={{ borderColor: 'var(--agy-border)' }}>
-                          {allSubagents.map((ch) => {
-                            const isOpen = expandedSubagentId === ch.id;
+                          {displayedSubagents.map((ch) => {
+                            const isOpen = expandedSubagentIds.has(ch.id);
                             const estUsd = sumEstimatedUsd(ch.cacheHitByModel);
                             return (
                               <Fragment key={ch.id}>
@@ -2110,7 +2281,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                                     <div className="flex items-start gap-1.5">
                                       <button
                                         type="button"
-                                        onClick={() => setExpandedSubagentId(isOpen ? null : ch.id)}
+                                        onClick={() => toggleSubagentDrawer(ch.id)}
                                         className="mt-0.5 p-0.5 rounded hover:opacity-80 shrink-0 cursor-pointer"
                                         style={{ color: 'var(--agy-fg-muted)' }}
                                         aria-label={`Expand trajectory for ${ch.title}`}
@@ -2147,7 +2318,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                                   <td className="py-2 px-2" data-label="Trajectory">
                                     <button
                                       type="button"
-                                      onClick={() => setExpandedSubagentId(isOpen ? null : ch.id)}
+                                      onClick={() => toggleSubagentDrawer(ch.id)}
                                       className="inline-flex rounded cursor-pointer hover:opacity-90 transition-opacity"
                                       style={{ outline: isOpen ? '1px solid var(--agy-primary)' : undefined }}
                                       aria-label={`Expand trajectory for ${ch.title}`}
@@ -2218,7 +2389,8 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                       </table>
                     </div>
                   </section>
-                )}
+                  );
+                })()}
 
                 {/* Bug #13: Expandable General Errors section */}
                 {detail.errors.length > 0 && (
