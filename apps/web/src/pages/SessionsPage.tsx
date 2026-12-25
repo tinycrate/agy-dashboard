@@ -30,6 +30,8 @@ import {
   Image as ImageIcon,
   Layers,
   Mail,
+  Maximize2,
+  Minimize2,
   Network,
   PieChart,
   Terminal,
@@ -2826,6 +2828,287 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                         const isHeightExpanded = stepExpandedHeight.has(s.seq);
                         const isTallContent = hasContent && (displayContent.length > 420 || displayContent.split('\n').length > 10);
                         const showEstTok = s.type !== 'PLANNER_RESPONSE' && s.inputTokens === null && hasContent;
+                        const hasLoadedFull = Boolean(expandedStepFull[s.seq]);
+                        const heightCapClass = isHeightExpanded
+                          ? ''
+                          : hasLoadedFull
+                            ? 'max-h-[32rem] overflow-y-auto'
+                            : 'max-h-80 overflow-y-auto';
+
+                        const links: ReactNode[] = [];
+                        if (!(compactMode && !isExpandedCompact)) {
+                          if (s.type === 'PLANNER_RESPONSE') {
+                            s.toolCalls.forEach((tc, i) => {
+                              if (tc.name !== 'send_message') return;
+                              const recipientId = unwrapToolArg(tc.args?.Recipient);
+                              if (!UUID_LIKE_RE.test(recipientId)) return;
+                              const msgSnippet = unwrapToolArg(tc.args?.Message);
+                              const resMeta = s.pairedResultSteps?.[i];
+                              const failed = Boolean(resMeta?.isError);
+                              const peerLabel = formatPeerLabel(recipientId);
+                              const linkKey = `sent-${s.seq}-${i}`;
+                              if (failed) {
+                                links.push(
+                                  <div
+                                    key={linkKey}
+                                    className="inline-flex items-center gap-1.5 flex-wrap px-2 py-1 rounded-md border text-[11px]"
+                                    style={{
+                                      background: 'var(--agy-error-soft)',
+                                      borderColor: 'var(--agy-error)',
+                                      color: 'var(--agy-error)',
+                                    }}
+                                  >
+                                    <span className="font-mono text-[10px] px-1.5 py-0.2 rounded" style={{ background: 'rgba(248, 113, 113, 0.16)', color: 'var(--agy-error)' }}>
+                                      send_message
+                                    </span>
+                                    {byId.has(recipientId) ? (
+                                      <Link
+                                        to={`/sessions/${recipientId}`}
+                                        onClick={() => stampCurrentTimelineStepInHistory(s.stepIndex, s.undone)}
+                                        className="font-medium hover:underline"
+                                        style={{ color: 'var(--agy-error)' }}
+                                      >
+                                        Failed → {peerLabel}
+                                      </Link>
+                                    ) : (
+                                      <span className="font-medium">Failed → {peerLabel}</span>
+                                    )}
+                                  </div>,
+                                );
+                              } else {
+                                links.push(
+                                  <button
+                                    key={linkKey}
+                                    type="button"
+                                    disabled={resolvingLinkKey === linkKey}
+                                    title={`Jump to received message in ${peerLabel}`}
+                                    onClick={() =>
+                                      void resolveAndJumpToPeerMessage(
+                                        linkKey,
+                                        recipientId,
+                                        'received',
+                                        detail.id,
+                                        resMeta?.completedAt ?? s.createdAt ?? undefined,
+                                        msgSnippet,
+                                        { stepIndex: s.stepIndex, undone: s.undone },
+                                      )
+                                    }
+                                    className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md border text-[11px] font-medium hover:opacity-90 cursor-pointer disabled:opacity-60"
+                                    style={{
+                                      background: 'var(--agy-bg)',
+                                      borderColor: 'var(--agy-border)',
+                                      color: 'var(--agy-primary)',
+                                    }}
+                                  >
+                                    <span className="font-mono text-[10px] px-1.5 py-0.2 rounded font-normal" style={{ background: 'var(--agy-elevated)', color: 'var(--agy-fg-muted)' }}>
+                                      send_message
+                                    </span>
+                                    <span className="hover:underline">
+                                      {resolvingLinkKey === linkKey ? 'Locating…' : `→ To ${peerLabel} ↗`}
+                                    </span>
+                                  </button>,
+                                );
+                              }
+                            });
+                          } else if (s.type === 'GENERIC' && s.pairedToolCall?.name === 'invoke_subagent') {
+                            const childId = extractSpawnedConvId(expandedStepFull[s.seq] ?? s.content);
+                            if (childId) {
+                              links.push(
+                                <Link
+                                  key={`spawn-${s.seq}`}
+                                  to={`/sessions/${childId}`}
+                                  onClick={() => stampCurrentTimelineStepInHistory(s.stepIndex, s.undone)}
+                                  className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md border text-[11px] font-medium hover:underline"
+                                  style={{ background: 'var(--agy-bg)', borderColor: 'var(--agy-border)', color: 'var(--agy-primary)' }}
+                                >
+                                  <span className="font-mono text-[10px] px-1.5 py-0.2 rounded font-normal" style={{ background: 'var(--agy-elevated)', color: 'var(--agy-fg-muted)' }}>
+                                    invoke_subagent
+                                  </span>
+                                  <span>Spawned {formatPeerLabel(childId)} ↗</span>
+                                </Link>,
+                              );
+                            }
+                          } else if (s.type === 'GENERIC' && s.pairedToolCall?.name === 'send_message') {
+                            const recipientId = unwrapToolArg(s.pairedToolCall.args?.Recipient);
+                            if (UUID_LIKE_RE.test(recipientId)) {
+                              const msgSnippet = unwrapToolArg(s.pairedToolCall.args?.Message).slice(0, 100);
+                              const completedAt =
+                                /Completed At:\s*(\d{4}-\d{2}-\d{2}T[0-9:.]+Z)/i.exec(s.content)?.[1] ??
+                                s.createdAt ??
+                                undefined;
+                              const peerLabel = formatPeerLabel(recipientId);
+                              const linkKey = `gen-sent-${s.seq}`;
+                              if (hasErr) {
+                                links.push(
+                                  <div
+                                    key={linkKey}
+                                    className="inline-flex items-center gap-1.5 flex-wrap px-2 py-1 rounded-md border text-[11px]"
+                                    style={{
+                                      background: 'var(--agy-error-soft)',
+                                      borderColor: 'var(--agy-error)',
+                                      color: 'var(--agy-error)',
+                                    }}
+                                  >
+                                    <span className="font-mono text-[10px] px-1.5 py-0.2 rounded" style={{ background: 'rgba(248, 113, 113, 0.16)', color: 'var(--agy-error)' }}>
+                                      send_message
+                                    </span>
+                                    {byId.has(recipientId) ? (
+                                      <Link
+                                        to={`/sessions/${recipientId}`}
+                                        onClick={() => stampCurrentTimelineStepInHistory(s.stepIndex, s.undone)}
+                                        className="font-medium hover:underline"
+                                        style={{ color: 'var(--agy-error)' }}
+                                      >
+                                        Failed → {peerLabel}
+                                      </Link>
+                                    ) : (
+                                      <span className="font-medium">Failed → {peerLabel}</span>
+                                    )}
+                                  </div>,
+                                );
+                              } else {
+                                links.push(
+                                  <button
+                                    key={linkKey}
+                                    type="button"
+                                    disabled={resolvingLinkKey === linkKey}
+                                    title={`Jump to received message in ${peerLabel}`}
+                                    onClick={() =>
+                                      void resolveAndJumpToPeerMessage(
+                                        linkKey,
+                                        recipientId,
+                                        'received',
+                                        detail.id,
+                                        completedAt,
+                                        msgSnippet,
+                                        { stepIndex: s.stepIndex, undone: s.undone },
+                                      )
+                                    }
+                                    className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md border text-[11px] font-medium hover:opacity-90 cursor-pointer disabled:opacity-60"
+                                    style={{
+                                      background: 'var(--agy-bg)',
+                                      borderColor: 'var(--agy-border)',
+                                      color: 'var(--agy-primary)',
+                                    }}
+                                  >
+                                    <span className="font-mono text-[10px] px-1.5 py-0.2 rounded font-normal" style={{ background: 'var(--agy-elevated)', color: 'var(--agy-fg-muted)' }}>
+                                      send_message
+                                    </span>
+                                    <span className="hover:underline">
+                                      {resolvingLinkKey === linkKey ? 'Locating…' : `→ To ${peerLabel} ↗`}
+                                    </span>
+                                  </button>,
+                                );
+                              }
+                            }
+                          } else if (s.type === 'SYSTEM_MESSAGE') {
+                            const meta = parseSystemMessageMeta(expandedStepFull[s.seq] ?? s.content);
+                            if (meta) {
+                              const senderLabel = formatPeerLabel(meta.sender);
+                              const linkKey = `recv-${s.seq}`;
+                              links.push(
+                                <button
+                                  key={linkKey}
+                                  type="button"
+                                  disabled={resolvingLinkKey === linkKey}
+                                  title={`Jump to sending step in ${senderLabel}`}
+                                  onClick={() =>
+                                    void resolveAndJumpToPeerMessage(
+                                      linkKey,
+                                      meta.sender,
+                                      'sent',
+                                      detail.id,
+                                      meta.timestamp ?? s.createdAt ?? undefined,
+                                      meta.content,
+                                      { stepIndex: s.stepIndex, undone: s.undone },
+                                    )
+                                  }
+                                  className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md border text-[11px] font-medium hover:opacity-90 cursor-pointer disabled:opacity-60"
+                                  style={{
+                                    background: 'var(--agy-bg)',
+                                    borderColor: 'var(--agy-border)',
+                                    color: 'var(--agy-primary)',
+                                  }}
+                                >
+                                  <span className="font-mono text-[10px] px-1.5 py-0.2 rounded font-normal" style={{ background: 'var(--agy-elevated)', color: 'var(--agy-fg-muted)' }}>
+                                    message
+                                  </span>
+                                  <span className="hover:underline">
+                                    {resolvingLinkKey === linkKey ? 'Locating…' : `← From ${senderLabel} ↗`}
+                                  </span>
+                                </button>,
+                              );
+                            }
+                          }
+                        }
+
+                        const controlSlot: 'link-row' | 'thinking-row' | 'header' | 'above-content' | null =
+                          !hasContent
+                            ? null
+                            : links.length > 0
+                              ? 'link-row'
+                              : s.thinking
+                                ? 'thinking-row'
+                                : s.inputTokens === null
+                                  ? 'header'
+                                  : 'above-content';
+
+                        const contentControls = hasContent ? (
+                          <div className="inline-flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setStepRenderMode((prev) => ({
+                                  ...prev,
+                                  [s.seq]: shouldRenderMd ? 'raw' : 'md',
+                                }))
+                              }
+                              title={shouldRenderMd ? 'Show raw text' : 'Render Markdown'}
+                              aria-label={shouldRenderMd ? 'Show raw text' : 'Render Markdown'}
+                              className="px-1.5 py-0.5 rounded text-[10px] font-medium text-[var(--agy-fg-muted)] hover:text-[var(--agy-fg)] transition-colors cursor-pointer"
+                              style={{ background: 'var(--agy-bg)', border: '1px solid var(--agy-border)' }}
+                            >
+                              {shouldRenderMd ? 'Raw' : 'MD'}
+                            </button>
+                            {isTallContent && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setStepExpandedHeight((prev) => {
+                                    const next = new Set(prev);
+                                    if (next.has(s.seq)) next.delete(s.seq);
+                                    else next.add(s.seq);
+                                    return next;
+                                  })
+                                }
+                                title={isHeightExpanded ? 'Limit height' : 'Full height'}
+                                aria-label={isHeightExpanded ? 'Limit height' : 'Full height'}
+                                className="p-1 rounded text-[var(--agy-fg-muted)] hover:text-[var(--agy-fg)] transition-colors cursor-pointer"
+                                style={{ background: 'var(--agy-bg)', border: '1px solid var(--agy-border)' }}
+                              >
+                                {isHeightExpanded ? (
+                                  <Minimize2 className="h-3 w-3" aria-hidden="true" />
+                                ) : (
+                                  <Maximize2 className="h-3 w-3" aria-hidden="true" />
+                                )}
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => void handleCopyStepContent(s.seq, displayContent)}
+                              title={copiedStepSeq === s.seq ? 'Copied' : 'Copy content'}
+                              aria-label={copiedStepSeq === s.seq ? 'Copied' : 'Copy content'}
+                              className="p-1 rounded text-[var(--agy-fg-muted)] hover:text-[var(--agy-fg)] transition-colors cursor-pointer"
+                              style={{ background: 'var(--agy-bg)', border: '1px solid var(--agy-border)' }}
+                            >
+                              {copiedStepSeq === s.seq ? (
+                                <Check className="h-3 w-3" style={{ color: 'var(--agy-success)' }} aria-hidden="true" />
+                              ) : (
+                                <Copy className="h-3 w-3" aria-hidden="true" />
+                              )}
+                            </button>
+                          </div>
+                        ) : null;
 
                         if (compactMode && !isExpandedCompact) {
                           const preview = s.pairedToolCall
@@ -3003,27 +3286,42 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                                   {s.inputTokens !== null ? `in ${formatTokens(s.inputTokens)} · cr ${formatTokens(s.cacheReadTokens)} · out ${formatTokens(s.outputTokens)} · ` : ''}
                                   {formatShortDateTime(s.createdAt)}
                                 </span>
+                                {controlSlot === 'header' && (
+                                  <span
+                                    className="inline-flex items-center border-l pl-2"
+                                    style={{ borderColor: 'color-mix(in srgb, var(--agy-border) 60%, transparent)' }}
+                                  >
+                                    {contentControls}
+                                  </span>
+                                )}
                               </span>
                             </div>
 
                             {s.thinking && (
-                              <details
-                                open={isThinkingOpen}
-                                onToggle={(e) => {
-                                  const nextOpen = (e.currentTarget as HTMLDetailsElement).open;
-                                  setOpenThinkingSeqs((prev) => {
-                                    if (prev.has(s.seq) === nextOpen) return prev;
-                                    const next = new Set(prev);
-                                    if (nextOpen) next.add(s.seq);
-                                    else next.delete(s.seq);
-                                    return next;
-                                  });
-                                }}
-                                className="text-[12px] min-w-0 max-w-full"
-                              >
-                                <summary className="cursor-pointer select-none" style={{ color: 'var(--agy-fg-muted)' }}>
-                                  Thinking trace
-                                </summary>
+                              <div className="text-[12px] min-w-0 max-w-full">
+                                <div className="flex items-center justify-between gap-2">
+                                  <button
+                                    type="button"
+                                    aria-expanded={isThinkingOpen}
+                                    onClick={() =>
+                                      setOpenThinkingSeqs((prev) => {
+                                        const next = new Set(prev);
+                                        if (next.has(s.seq)) next.delete(s.seq);
+                                        else next.add(s.seq);
+                                        return next;
+                                      })
+                                    }
+                                    className="inline-flex items-center gap-1 select-none cursor-pointer hover:opacity-90"
+                                    style={{ color: 'var(--agy-fg-muted)' }}
+                                  >
+                                    <ChevronRight
+                                      className={`w-3.5 h-3.5 shrink-0 transition-transform ${isThinkingOpen ? 'rotate-90' : ''}`}
+                                      aria-hidden="true"
+                                    />
+                                    <span>Thinking trace</span>
+                                  </button>
+                                  {controlSlot === 'thinking-row' && contentControls}
+                                </div>
                                 {isThinkingOpen && (
                                   shouldRenderThinkingMd ? (
                                     <div className="mt-1.5 p-2.5 rounded-lg min-w-0 max-w-full max-h-80 overflow-y-auto overflow-x-auto" style={{ background: 'var(--agy-bg)' }}>
@@ -3035,7 +3333,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                                     </pre>
                                   )
                                 )}
-                              </details>
+                              </div>
                             )}
 
                             {s.toolCalls.length > 0 && (
@@ -3078,214 +3376,12 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                               </div>
                             )}
 
-                            {(() => {
-                              const links: ReactNode[] = [];
-                              if (s.type === 'PLANNER_RESPONSE') {
-                                s.toolCalls.forEach((tc, i) => {
-                                  if (tc.name !== 'send_message') return;
-                                  const recipientId = unwrapToolArg(tc.args?.Recipient);
-                                  if (!UUID_LIKE_RE.test(recipientId)) return;
-                                  const msgSnippet = unwrapToolArg(tc.args?.Message);
-                                  const resMeta = s.pairedResultSteps?.[i];
-                                  const failed = Boolean(resMeta?.isError);
-                                  const peerLabel = formatPeerLabel(recipientId);
-                                  const linkKey = `sent-${s.seq}-${i}`;
-                                  if (failed) {
-                                    links.push(
-                                      <div
-                                        key={linkKey}
-                                        className="inline-flex items-center gap-1.5 flex-wrap px-2 py-1 rounded-md border text-[11px]"
-                                        style={{
-                                          background: 'var(--agy-error-soft)',
-                                          borderColor: 'var(--agy-error)',
-                                          color: 'var(--agy-error)',
-                                        }}
-                                      >
-                                        <span className="font-mono text-[10px] px-1.5 py-0.2 rounded" style={{ background: 'rgba(248, 113, 113, 0.16)', color: 'var(--agy-error)' }}>
-                                          send_message
-                                        </span>
-                                        {byId.has(recipientId) ? (
-                                          <Link
-                                            to={`/sessions/${recipientId}`}
-                                            onClick={() => stampCurrentTimelineStepInHistory(s.stepIndex, s.undone)}
-                                            className="font-medium hover:underline"
-                                            style={{ color: 'var(--agy-error)' }}
-                                          >
-                                            Failed → {peerLabel}
-                                          </Link>
-                                        ) : (
-                                          <span className="font-medium">Failed → {peerLabel}</span>
-                                        )}
-                                      </div>,
-                                    );
-                                  } else {
-                                    links.push(
-                                      <button
-                                        key={linkKey}
-                                        type="button"
-                                        disabled={resolvingLinkKey === linkKey}
-                                        title={`Jump to received message in ${peerLabel}`}
-                                        onClick={() =>
-                                          void resolveAndJumpToPeerMessage(
-                                            linkKey,
-                                            recipientId,
-                                            'received',
-                                            detail.id,
-                                            resMeta?.completedAt ?? s.createdAt ?? undefined,
-                                            msgSnippet,
-                                            { stepIndex: s.stepIndex, undone: s.undone },
-                                          )
-                                        }
-                                        className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md border text-[11px] font-medium hover:opacity-90 cursor-pointer disabled:opacity-60"
-                                        style={{
-                                          background: 'var(--agy-bg)',
-                                          borderColor: 'var(--agy-border)',
-                                          color: 'var(--agy-primary)',
-                                        }}
-                                      >
-                                        <span className="font-mono text-[10px] px-1.5 py-0.2 rounded font-normal" style={{ background: 'var(--agy-elevated)', color: 'var(--agy-fg-muted)' }}>
-                                          send_message
-                                        </span>
-                                        <span className="hover:underline">
-                                          {resolvingLinkKey === linkKey ? 'Locating…' : `→ To ${peerLabel} ↗`}
-                                        </span>
-                                      </button>,
-                                    );
-                                  }
-                                });
-                              } else if (s.type === 'GENERIC' && s.pairedToolCall?.name === 'invoke_subagent') {
-                                const childId = extractSpawnedConvId(expandedStepFull[s.seq] ?? s.content);
-                                if (childId) {
-                                  links.push(
-                                    <Link
-                                      key={`spawn-${s.seq}`}
-                                      to={`/sessions/${childId}`}
-                                      onClick={() => stampCurrentTimelineStepInHistory(s.stepIndex, s.undone)}
-                                      className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md border text-[11px] font-medium hover:underline"
-                                      style={{ background: 'var(--agy-bg)', borderColor: 'var(--agy-border)', color: 'var(--agy-primary)' }}
-                                    >
-                                      <span className="font-mono text-[10px] px-1.5 py-0.2 rounded font-normal" style={{ background: 'var(--agy-elevated)', color: 'var(--agy-fg-muted)' }}>
-                                        invoke_subagent
-                                      </span>
-                                      <span>Spawned {formatPeerLabel(childId)} ↗</span>
-                                    </Link>,
-                                  );
-                                }
-                              } else if (s.type === 'GENERIC' && s.pairedToolCall?.name === 'send_message') {
-                                const recipientId = unwrapToolArg(s.pairedToolCall.args?.Recipient);
-                                if (UUID_LIKE_RE.test(recipientId)) {
-                                  const msgSnippet = unwrapToolArg(s.pairedToolCall.args?.Message).slice(0, 100);
-                                  const completedAt =
-                                    /Completed At:\s*(\d{4}-\d{2}-\d{2}T[0-9:.]+Z)/i.exec(s.content)?.[1] ??
-                                    s.createdAt ??
-                                    undefined;
-                                  const peerLabel = formatPeerLabel(recipientId);
-                                  const linkKey = `gen-sent-${s.seq}`;
-                                  if (hasErr) {
-                                    links.push(
-                                      <div
-                                        key={linkKey}
-                                        className="inline-flex items-center gap-1.5 flex-wrap px-2 py-1 rounded-md border text-[11px]"
-                                        style={{
-                                          background: 'var(--agy-error-soft)',
-                                          borderColor: 'var(--agy-error)',
-                                          color: 'var(--agy-error)',
-                                        }}
-                                      >
-                                        <span className="font-mono text-[10px] px-1.5 py-0.2 rounded" style={{ background: 'rgba(248, 113, 113, 0.16)', color: 'var(--agy-error)' }}>
-                                          send_message
-                                        </span>
-                                        {byId.has(recipientId) ? (
-                                          <Link
-                                            to={`/sessions/${recipientId}`}
-                                            onClick={() => stampCurrentTimelineStepInHistory(s.stepIndex, s.undone)}
-                                            className="font-medium hover:underline"
-                                            style={{ color: 'var(--agy-error)' }}
-                                          >
-                                            Failed → {peerLabel}
-                                          </Link>
-                                        ) : (
-                                          <span className="font-medium">Failed → {peerLabel}</span>
-                                        )}
-                                      </div>,
-                                    );
-                                  } else {
-                                    links.push(
-                                      <button
-                                        key={linkKey}
-                                        type="button"
-                                        disabled={resolvingLinkKey === linkKey}
-                                        title={`Jump to received message in ${peerLabel}`}
-                                        onClick={() =>
-                                          void resolveAndJumpToPeerMessage(
-                                            linkKey,
-                                            recipientId,
-                                            'received',
-                                            detail.id,
-                                            completedAt,
-                                            msgSnippet,
-                                            { stepIndex: s.stepIndex, undone: s.undone },
-                                          )
-                                        }
-                                        className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md border text-[11px] font-medium hover:opacity-90 cursor-pointer disabled:opacity-60"
-                                        style={{
-                                          background: 'var(--agy-bg)',
-                                          borderColor: 'var(--agy-border)',
-                                          color: 'var(--agy-primary)',
-                                        }}
-                                      >
-                                        <span className="font-mono text-[10px] px-1.5 py-0.2 rounded font-normal" style={{ background: 'var(--agy-elevated)', color: 'var(--agy-fg-muted)' }}>
-                                          send_message
-                                        </span>
-                                        <span className="hover:underline">
-                                          {resolvingLinkKey === linkKey ? 'Locating…' : `→ To ${peerLabel} ↗`}
-                                        </span>
-                                      </button>,
-                                    );
-                                  }
-                                }
-                              } else if (s.type === 'SYSTEM_MESSAGE') {
-                                const meta = parseSystemMessageMeta(expandedStepFull[s.seq] ?? s.content);
-                                if (meta) {
-                                  const senderLabel = formatPeerLabel(meta.sender);
-                                  const linkKey = `recv-${s.seq}`;
-                                  links.push(
-                                    <button
-                                      key={linkKey}
-                                      type="button"
-                                      disabled={resolvingLinkKey === linkKey}
-                                      title={`Jump to sending step in ${senderLabel}`}
-                                      onClick={() =>
-                                        void resolveAndJumpToPeerMessage(
-                                          linkKey,
-                                          meta.sender,
-                                          'sent',
-                                          detail.id,
-                                          meta.timestamp ?? s.createdAt ?? undefined,
-                                          meta.content,
-                                          { stepIndex: s.stepIndex, undone: s.undone },
-                                        )
-                                      }
-                                      className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md border text-[11px] font-medium hover:opacity-90 cursor-pointer disabled:opacity-60"
-                                      style={{
-                                        background: 'var(--agy-bg)',
-                                        borderColor: 'var(--agy-border)',
-                                        color: 'var(--agy-primary)',
-                                      }}
-                                    >
-                                      <span className="font-mono text-[10px] px-1.5 py-0.2 rounded font-normal" style={{ background: 'var(--agy-elevated)', color: 'var(--agy-fg-muted)' }}>
-                                        message
-                                      </span>
-                                      <span className="hover:underline">
-                                        {resolvingLinkKey === linkKey ? 'Locating…' : `← From ${senderLabel} ↗`}
-                                      </span>
-                                    </button>,
-                                  );
-                                }
-                              }
-                              if (links.length === 0) return null;
-                              return <div className="flex flex-wrap gap-1.5 min-w-0 max-w-full">{links}</div>;
-                            })()}
+                            {links.length > 0 && (
+                              <div className="flex flex-wrap items-center justify-between gap-2 min-w-0 max-w-full">
+                                <div className="flex flex-wrap gap-1.5 min-w-0">{links}</div>
+                                {controlSlot === 'link-row' && contentControls}
+                              </div>
+                            )}
 
                             {s.error && (
                               <div className="p-2 rounded-lg text-[12px] font-mono min-w-0 max-w-full overflow-x-auto whitespace-pre-wrap [overflow-wrap:anywhere]" style={{ background: 'var(--agy-error-soft)', color: 'var(--agy-error)' }}>
@@ -3294,98 +3390,37 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                             )}
 
                             {hasContent && (
-                              shouldRenderMd ? (
-                                <div
-                                  className={`p-2.5 rounded-lg min-w-0 max-w-full overflow-x-auto ${isHeightExpanded ? '' : 'max-h-80 overflow-y-auto'}`}
-                                  style={{ background: 'var(--agy-bg)' }}
-                                >
-                                  <MarkdownView content={prepareMarkdownContent(displayContent, s.type)} compact />
-                                </div>
-                              ) : (
-                                <pre
-                                  className={`p-2.5 rounded-lg text-[12px] min-w-0 max-w-full overflow-x-auto whitespace-pre-wrap [overflow-wrap:anywhere] ${isHeightExpanded ? '' : 'max-h-80 overflow-y-auto'}`}
-                                  style={{ background: 'var(--agy-bg)', color: 'var(--agy-fg-2)' }}
-                                >
-                                  {displayContent}
-                                </pre>
-                              )
-                            )}
-
-                            {(hasContent || isTruncatedContent) && (
-                              <div className="flex items-center justify-between gap-2 flex-wrap text-[11px]">
-                                <div>
-                                  {isTruncatedContent && (
-                                    <button
-                                      type="button"
-                                      onClick={() => loadFullStep(s.stepIndex, s.seq)}
-                                      className="cursor-pointer hover:underline"
-                                      style={{ color: 'var(--agy-primary)' }}
-                                    >
-                                      Load full untruncated content
-                                    </button>
-                                  )}
-                                </div>
-                                {hasContent && (
-                                  <div className="flex items-center gap-1.5 ml-auto">
-                                    <button
-                                      type="button"
-                                      onClick={() =>
-                                        setStepRenderMode((prev) => ({
-                                          ...prev,
-                                          [s.seq]: shouldRenderMd ? 'raw' : 'md',
-                                        }))
-                                      }
-                                      title={shouldRenderMd ? 'Switch to raw text' : 'Render as Markdown'}
-                                      className="px-1.5 py-0.5 rounded border cursor-pointer"
-                                      style={{
-                                        background: 'var(--agy-bg)',
-                                        borderColor: 'var(--agy-border)',
-                                        color: 'var(--agy-fg-muted)',
-                                      }}
-                                    >
-                                      {shouldRenderMd ? 'Raw' : 'MD'}
-                                    </button>
-                                    {isTallContent && (
-                                      <button
-                                        type="button"
-                                        onClick={() =>
-                                          setStepExpandedHeight((prev) => {
-                                            const next = new Set(prev);
-                                            if (next.has(s.seq)) next.delete(s.seq);
-                                            else next.add(s.seq);
-                                            return next;
-                                          })
-                                        }
-                                        className="px-1.5 py-0.5 rounded border cursor-pointer"
-                                        style={{
-                                          background: 'var(--agy-bg)',
-                                          borderColor: 'var(--agy-border)',
-                                          color: 'var(--agy-fg-muted)',
-                                        }}
-                                      >
-                                        {isHeightExpanded ? 'Limit height' : 'Full height'}
-                                      </button>
-                                    )}
-                                    <button
-                                      type="button"
-                                      onClick={() => void handleCopyStepContent(s.seq, displayContent)}
-                                      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border cursor-pointer"
-                                      style={{
-                                        background: 'var(--agy-bg)',
-                                        borderColor: 'var(--agy-border)',
-                                        color: 'var(--agy-fg-muted)',
-                                      }}
-                                    >
-                                      {copiedStepSeq === s.seq ? (
-                                        <Check className="w-3 h-3" style={{ color: 'var(--agy-success)' }} />
-                                      ) : (
-                                        <Copy className="w-3 h-3" />
-                                      )}
-                                      <span>{copiedStepSeq === s.seq ? 'Copied' : 'Copy'}</span>
-                                    </button>
+                              <div className="min-w-0 max-w-full">
+                                {controlSlot === 'above-content' && (
+                                  <div className="flex justify-end mb-1">{contentControls}</div>
+                                )}
+                                {shouldRenderMd ? (
+                                  <div
+                                    className={`p-2.5 rounded-lg min-w-0 max-w-full overflow-x-auto ${heightCapClass}`}
+                                    style={{ background: 'var(--agy-bg)' }}
+                                  >
+                                    <MarkdownView content={prepareMarkdownContent(displayContent, s.type)} compact />
                                   </div>
+                                ) : (
+                                  <pre
+                                    className={`p-2.5 rounded-lg text-[12px] min-w-0 max-w-full overflow-x-auto whitespace-pre-wrap [overflow-wrap:anywhere] ${heightCapClass}`}
+                                    style={{ background: 'var(--agy-bg)', color: 'var(--agy-fg-2)' }}
+                                  >
+                                    {displayContent}
+                                  </pre>
                                 )}
                               </div>
+                            )}
+
+                            {isTruncatedContent && (
+                              <button
+                                type="button"
+                                onClick={() => loadFullStep(s.stepIndex, s.seq)}
+                                className="text-[11px] cursor-pointer hover:underline"
+                                style={{ color: 'var(--agy-primary)' }}
+                              >
+                                Load full untruncated content
+                              </button>
                             )}
                           </div>
                         </div>
