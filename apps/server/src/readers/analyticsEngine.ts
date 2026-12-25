@@ -365,6 +365,7 @@ export function compute5hVelocityAndRollOff(
   const clusterMs = 5 * 60_000;
 
   let tokens15m = 0;
+  let totalTokens15m = 0;
   let usd15m = 0;
   let next1hTokens = 0;
   let next1hUsd = 0;
@@ -377,6 +378,10 @@ export function compute5hVelocityAndRollOff(
     for (const entry of stats.turnLedger) {
       if (entry.tsMs < win5Start || entry.tsMs > nowMs) continue;
       const nco = entry.inputTokens + entry.outputTokens;
+      const tot = entry.inputTokens + entry.cacheReadTokens + entry.outputTokens;
+      if (entry.tsMs >= win15Start && tot > 0) {
+        totalTokens15m += tot;
+      }
       if (nco <= 0) continue;
       const usd = estimateTokenCostUsd(entry.model, entry.inputTokens, entry.cacheReadTokens, entry.outputTokens);
 
@@ -409,6 +414,7 @@ export function compute5hVelocityAndRollOff(
   if (entries.length === 0) {
     return {
       burnVelocity15mPerMin: 0,
+      burnVelocity15mTotalPerMin: Math.round(totalTokens15m / 15),
       burnVelocity15mUsdPerHr: 0,
       next1hTokens: 0,
       next1hUsd: 0,
@@ -459,6 +465,7 @@ export function compute5hVelocityAndRollOff(
 
   return {
     burnVelocity15mPerMin: Math.round(tokens15m / 15),
+    burnVelocity15mTotalPerMin: Math.round(totalTokens15m / 15),
     burnVelocity15mUsdPerHr: usd15m * 4,
     next1hTokens,
     next1hUsd,

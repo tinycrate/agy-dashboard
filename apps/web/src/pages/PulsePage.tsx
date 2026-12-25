@@ -205,15 +205,16 @@ export function PulsePage({ streamVersion }: PulsePageProps) {
           </div>
           <div className="flex items-baseline gap-2 flex-wrap">
             <span className="text-[24px] font-semibold tabular-nums leading-tight">{data.counts.runningConversations}</span>
-            {data.counts.runningConversations > 0 && data.velocity5h.burnVelocity15mPerMin > 0 && (
-              <span
-                className="text-[12.5px] font-medium tabular-nums"
-                style={{ color: 'var(--agy-fg-muted)' }}
-                title={`15m rolling pace: ${formatTokens(data.velocity5h.burnVelocity15mPerMin)} non-cached+out/min · Est. ${formatUsd(data.velocity5h.burnVelocity15mUsdPerHr)}/hr`}
-              >
-                {formatTokens(data.velocity5h.burnVelocity15mPerMin)}/m
-              </span>
-            )}
+            {data.counts.runningConversations > 0 &&
+              (data.velocity5h.burnVelocity15mPerMin > 0 || data.velocity5h.burnVelocity15mTotalPerMin > 0) && (
+                <span
+                  className="text-[11px] font-semibold px-1.5 py-0.5 rounded tabular-nums"
+                  style={{ background: 'var(--agy-elevated)', color: 'var(--agy-fg-2)' }}
+                  title={`15m rolling pace: ${formatTokens(data.velocity5h.burnVelocity15mPerMin)} non-cached+out/min · ${formatTokens(data.velocity5h.burnVelocity15mTotalPerMin)} total/min · Est. ${formatUsd(data.velocity5h.burnVelocity15mUsdPerHr)}/hr`}
+                >
+                  {formatTokens(data.velocity5h.burnVelocity15mPerMin)}/m · {formatTokens(data.velocity5h.burnVelocity15mTotalPerMin)}/m total
+                </span>
+              )}
           </div>
           <div className="text-[11.5px] mt-1 tabular-nums" style={{ color: 'var(--agy-fg-faint)' }}>
             {data.counts.mainConversations} chats · {data.counts.subagents} subagents ({rangeLabel})
@@ -245,8 +246,8 @@ export function PulsePage({ streamVersion }: PulsePageProps) {
                 </span>
                 {cacheMultiplier && (
                   <span
-                    className="text-[12.5px] font-medium tabular-nums"
-                    style={{ color: 'var(--agy-fg-muted)' }}
+                    className="text-[11px] font-semibold px-1.5 py-0.5 rounded tabular-nums"
+                    style={{ background: 'var(--agy-elevated)', color: 'var(--agy-fg-2)' }}
                   >
                     {cacheMultiplier}
                   </span>
@@ -285,9 +286,11 @@ export function PulsePage({ streamVersion }: PulsePageProps) {
               <span className="text-[24px] font-semibold tabular-nums leading-tight">
                 {formatTokens(wr.nonCachedAndOutput)}
               </span>
-              <span className="text-[12.5px] font-medium tabular-nums" style={{ color: 'var(--agy-fg-muted)' }}>
-                {formatUsd(wr.estimatedUsd)}
-              </span>
+              {wr.totalTokens > 0 && (
+                <span className="text-[13px] font-medium tabular-nums" style={{ color: 'var(--agy-fg-faint)' }}>
+                  / {formatTokens(wr.totalTokens)}
+                </span>
+              )}
             </TokenBreakdownTooltip>
           </div>
           <div className="text-[11.5px] mt-1 tabular-nums" style={{ color: 'var(--agy-fg-faint)' }}>
