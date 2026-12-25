@@ -313,10 +313,10 @@ dialog.lightbox-dialog {
   padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
 }
 
-/* Long transcript performance hint */
+/* Long transcript performance hint (applied strictly below the fold: idx >= 8) */
 .step-item-cv {
   content-visibility: auto;
-  contain-intrinsic-size: auto 96px;
+  contain-intrinsic-size: auto none auto 110px;
 }
 
 /* State-aware sticky inspector header (Modern Web Guidance) */

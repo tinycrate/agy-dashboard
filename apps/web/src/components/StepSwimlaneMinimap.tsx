@@ -10,6 +10,7 @@ interface StepSwimlaneMinimapProps {
   childrenList: ConversationSummary[];
   onJumpToStep: (stepIndex: number) => void;
   activeStepIndex?: number | null;
+  loadedStepRange?: { min: number; max: number } | null;
 }
 
 export function StepSwimlaneMinimap({
@@ -17,6 +18,7 @@ export function StepSwimlaneMinimap({
   childrenList,
   onJumpToStep,
   activeStepIndex = null,
+  loadedStepRange = null,
 }: StepSwimlaneMinimapProps) {
   useModelCatalog();
   const [widthMode, setWidthMode] = useState<'steps' | 'duration'>('steps');
@@ -51,9 +53,28 @@ export function StepSwimlaneMinimap({
     });
   }, [minimap, widthMode]);
 
+  const bracket = useMemo(() => {
+    if (!loadedStepRange || segments.length === 0) return null;
+    let minLeft = Infinity;
+    let maxRight = -Infinity;
+    for (const seg of segments) {
+      const idx = seg.item.stepIndex;
+      if (idx >= loadedStepRange.min && idx <= loadedStepRange.max) {
+        if (seg.left < minLeft) minLeft = seg.left;
+        const right = seg.left + seg.width;
+        if (right > maxRight) maxRight = right;
+      }
+    }
+    if (!Number.isFinite(minLeft) || !Number.isFinite(maxRight)) return null;
+    const left = Math.max(0, Math.min(100, minLeft));
+    const width = Math.max(0.8, Math.min(100 - left, maxRight - left));
+    return { left, width };
+  }, [loadedStepRange, segments]);
+
   if (minimap.length === 0) return null;
 
   const hasSubcalls = subcallByStep.size > 0;
+  const trackRows = hasSubcalls ? 4 : 3;
 
   return (
     <div className="p-3 rounded-xl border space-y-2" style={{ background: 'var(--agy-card)' }}>
@@ -109,11 +130,10 @@ export function StepSwimlaneMinimap({
         </div>
       </div>
 
-      {!collapsed && <div className="space-y-1">
+      {!collapsed && <div className="grid grid-cols-[3.5rem_1fr] gap-x-2 gap-y-1 relative">
         {/* Track 1: Input / System / Checkpoint */}
-        <div className="flex items-center gap-2">
-          <span className="w-14 text-[10px] font-mono shrink-0" style={{ color: 'var(--agy-fg-faint)' }}>Input</span>
-          <div className="flex-1 h-3 relative rounded overflow-hidden" style={{ background: 'var(--agy-bg)' }}>
+        <span className="col-start-1 row-start-1 text-[10px] font-mono self-center" style={{ color: 'var(--agy-fg-faint)' }}>Input</span>
+        <div className="col-start-2 row-start-1 h-3 relative rounded overflow-hidden" style={{ background: 'var(--agy-bg)' }}>
             {segments.map(({ item, left, width }) => {
               if (item.type !== 'USER_INPUT' && item.type !== 'SYSTEM_MESSAGE' && item.type !== 'CHECKPOINT' && !item.isHandoff) {
                 return null;
@@ -143,13 +163,11 @@ export function StepSwimlaneMinimap({
                 />
               );
             })}
-          </div>
         </div>
 
         {/* Track 2: Model responses (colored by which model ran) */}
-        <div className="flex items-center gap-2">
-          <span className="w-14 text-[10px] font-mono shrink-0" style={{ color: 'var(--agy-fg-faint)' }}>Model</span>
-          <div className="flex-1 h-3 relative rounded overflow-hidden" style={{ background: 'var(--agy-bg)' }}>
+        <span className="col-start-1 row-start-2 text-[10px] font-mono self-center" style={{ color: 'var(--agy-fg-faint)' }}>Model</span>
+        <div className="col-start-2 row-start-2 h-3 relative rounded overflow-hidden" style={{ background: 'var(--agy-bg)' }}>
             {segments.map(({ item, left, width }) => {
               if (item.type !== 'PLANNER_RESPONSE') return null;
               const color = getModelInfo(item.model).color;
@@ -172,13 +190,11 @@ export function StepSwimlaneMinimap({
                 />
               );
             })}
-          </div>
         </div>
 
         {/* Track 3: Tools / Errors */}
-        <div className="flex items-center gap-2">
-          <span className="w-14 text-[10px] font-mono shrink-0" style={{ color: 'var(--agy-fg-faint)' }}>Tools</span>
-          <div className="flex-1 h-3 relative rounded overflow-hidden" style={{ background: 'var(--agy-bg)' }}>
+        <span className="col-start-1 row-start-3 text-[10px] font-mono self-center" style={{ color: 'var(--agy-fg-faint)' }}>Tools</span>
+        <div className="col-start-2 row-start-3 h-3 relative rounded overflow-hidden" style={{ background: 'var(--agy-bg)' }}>
             {segments.map(({ item, left, width }) => {
               if (item.type !== 'GENERIC' && !item.isError) return null;
               const bg = item.isError
@@ -205,14 +221,13 @@ export function StepSwimlaneMinimap({
                 />
               );
             })}
-          </div>
         </div>
 
         {/* Optional Track 4: Subcalls */}
         {hasSubcalls && (
-          <div className="flex items-center gap-2">
-            <span className="w-14 text-[10px] font-mono shrink-0" style={{ color: 'var(--agy-fg-faint)' }}>Subcalls</span>
-            <div className="flex-1 h-3 relative rounded overflow-hidden" style={{ background: 'var(--agy-bg)' }}>
+          <>
+            <span className="col-start-1 row-start-4 text-[10px] font-mono self-center" style={{ color: 'var(--agy-fg-faint)' }}>Subcalls</span>
+            <div className="col-start-2 row-start-4 h-3 relative rounded overflow-hidden" style={{ background: 'var(--agy-bg)' }}>
               {segments.map(({ item, left, width }) => {
                 const kids = subcallByStep.get(item.stepIndex);
                 if (!kids) return null;
@@ -235,6 +250,25 @@ export function StepSwimlaneMinimap({
                 );
               })}
             </div>
+          </>
+        )}
+
+        {/* Loaded sliding-window viewport bracket overlay */}
+        {bracket && (
+          <div
+            aria-hidden="true"
+            className="col-start-2 row-start-1 pointer-events-none relative"
+            style={{ gridRowEnd: trackRows + 1 }}
+          >
+            <div
+              className="absolute -inset-y-0.5 rounded-sm"
+              style={{
+                left: `${bracket.left}%`,
+                width: `${bracket.width}%`,
+                background: 'rgba(138, 180, 248, 0.14)',
+                border: '1px solid rgba(138, 180, 248, 0.45)',
+              }}
+            />
           </div>
         )}
       </div>}

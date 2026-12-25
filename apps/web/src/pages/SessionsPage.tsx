@@ -3,6 +3,7 @@ import type {
   BrainArtifact,
   ConversationDetail,
   ConversationSummary,
+  StepItem,
   StepMinimapItem,
   StepsResponse,
   TaskLogContentResponse,
@@ -14,6 +15,7 @@ import {
   ArrowLeft,
   ChevronDown,
   ChevronRight,
+  ChevronUp,
   FileCode2,
   FileText,
   FolderGit2,
@@ -23,7 +25,7 @@ import {
   Network,
   Terminal,
 } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { CacheHitPopover } from '../components/CacheHitPopover';
 import { ContextGauge } from '../components/ContextGauge';
@@ -54,7 +56,34 @@ type TimelineOrder = 'desc' | 'asc';
 
 const TIMELINE_ORDER_KEY = 'agy-timeline-order';
 const TIMELINE_COMPACT_KEY = 'agy-timeline-compact';
-const STEP_PAGE_LIMIT = 80;
+const STEP_CHUNK_SIZE = 60;
+const STEP_MAX_WINDOW = 240;
+
+interface TimelineWindow {
+  steps: StepItem[];
+  startOffset: number;
+  totalSteps: number;
+  order: TimelineOrder;
+  queryKey: string;
+}
+
+interface JumpRequest {
+  offset: number;
+  targetStep: number | null;
+  seq: number;
+  scrollEdge?: 'top' | 'bottom';
+}
+
+function dedupeByStepIndex(items: StepItem[]): StepItem[] {
+  const seen = new Set<number>();
+  const out: StepItem[] = [];
+  for (const s of items) {
+    if (seen.has(s.stepIndex)) continue;
+    seen.add(s.stepIndex);
+    out.push(s);
+  }
+  return out;
+}
 
 function readSavedOrder(): TimelineOrder {
   try {
@@ -140,15 +169,19 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
       : 'overview',
   );
 
-  // Lazy inspector states (Timeline pagination, errorsOnly, search, order, compact, minimap)
-  const [stepsData, setStepsData] = useState<StepsResponse | null>(null);
+  // Lazy inspector states (Sliding-window Timeline, errorsOnly, search, order, compact, minimap)
+  const [timelineWindow, setTimelineWindow] = useState<TimelineWindow | null>(null);
+  const [loadingInitial, setLoadingInitial] = useState(false);
+  const [loadingAbove, setLoadingAbove] = useState(false);
+  const [loadingBelow, setLoadingBelow] = useState(false);
+  const [pendingNewSteps, setPendingNewSteps] = useState(0);
+  const [jumpRequest, setJumpRequest] = useState<JumpRequest | null>(null);
   const [minimap, setMinimap] = useState<StepMinimapItem[]>([]);
   const [stepTypeFilter, setStepTypeFilter] = useState('');
   const [errorsOnly, setErrorsOnly] = useState(() => searchParams.get('errorsOnly') === '1' || searchParams.get('errorsOnly') === 'true');
   const [stepSearch, setStepSearch] = useState('');
   const [debouncedStepSearch, setDebouncedStepSearch] = useState('');
   const [stepOrder, setStepOrder] = useState<TimelineOrder>(readSavedOrder);
-  const [stepOffset, setStepOffset] = useState<number | undefined>(undefined);
   const [compactMode, setCompactMode] = useState<boolean>(readSavedCompact);
   const [expandedCompactSteps, setExpandedCompactSteps] = useState<Set<number>>(() => new Set());
   const [highlightedStep, setHighlightedStep] = useState<number | null>(() => {
@@ -158,6 +191,9 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
   const [jumpFlash, setJumpFlash] = useState<{ stepIndex: number; seq: number } | null>(null);
   const [expandedStepFull, setExpandedStepFull] = useState<Record<number, string>>({});
   const [actionError, setActionError] = useState<string | null>(null);
+  const [isDesktopViewport, setIsDesktopViewport] = useState(
+    () => (typeof window !== 'undefined' ? window.innerWidth >= 768 : true),
+  );
 
   const [tasks, setTasks] = useState<TaskLogSummary[] | null>(null);
   const [selectedTask, setSelectedTask] = useState<TaskLogContentResponse | null>(null);
@@ -172,8 +208,36 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
   const lastLiveTabFetchRef = useRef<{ key: string; stepCount: number; streamVersion: number } | null>(null);
   const rightPaneRef = useRef<HTMLDivElement>(null);
   const pinnedHeaderRef = useRef<HTMLDivElement>(null);
+  const bottomSentinelRef = useRef<HTMLDivElement>(null);
   const scrollTokenRef = useRef(0);
   const flashTimerRef = useRef<number | null>(null);
+  const scrollAnchorRef = useRef<{ stepIndex: number; topBefore: number } | null>(null);
+  const autoLoadUnlockAtRef = useRef<number>(0);
+  const fetchGenRef = useRef<number>(0);
+  const jumpSeqRef = useRef<number>(0);
+  const minimapRef = useRef<StepMinimapItem[]>([]);
+  const timelineWindowRef = useRef<TimelineWindow | null>(null);
+  const loadingAboveRef = useRef(false);
+  const loadingBelowRef = useRef(false);
+  const loadingInitialRef = useRef(false);
+  const pendingEdgeScrollRef = useRef<'top' | 'bottom' | null>(null);
+
+  minimapRef.current = minimap;
+  timelineWindowRef.current = timelineWindow;
+  loadingAboveRef.current = loadingAbove;
+  loadingBelowRef.current = loadingBelow;
+  loadingInitialRef.current = loadingInitial;
+
+  const queryKey = `${selectedId ?? ''}|${stepOrder}|${stepTypeFilter}|${errorsOnly ? '1' : '0'}|${debouncedStepSearch.trim()}`;
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(min-width: 768px)');
+    const onChange = () => setIsDesktopViewport(mq.matches);
+    onChange();
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
 
   useEffect(() => {
     const timer = window.setTimeout(() => setDebouncedStepSearch(stepSearch), 200);
@@ -202,13 +266,86 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
     };
   }, []);
 
-  const scrollAndFlashStep = async (stepIndex: number) => {
+  const getTimelineScroller = useCallback((): HTMLElement | null => {
+    const el = rightPaneRef.current;
+    if (el && el.scrollHeight > el.clientHeight && getComputedStyle(el).overflowY === 'auto') {
+      return el;
+    }
+    return null;
+  }, []);
+
+  const captureVisibleAnchor = useCallback(
+    (steps: StepItem[], preferBottom = false): { stepIndex: number; topBefore: number } | null => {
+      if (steps.length === 0) return null;
+      const scroller = getTimelineScroller();
+      const scrollerTop = scroller ? scroller.getBoundingClientRect().top : 0;
+      const viewTop = scrollerTop + stickyPadPx;
+      const viewBottom = scroller ? scroller.getBoundingClientRect().bottom : window.innerHeight;
+      const midY = (viewTop + viewBottom) / 2;
+
+      if (preferBottom) {
+        for (let i = steps.length - 1; i >= 0; i--) {
+          const s = steps[i]!;
+          const el = document.getElementById(`step-${s.stepIndex}`);
+          if (!el) continue;
+          const r = el.getBoundingClientRect();
+          if (r.top <= viewBottom && r.bottom >= midY) {
+            return { stepIndex: s.stepIndex, topBefore: r.top };
+          }
+        }
+        // Fallback: last visible step near bottom
+        for (let i = steps.length - 1; i >= 0; i--) {
+          const s = steps[i]!;
+          const el = document.getElementById(`step-${s.stepIndex}`);
+          if (!el) continue;
+          const r = el.getBoundingClientRect();
+          if (r.bottom >= viewTop && r.top <= viewBottom) {
+            return { stepIndex: s.stepIndex, topBefore: r.top };
+          }
+        }
+      } else {
+        for (let i = 0; i < steps.length; i++) {
+          const s = steps[i]!;
+          const el = document.getElementById(`step-${s.stepIndex}`);
+          if (!el) continue;
+          const r = el.getBoundingClientRect();
+          if (r.bottom > viewTop && r.top <= viewBottom) {
+            return { stepIndex: s.stepIndex, topBefore: r.top };
+          }
+        }
+      }
+
+      const fallbackStep = preferBottom ? steps[steps.length - 1] : steps[0];
+      if (!fallbackStep) return null;
+      const fbEl = document.getElementById(`step-${fallbackStep.stepIndex}`);
+      return fbEl ? { stepIndex: fallbackStep.stepIndex, topBefore: fbEl.getBoundingClientRect().top } : null;
+    },
+    [getTimelineScroller, stickyPadPx],
+  );
+
+  // Restore scroll anchor synchronously before paint whenever timelineWindow changes via prepend/trim
+  useLayoutEffect(() => {
+    const anchor = scrollAnchorRef.current;
+    if (!anchor) return;
+    scrollAnchorRef.current = null;
+    const el = document.getElementById(`step-${anchor.stepIndex}`);
+    if (!el) return;
+    const delta = el.getBoundingClientRect().top - anchor.topBefore;
+    if (Math.abs(delta) > 0.5) {
+      const scroller = getTimelineScroller();
+      if (scroller) {
+        scroller.scrollTop += delta;
+      } else {
+        window.scrollBy(0, delta);
+      }
+    }
+  }, [timelineWindow, getTimelineScroller]);
+
+  const scrollAndFlashStep = useCallback(async (stepIndex: number) => {
     const el = document.getElementById(`step-${stepIndex}`);
     if (!el) return;
     const token = ++scrollTokenRef.current;
-    const scrollerEl = rightPaneRef.current;
-    const isDesktopScroll = scrollerEl && scrollerEl.scrollHeight > scrollerEl.clientHeight && getComputedStyle(scrollerEl).overflowY === 'auto';
-    const scroller: HTMLElement | Window = isDesktopScroll ? scrollerEl : window;
+    const scroller: HTMLElement | Window = getTimelineScroller() ?? window;
 
     setHighlightedStep(stepIndex);
     setJumpFlash(null);
@@ -221,7 +358,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
     flashTimerRef.current = window.setTimeout(() => {
       setJumpFlash((cur) => (cur?.seq === token ? null : cur));
     }, 1800);
-  };
+  }, [getTimelineScroller]);
 
   useEffect(() => {
     let active = true;
@@ -283,11 +420,18 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
     prevLinkKeyRef.current = linkKey;
 
     if (convChanged) {
-      setStepsData(null);
+      fetchGenRef.current += 1;
+      scrollAnchorRef.current = null;
+      pendingEdgeScrollRef.current = null;
+      setTimelineWindow(null);
+      setLoadingInitial(false);
+      setLoadingAbove(false);
+      setLoadingBelow(false);
+      setPendingNewSteps(0);
+      setJumpRequest(null);
       setMinimap([]);
       setExpandedStepFull({});
       setExpandedCompactSteps(new Set());
-      setStepOffset(undefined);
       setTasks(null);
       setSelectedTask(null);
       setMessages(null);
@@ -299,6 +443,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
       setDebouncedStepSearch('');
       lastAutoOffsetStepRef.current = null;
       lastLiveTabFetchRef.current = null;
+      autoLoadUnlockAtRef.current = Date.now() + 350;
     }
 
     const paramTab = searchParams.get('tab') as InspectorTab | null;
@@ -313,12 +458,37 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
       setHighlightedStep(stepNum);
       pendingScrollStepRef.current = stepNum;
       lastAutoOffsetStepRef.current = null;
+      if (!convChanged && stepNum !== null) {
+        const curWin = timelineWindowRef.current;
+        const alreadyMounted =
+          curWin &&
+          curWin.queryKey === `${selectedId ?? ''}|${stepOrder}|${stepTypeFilter}|${errorsOnly ? '1' : '0'}|${debouncedStepSearch.trim()}` &&
+          curWin.steps.some((s) => s.stepIndex === stepNum);
+        if (alreadyMounted) {
+          pendingScrollStepRef.current = null;
+          window.requestAnimationFrame(() => {
+            void scrollAndFlashStep(stepNum);
+          });
+        } else if (minimapRef.current.length > 0) {
+          const idxAsc = minimapRef.current.findIndex((m) => m.stepIndex === stepNum);
+          if (idxAsc >= 0) {
+            const posInOrder = stepOrder === 'desc' ? minimapRef.current.length - 1 - idxAsc : idxAsc;
+            const centeredOffset = Math.max(0, posInOrder - 20);
+            autoLoadUnlockAtRef.current = Date.now() + 600;
+            setStepTypeFilter('');
+            setStepSearch('');
+            setDebouncedStepSearch('');
+            setErrorsOnly(false);
+            setJumpRequest({ offset: centeredOffset, targetStep: stepNum, seq: ++jumpSeqRef.current });
+          }
+        }
+      }
     }
     const hasErrorsParam = searchParams.has('errorsOnly');
     if (convChanged || hasErrorsParam) {
       setErrorsOnly(searchParams.get('errorsOnly') === '1' || searchParams.get('errorsOnly') === 'true');
     }
-  }, [selectedId, searchParamsStr, searchParams]);
+  }, [selectedId, searchParamsStr, searchParams, stepOrder, stepTypeFilter, errorsOnly, debouncedStepSearch, scrollAndFlashStep]);
 
   // Live SSE trigger for active tab when session is RUNNING or stepCount changed
   const [liveRefreshTick, setLiveRefreshTick] = useState(0);
@@ -336,62 +506,327 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
     }
   }, [selectedId, detail?.status, detail?.stepCount, tab, streamVersion]);
 
-  // Lazy load active tab (keeps previous steps visible while toggling sort/filters to eliminate flicker)
+  // Initial / filter / sort / jump Timeline load (explicit offset & limit, keeps prior window visible to avoid flicker)
   useEffect(() => {
-    if (!selectedId) return;
+    if (!selectedId || tab !== 'timeline') return;
     const ctrl = new AbortController();
-    if (tab === 'timeline') {
-      const params = new URLSearchParams({
-        limit: String(STEP_PAGE_LIMIT),
-        order: stepOrder,
-        includeMinimap: minimap.length === 0 || liveRefreshTick > 0 ? 'true' : 'false',
-      });
-      if (stepTypeFilter) params.set('type', stepTypeFilter);
-      if (errorsOnly) params.set('errorsOnly', 'true');
-      if (debouncedStepSearch.trim()) params.set('search', debouncedStepSearch.trim());
-      if (stepOffset !== undefined) params.set('offset', String(stepOffset));
+    const myGen = ++fetchGenRef.current;
+    const isJump = jumpRequest !== null && jumpRequest.seq > 0;
+    const reqOffset = isJump ? jumpRequest.offset : 0;
+    const wantMinimap = minimapRef.current.length === 0;
 
-      apiFetch<StepsResponse>(`/api/conversations/${selectedId}/steps?${params.toString()}`, ctrl.signal)
-        .then((res) => {
-          setStepsData(res);
-          const nextMinimap = res.minimap && res.minimap.length > 0 ? res.minimap : minimap;
-          if (res.minimap && res.minimap.length > 0) setMinimap(res.minimap);
-          if (pendingScrollStepRef.current !== null) {
-            const target = pendingScrollStepRef.current;
-            const visible = res.steps.some((s) => s.stepIndex === target);
-            if (visible) {
-              pendingScrollStepRef.current = null;
-              lastAutoOffsetStepRef.current = null;
-              window.requestAnimationFrame(() => {
-                window.requestAnimationFrame(() => {
-                  void scrollAndFlashStep(target);
-                });
-              });
-            } else if (nextMinimap.length > 0 && lastAutoOffsetStepRef.current !== target) {
-              const idxAsc = nextMinimap.findIndex((m) => m.stepIndex === target);
-              if (idxAsc >= 0) {
-                lastAutoOffsetStepRef.current = target;
-                const posInOrder = stepOrder === 'desc' ? nextMinimap.length - 1 - idxAsc : idxAsc;
-                const targetOffset = Math.floor(posInOrder / STEP_PAGE_LIMIT) * STEP_PAGE_LIMIT;
-                if (stepTypeFilter) setStepTypeFilter('');
-                if (stepSearch) {
-                  setStepSearch('');
-                  setDebouncedStepSearch('');
-                }
-                if (errorsOnly) setErrorsOnly(false);
-                if (targetOffset !== stepOffset) {
-                  setStepOffset(targetOffset);
-                  return;
-                }
+    setLoadingInitial(true);
+    setLoadingAbove(false);
+    setLoadingBelow(false);
+    autoLoadUnlockAtRef.current = Date.now() + (isJump ? 600 : 350);
+
+    const params = new URLSearchParams({
+      offset: String(reqOffset),
+      limit: String(STEP_CHUNK_SIZE),
+      order: stepOrder,
+      includeMinimap: wantMinimap ? 'true' : 'false',
+    });
+    if (stepTypeFilter) params.set('type', stepTypeFilter);
+    if (errorsOnly) params.set('errorsOnly', 'true');
+    if (debouncedStepSearch.trim()) params.set('search', debouncedStepSearch.trim());
+
+    apiFetch<StepsResponse>(`/api/conversations/${selectedId}/steps?${params.toString()}`, ctrl.signal)
+      .then((res) => {
+        if (ctrl.signal.aborted || myGen !== fetchGenRef.current) return;
+        const nextMinimap = res.minimap && res.minimap.length > 0 ? res.minimap : minimapRef.current;
+        if (res.minimap && res.minimap.length > 0) setMinimap(res.minimap);
+
+        const nextWindow: TimelineWindow = {
+          steps: dedupeByStepIndex(res.steps),
+          startOffset: res.offset,
+          totalSteps: res.totalSteps,
+          order: stepOrder,
+          queryKey,
+        };
+        scrollAnchorRef.current = null;
+        setTimelineWindow(nextWindow);
+        setLoadingInitial(false);
+        setPendingNewSteps(0);
+
+        const edgeDir = pendingEdgeScrollRef.current;
+        pendingEdgeScrollRef.current = null;
+        if (edgeDir === 'top') {
+          window.requestAnimationFrame(() => {
+            const scroller = getTimelineScroller();
+            if (scroller) scroller.scrollTo({ top: 0, behavior: 'smooth' });
+            else window.scrollTo({ top: 0, behavior: 'smooth' });
+          });
+        } else if (edgeDir === 'bottom') {
+          window.requestAnimationFrame(() => {
+            window.requestAnimationFrame(() => {
+              const last = nextWindow.steps[nextWindow.steps.length - 1];
+              if (last) {
+                const el = document.getElementById(`step-${last.stepIndex}`);
+                el?.scrollIntoView({ behavior: 'smooth', block: 'end' });
               }
-              pendingScrollStepRef.current = null;
-            } else {
-              pendingScrollStepRef.current = null;
+            });
+          });
+        }
+
+        if (pendingScrollStepRef.current !== null) {
+          const target = pendingScrollStepRef.current;
+          const visible = nextWindow.steps.some((s) => s.stepIndex === target);
+          if (visible) {
+            pendingScrollStepRef.current = null;
+            lastAutoOffsetStepRef.current = null;
+            window.requestAnimationFrame(() => {
+              window.requestAnimationFrame(() => {
+                void scrollAndFlashStep(target);
+              });
+            });
+          } else if (nextMinimap.length > 0 && lastAutoOffsetStepRef.current !== target) {
+            const idxAsc = nextMinimap.findIndex((m) => m.stepIndex === target);
+            if (idxAsc >= 0) {
+              lastAutoOffsetStepRef.current = target;
+              const posInOrder = stepOrder === 'desc' ? nextMinimap.length - 1 - idxAsc : idxAsc;
+              const centeredOffset = Math.max(0, posInOrder - 20);
+              const clearedFilter = Boolean(stepTypeFilter || stepSearch || errorsOnly);
+              autoLoadUnlockAtRef.current = Date.now() + 600;
+              setStepTypeFilter('');
+              setStepSearch('');
+              setDebouncedStepSearch('');
+              setErrorsOnly(false);
+              if (centeredOffset !== res.offset || clearedFilter) {
+                if (centeredOffset !== res.offset) {
+                  setJumpRequest({ offset: centeredOffset, targetStep: target, seq: ++jumpSeqRef.current });
+                }
+                return;
+              }
+            }
+            pendingScrollStepRef.current = null;
+          } else {
+            pendingScrollStepRef.current = null;
+          }
+        }
+      })
+      .catch(() => {
+        if (!ctrl.signal.aborted && myGen === fetchGenRef.current) {
+          setLoadingInitial(false);
+        }
+      });
+
+    return () => ctrl.abort();
+  }, [selectedId, tab, queryKey, stepOrder, stepTypeFilter, errorsOnly, debouncedStepSearch, jumpRequest?.seq, getTimelineScroller, scrollAndFlashStep]);
+
+  // Bidirectional sliding-window loaders
+  const loadAbove = useCallback(() => {
+    const win = timelineWindowRef.current;
+    if (!selectedId || tab !== 'timeline' || !win || win.queryKey !== queryKey) return;
+    if (win.startOffset <= 0 || loadingAboveRef.current || loadingInitialRef.current || loadingBelowRef.current) return;
+
+    const reqOffset = Math.max(0, win.startOffset - STEP_CHUNK_SIZE);
+    const reqLimit = win.startOffset - reqOffset;
+    if (reqLimit <= 0) return;
+
+    const myGen = fetchGenRef.current;
+    setLoadingAbove(true);
+
+    const params = new URLSearchParams({
+      offset: String(reqOffset),
+      limit: String(reqLimit),
+      order: win.order,
+      includeMinimap: 'false',
+    });
+    if (stepTypeFilter) params.set('type', stepTypeFilter);
+    if (errorsOnly) params.set('errorsOnly', 'true');
+    if (debouncedStepSearch.trim()) params.set('search', debouncedStepSearch.trim());
+
+    apiFetch<StepsResponse>(`/api/conversations/${selectedId}/steps?${params.toString()}`)
+      .then((res) => {
+        if (myGen !== fetchGenRef.current) return;
+        const cur = timelineWindowRef.current;
+        if (!cur || cur.queryKey !== queryKey) return;
+
+        scrollAnchorRef.current = captureVisibleAnchor(cur.steps, false);
+        let merged = dedupeByStepIndex([...res.steps, ...cur.steps]);
+        if (merged.length > STEP_MAX_WINDOW) {
+          merged = merged.slice(0, STEP_MAX_WINDOW);
+        }
+        const newStart = Math.max(0, Math.min(cur.startOffset, res.offset));
+        setTimelineWindow({
+          ...cur,
+          steps: merged,
+          startOffset: newStart,
+          totalSteps: res.totalSteps,
+        });
+        if (newStart === 0 && win.order === 'desc') setPendingNewSteps(0);
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (myGen === fetchGenRef.current) setLoadingAbove(false);
+      });
+  }, [selectedId, tab, queryKey, stepTypeFilter, errorsOnly, debouncedStepSearch, captureVisibleAnchor]);
+
+  const loadBelow = useCallback(() => {
+    const win = timelineWindowRef.current;
+    if (!selectedId || tab !== 'timeline' || !win || win.queryKey !== queryKey) return;
+    const endOffset = win.startOffset + win.steps.length;
+    if (endOffset >= win.totalSteps || loadingBelowRef.current || loadingInitialRef.current || loadingAboveRef.current) return;
+
+    const myGen = fetchGenRef.current;
+    setLoadingBelow(true);
+
+    const params = new URLSearchParams({
+      offset: String(endOffset),
+      limit: String(STEP_CHUNK_SIZE),
+      order: win.order,
+      includeMinimap: 'false',
+    });
+    if (stepTypeFilter) params.set('type', stepTypeFilter);
+    if (errorsOnly) params.set('errorsOnly', 'true');
+    if (debouncedStepSearch.trim()) params.set('search', debouncedStepSearch.trim());
+
+    apiFetch<StepsResponse>(`/api/conversations/${selectedId}/steps?${params.toString()}`)
+      .then((res) => {
+        if (myGen !== fetchGenRef.current) return;
+        const cur = timelineWindowRef.current;
+        if (!cur || cur.queryKey !== queryKey) return;
+
+        let merged = dedupeByStepIndex([...cur.steps, ...res.steps]);
+        let nextStart = cur.startOffset;
+        if (merged.length > STEP_MAX_WINDOW) {
+          const excess = merged.length - STEP_MAX_WINDOW;
+          scrollAnchorRef.current = captureVisibleAnchor(cur.steps, true);
+          merged = merged.slice(excess);
+          nextStart += excess;
+          autoLoadUnlockAtRef.current = Date.now() + 350;
+        }
+        setTimelineWindow({
+          ...cur,
+          steps: merged,
+          startOffset: nextStart,
+          totalSteps: res.totalSteps,
+        });
+        if (nextStart + merged.length >= res.totalSteps && win.order === 'asc') {
+          setPendingNewSteps(0);
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (myGen === fetchGenRef.current) setLoadingBelow(false);
+      });
+  }, [selectedId, tab, queryKey, stepTypeFilter, errorsOnly, debouncedStepSearch, captureVisibleAnchor]);
+
+  // Live SSE updates for Timeline without scroll yank
+  useEffect(() => {
+    if (!selectedId || tab !== 'timeline' || liveRefreshTick === 0) return;
+    const ctrl = new AbortController();
+    const myGen = fetchGenRef.current;
+
+    // 1. Lightweight minimap refresh
+    apiFetch<{ minimap: StepMinimapItem[] }>(`/api/conversations/${selectedId}/steps/minimap`, ctrl.signal)
+      .then((res) => {
+        if (ctrl.signal.aborted || myGen !== fetchGenRef.current) return;
+        const prevLen = minimapRef.current.length;
+        setMinimap(res.minimap);
+
+        const win = timelineWindowRef.current;
+        if (!win || win.queryKey !== queryKey) return;
+        const atLiveEdge =
+          win.order === 'desc'
+            ? win.startOffset === 0
+            : win.startOffset + win.steps.length >= win.totalSteps;
+
+        if (!atLiveEdge) {
+          const delta = Math.max(0, res.minimap.length - Math.max(prevLen, win.totalSteps));
+          if (delta > 0) {
+            setPendingNewSteps((p) => p + delta);
+            if (win.order === 'desc' && !stepTypeFilter && !errorsOnly && !debouncedStepSearch.trim()) {
+              setTimelineWindow((cur) =>
+                cur && cur.queryKey === queryKey
+                  ? {
+                      ...cur,
+                      startOffset: cur.startOffset + delta,
+                      totalSteps: cur.totalSteps + delta,
+                    }
+                  : cur,
+              );
             }
           }
-        })
-        .catch(() => {});
-    } else if (tab === 'tasks' && (!tasks || liveRefreshTick > 0)) {
+        }
+      })
+      .catch(() => {});
+
+    // 2. Seamless live-edge merge when at the live edge
+    const win = timelineWindowRef.current;
+    if (!win || win.queryKey !== queryKey || loadingInitialRef.current || loadingAboveRef.current || loadingBelowRef.current) {
+      return () => ctrl.abort();
+    }
+    const atLiveEdge =
+      win.order === 'desc'
+        ? win.startOffset === 0
+        : win.startOffset + win.steps.length >= win.totalSteps;
+    if (!atLiveEdge) {
+      return () => ctrl.abort();
+    }
+
+    const reqOffset =
+      win.order === 'desc' ? 0 : Math.max(0, win.totalSteps - Math.min(STEP_CHUNK_SIZE, 10));
+    const params = new URLSearchParams({
+      offset: String(reqOffset),
+      limit: String(STEP_CHUNK_SIZE),
+      order: win.order,
+      includeMinimap: 'false',
+    });
+    if (stepTypeFilter) params.set('type', stepTypeFilter);
+    if (errorsOnly) params.set('errorsOnly', 'true');
+    if (debouncedStepSearch.trim()) params.set('search', debouncedStepSearch.trim());
+
+    apiFetch<StepsResponse>(`/api/conversations/${selectedId}/steps?${params.toString()}`, ctrl.signal)
+      .then((res) => {
+        if (ctrl.signal.aborted || myGen !== fetchGenRef.current) return;
+        const cur = timelineWindowRef.current;
+        if (!cur || cur.queryKey !== queryKey) return;
+        const freshIds = new Set(res.steps.map((s) => s.stepIndex));
+
+        if (cur.order === 'desc') {
+          const scroller = getTimelineScroller();
+          const scrollTop = scroller ? scroller.scrollTop : window.scrollY;
+          if (scrollTop > 80) {
+            scrollAnchorRef.current = captureVisibleAnchor(cur.steps, false);
+          }
+          let merged = [...res.steps, ...cur.steps.filter((s) => !freshIds.has(s.stepIndex))];
+          if (merged.length > STEP_MAX_WINDOW) merged = merged.slice(0, STEP_MAX_WINDOW);
+          setTimelineWindow({
+            ...cur,
+            steps: merged,
+            startOffset: 0,
+            totalSteps: res.totalSteps,
+          });
+        } else {
+          let merged = [...cur.steps.filter((s) => !freshIds.has(s.stepIndex)), ...res.steps];
+          let nextStart = cur.startOffset;
+          if (merged.length > STEP_MAX_WINDOW) {
+            const excess = merged.length - STEP_MAX_WINDOW;
+            scrollAnchorRef.current = captureVisibleAnchor(cur.steps, true);
+            merged = merged.slice(excess);
+            nextStart += excess;
+            autoLoadUnlockAtRef.current = Date.now() + 350;
+          }
+          setTimelineWindow({
+            ...cur,
+            steps: merged,
+            startOffset: nextStart,
+            totalSteps: res.totalSteps,
+          });
+        }
+        setPendingNewSteps(0);
+      })
+      .catch(() => {});
+
+    return () => ctrl.abort();
+  }, [selectedId, tab, liveRefreshTick, queryKey, stepTypeFilter, errorsOnly, debouncedStepSearch, detail?.stepCount, getTimelineScroller, captureVisibleAnchor]);
+
+  // Lazy load non-Timeline tabs (Tasks / Messages / Artifacts)
+  useEffect(() => {
+    if (!selectedId || tab === 'overview' || tab === 'timeline' || tab === 'files') return;
+    const ctrl = new AbortController();
+    if (tab === 'tasks' && (!tasks || liveRefreshTick > 0)) {
       apiFetch<{ tasks: TaskLogSummary[] }>(`/api/conversations/${selectedId}/tasks`, ctrl.signal)
         .then((res) => setTasks(res.tasks))
         .catch(() => setTasks((prev) => prev ?? []));
@@ -405,7 +840,36 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
         .catch(() => setArtifacts((prev) => prev ?? []));
     }
     return () => ctrl.abort();
-  }, [selectedId, tab, stepTypeFilter, errorsOnly, debouncedStepSearch, stepOrder, stepOffset, tasks === null, messages === null, artifacts === null, liveRefreshTick]);
+  }, [selectedId, tab, tasks === null, messages === null, artifacts === null, liveRefreshTick]);
+
+  // Bottom IntersectionObserver for automatic forward loading
+  useEffect(() => {
+    if (tab !== 'timeline') return;
+    const sentinel = bottomSentinelRef.current;
+    if (!sentinel || typeof IntersectionObserver === 'undefined') return;
+    const root = isDesktopViewport ? rightPaneRef.current : null;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (!entries.some((e) => e.isIntersecting)) return;
+        const win = timelineWindowRef.current;
+        if (!win) return;
+        const hasMoreBelow = win.startOffset + win.steps.length < win.totalSteps;
+        if (
+          hasMoreBelow &&
+          !loadingInitialRef.current &&
+          !loadingBelowRef.current &&
+          !loadingAboveRef.current &&
+          pendingScrollStepRef.current === null &&
+          Date.now() >= autoLoadUnlockAtRef.current
+        ) {
+          loadBelow();
+        }
+      },
+      { root, rootMargin: '320px 0px' },
+    );
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [tab, isDesktopViewport, loadBelow, timelineWindow?.totalSteps, timelineWindow?.startOffset, timelineWindow?.steps.length]);
 
   const byId = useMemo(() => {
     const m = new Map<string, ConversationSummary>();
@@ -453,7 +917,8 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
   const toggleSortOrder = () => {
     const next: TimelineOrder = stepOrder === 'desc' ? 'asc' : 'desc';
     setStepOrder(next);
-    setStepOffset(undefined);
+    setJumpRequest(null);
+    autoLoadUnlockAtRef.current = Date.now() + 350;
     try {
       localStorage.setItem(TIMELINE_ORDER_KEY, next);
     } catch {
@@ -473,41 +938,67 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
     });
   };
 
+  const jumpToLatest = () => {
+    setTab('timeline');
+    pendingScrollStepRef.current = null;
+    lastAutoOffsetStepRef.current = null;
+    setPendingNewSteps(0);
+    autoLoadUnlockAtRef.current = Date.now() + 600;
+    if (stepOrder === 'desc') {
+      pendingEdgeScrollRef.current = 'top';
+      setJumpRequest({ offset: 0, targetStep: null, seq: ++jumpSeqRef.current, scrollEdge: 'top' });
+    } else {
+      const total = timelineWindow?.totalSteps ?? minimap.length;
+      const offset = Math.max(0, total - STEP_CHUNK_SIZE);
+      pendingEdgeScrollRef.current = 'bottom';
+      setJumpRequest({ offset, targetStep: null, seq: ++jumpSeqRef.current, scrollEdge: 'bottom' });
+    }
+  };
+
   const jumpToStep = (stepIndex: number, forceErrorsOnly = false) => {
     setTab('timeline');
-    setStepTypeFilter('');
-    setStepSearch('');
-    setErrorsOnly(forceErrorsOnly);
     setHighlightedStep(stepIndex);
     pendingScrollStepRef.current = stepIndex;
+    lastAutoOffsetStepRef.current = null;
+    autoLoadUnlockAtRef.current = Date.now() + 600;
 
-    const alreadyVisible = stepsData?.steps.some((s) => s.stepIndex === stepIndex) && !forceErrorsOnly;
+    const targetErrorsOnly = forceErrorsOnly;
+    const sameFilters = !stepTypeFilter && !debouncedStepSearch.trim() && errorsOnly === targetErrorsOnly;
+    const cur = timelineWindowRef.current;
+    const alreadyVisible =
+      cur && sameFilters && cur.steps.some((s) => s.stepIndex === stepIndex);
     if (alreadyVisible) {
       pendingScrollStepRef.current = null;
       void scrollAndFlashStep(stepIndex);
       return;
     }
 
-    // Compute exact offset page containing target stepIndex in current sort order
-    if (minimap.length > 0 && !forceErrorsOnly) {
-      const idxAsc = minimap.findIndex((m) => m.stepIndex === stepIndex);
+    setStepTypeFilter('');
+    setStepSearch('');
+    setDebouncedStepSearch('');
+    setErrorsOnly(targetErrorsOnly);
+
+    // Compute centered window offset using minimap (20 steps context above, ~39 below)
+    if (minimapRef.current.length > 0 && !targetErrorsOnly) {
+      const idxAsc = minimapRef.current.findIndex((m) => m.stepIndex === stepIndex);
       if (idxAsc >= 0) {
-        const posInOrder = stepOrder === 'desc' ? minimap.length - 1 - idxAsc : idxAsc;
-        setStepOffset(Math.floor(posInOrder / STEP_PAGE_LIMIT) * STEP_PAGE_LIMIT);
-      } else {
-        setStepOffset(0);
+        const posInOrder = stepOrder === 'desc' ? minimapRef.current.length - 1 - idxAsc : idxAsc;
+        const centeredOffset = Math.max(0, posInOrder - 20);
+        setJumpRequest({ offset: centeredOffset, targetStep: stepIndex, seq: ++jumpSeqRef.current });
+        return;
       }
-    } else {
-      setStepOffset(0);
     }
+    setJumpRequest({ offset: 0, targetStep: stepIndex, seq: ++jumpSeqRef.current });
   };
 
   const jumpToErrors = () => {
     setTab('timeline');
     setStepTypeFilter('');
     setStepSearch('');
+    setDebouncedStepSearch('');
     setErrorsOnly(true);
-    setStepOffset(0);
+    setJumpRequest(null);
+    autoLoadUnlockAtRef.current = Date.now() + 350;
     const next = new URLSearchParams(searchParams);
     next.set('tab', 'timeline');
     next.set('errorsOnly', '1');
@@ -556,10 +1047,41 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
   };
 
   const showListOnMobile = !selectedId;
-  const totalPages = stepsData ? Math.max(1, Math.ceil(stepsData.totalSteps / stepsData.limit)) : 1;
-  const currentOffset = stepsData?.offset ?? 0;
-  const hasPrevPage = currentOffset > 0;
-  const hasNextPage = stepsData ? currentOffset + stepsData.steps.length < stepsData.totalSteps : false;
+  const startOffset = timelineWindow?.startOffset ?? 0;
+  const loadedSteps = timelineWindow?.steps ?? [];
+  const totalSteps = timelineWindow?.totalSteps ?? 0;
+  const endOffset = startOffset + loadedSteps.length;
+  const hasMoreAbove = startOffset > 0;
+  const hasMoreBelow = endOffset < totalSteps;
+  const isAwayFromLiveEdge =
+    timelineWindow !== null && (stepOrder === 'desc' ? startOffset > 0 : hasMoreBelow);
+  const loadedStepRange = useMemo(() => {
+    if (
+      !timelineWindow ||
+      timelineWindow.steps.length === 0 ||
+      timelineWindow.steps.length >= minimap.length ||
+      stepTypeFilter ||
+      errorsOnly ||
+      debouncedStepSearch.trim()
+    ) {
+      return null;
+    }
+    let min = Infinity;
+    let max = -Infinity;
+    for (const s of timelineWindow.steps) {
+      if (s.stepIndex < min) min = s.stepIndex;
+      if (s.stepIndex > max) max = s.stepIndex;
+    }
+    return Number.isFinite(min) && Number.isFinite(max) ? { min, max } : null;
+  }, [timelineWindow, minimap.length, stepTypeFilter, errorsOnly, debouncedStepSearch]);
+  const loadedRangeLabel = useMemo(() => {
+    if (loadedSteps.length === 0) return null;
+    const first = loadedSteps[0]!.stepIndex;
+    const last = loadedSteps[loadedSteps.length - 1]!.stepIndex;
+    const lo = Math.min(first, last);
+    const hi = Math.max(first, last);
+    return `#${lo}–#${hi}`;
+  }, [loadedSteps]);
 
   return (
     <div className="flex flex-col md:flex-row h-full md:h-dvh">
@@ -909,6 +1431,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                         childrenList={[...detail.children, ...detail.sideQuestions]}
                         onJumpToStep={(idx) => jumpToStep(idx, false)}
                         activeStepIndex={highlightedStep}
+                        loadedStepRange={loadedStepRange}
                       />
                     )}
 
@@ -921,7 +1444,8 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                             onClick={() => {
                               setStepTypeFilter(t);
                               setErrorsOnly(false);
-                              setStepOffset(undefined);
+                              setJumpRequest(null);
+                              autoLoadUnlockAtRef.current = Date.now() + 350;
                             }}
                             className="px-2 py-1 rounded-md text-[11px] border cursor-pointer"
                             style={{
@@ -937,7 +1461,8 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                           type="button"
                           onClick={() => {
                             setErrorsOnly((v) => !v);
-                            setStepOffset(0);
+                            setJumpRequest(null);
+                            autoLoadUnlockAtRef.current = Date.now() + 350;
                           }}
                           className="px-2 py-1 rounded-md text-[11px] border cursor-pointer font-medium"
                           style={{
@@ -956,7 +1481,8 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                           value={stepSearch}
                           onChange={(e) => {
                             setStepSearch(e.target.value);
-                            setStepOffset(undefined);
+                            setJumpRequest(null);
+                            autoLoadUnlockAtRef.current = Date.now() + 350;
                           }}
                           placeholder="Search steps…"
                           className="px-2 py-1 rounded-md text-[11.5px] border w-36"
@@ -986,31 +1512,41 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                       </div>
                     </div>
 
-                    {stepsData && (
+                    {timelineWindow && (
                       <div className="flex items-center justify-between gap-2 text-[11.5px] tabular-nums" style={{ color: 'var(--agy-fg-faint)' }}>
                         <span>
-                          Showing {stepsData.steps.length === 0 ? 0 : currentOffset + 1}–{currentOffset + stepsData.steps.length} of {stepsData.totalSteps} ({stepOrder === 'desc' ? 'newest first' : 'oldest first'})
-                          {totalPages > 1 ? ` · page ${Math.floor(currentOffset / stepsData.limit) + 1}/${totalPages}` : ''}
+                          Loaded {loadedSteps.length} of {totalSteps}
+                          {loadedRangeLabel ? ` (${loadedRangeLabel} · ${stepOrder === 'desc' ? 'newest first' : 'oldest first'})` : ` (${stepOrder === 'desc' ? 'newest first' : 'oldest first'})`}
+                          {loadingInitial ? ' · Updating…' : ''}
                         </span>
                         <div className="flex items-center gap-1.5">
-                          <button
-                            type="button"
-                            disabled={!hasPrevPage}
-                            onClick={() => setStepOffset(Math.max(0, currentOffset - STEP_PAGE_LIMIT))}
-                            className="px-2 py-0.5 rounded border cursor-pointer disabled:opacity-40 disabled:cursor-default"
-                            style={{ background: 'var(--agy-card)', borderColor: 'var(--agy-border)', color: 'var(--agy-fg-2)' }}
-                          >
-                            {stepOrder === 'desc' ? '← Newer' : '← Older'}
-                          </button>
-                          <button
-                            type="button"
-                            disabled={!hasNextPage}
-                            onClick={() => setStepOffset(currentOffset + STEP_PAGE_LIMIT)}
-                            className="px-2 py-0.5 rounded border cursor-pointer disabled:opacity-40 disabled:cursor-default"
-                            style={{ background: 'var(--agy-card)', borderColor: 'var(--agy-border)', color: 'var(--agy-fg-2)' }}
-                          >
-                            {stepOrder === 'desc' ? 'Older →' : 'Newer →'}
-                          </button>
+                          {pendingNewSteps > 0 ? (
+                            <button
+                              type="button"
+                              onClick={jumpToLatest}
+                              className="px-2 py-0.5 rounded border font-medium cursor-pointer"
+                              style={{
+                                background: 'var(--agy-primary-soft)',
+                                borderColor: 'var(--agy-primary)',
+                                color: 'var(--agy-primary)',
+                              }}
+                            >
+                              ↑ {pendingNewSteps} new · Jump to latest
+                            </button>
+                          ) : isAwayFromLiveEdge ? (
+                            <button
+                              type="button"
+                              onClick={jumpToLatest}
+                              className="px-2 py-0.5 rounded border cursor-pointer"
+                              style={{
+                                background: 'var(--agy-card)',
+                                borderColor: 'var(--agy-border)',
+                                color: 'var(--agy-fg-2)',
+                              }}
+                            >
+                              Jump to latest
+                            </button>
+                          ) : null}
                         </div>
                       </div>
                     )}
@@ -1205,93 +1741,117 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
               </div>
             )}
 
-            {/* Tab: On-demand Timeline cards (controls & minimap are parked/pinned above) */}
+            {/* Tab: Continuous Sliding-Window Timeline (controls & minimap parked/pinned above) */}
             {tab === 'timeline' && (
               <div className="space-y-3">
-                {!stepsData ? (
+                {!timelineWindow ? (
                   <div className="p-6 text-center text-[13px]" style={{ color: 'var(--agy-fg-muted)' }}>Loading steps…</div>
-                ) : stepsData.steps.length === 0 ? (
+                ) : loadedSteps.length === 0 ? (
                   <div className="p-8 rounded-xl border text-center text-[13px]" style={{ background: 'var(--agy-card)', color: 'var(--agy-fg-faint)' }}>
                     No steps match the active filter.
                   </div>
                 ) : (
-                  <div className={compactMode ? 'divide-y rounded-xl border overflow-hidden' : 'space-y-2'} style={compactMode ? { background: 'var(--agy-card)', borderColor: 'var(--agy-border)' } : undefined}>
-                    {stepsData.steps.map((s, idx) => {
-                      const prevStep = idx > 0 ? stepsData.steps[idx - 1]! : null;
-                      const isModelSwitch =
-                        prevStep && s.model && prevStep.model && s.model !== prevStep.model;
-                      const isHandoff = s.toolCalls.some((tc) => tc.name === 'exit_plan_mode' || tc.name === 'enter_plan_mode');
-                      const isHighlighted = highlightedStep === s.stepIndex;
-                      const isFlashing = jumpFlash?.stepIndex === s.stepIndex;
-                      const isExpandedCompact = expandedCompactSteps.has(s.stepIndex);
-                      const hasErr = Boolean(s.error || s.status === 'ERROR' || (s.exitCode !== null && s.exitCode !== 0));
+                  <>
+                    {/* Top edge load-above bar (manual, scroll-anchored) */}
+                    {hasMoreAbove && (
+                      <button
+                        type="button"
+                        onClick={loadAbove}
+                        disabled={loadingAbove || loadingInitial}
+                        className="w-full py-2 px-3 rounded-xl border flex items-center justify-center gap-1.5 text-[12px] font-medium tabular-nums transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-default"
+                        style={{
+                          background: 'var(--agy-card)',
+                          borderColor: 'var(--agy-border)',
+                          color: 'var(--agy-fg-2)',
+                        }}
+                      >
+                        <ChevronUp className="w-3.5 h-3.5 shrink-0" />
+                        <span>
+                          {loadingAbove
+                            ? 'Loading…'
+                            : `Load ${Math.min(STEP_CHUNK_SIZE, startOffset)} ${stepOrder === 'desc' ? 'newer' : 'older'} (${startOffset} above)`}
+                        </span>
+                      </button>
+                    )}
 
-                      if (compactMode && !isExpandedCompact) {
-                        const preview = s.pairedToolCall
-                          ? `${s.pairedToolCall.name} {${formatCompactArgs(s.pairedToolCall.args)}} → ${(s.error || s.content || '').replace(/\s+/g, ' ').slice(0, 90)}`
-                          : s.toolCalls.length > 0
-                            ? `${s.toolCalls.map((c) => c.name).join(', ')} ${(s.content || '').replace(/\s+/g, ' ').slice(0, 60)}`
-                            : (s.error || s.content || '').replace(/\s+/g, ' ').slice(0, 120);
-                        return (
-                          <button
-                            key={isFlashing ? `${s.stepIndex}-${jumpFlash.seq}` : s.stepIndex}
-                            id={`step-${s.stepIndex}`}
-                            tabIndex={-1}
-                            type="button"
-                            onClick={() =>
-                              setExpandedCompactSteps((prev) => {
-                                const next = new Set(prev);
-                                next.add(s.stepIndex);
-                                return next;
-                              })
-                            }
-                            className={`w-full h-9 px-3 flex items-center gap-2 text-left text-[11.5px] hover:opacity-90 cursor-pointer ${isFlashing ? 'step-jump-flash' : ''}`}
-                            style={{
-                              background: isHighlighted ? 'var(--agy-primary-soft)' : hasErr ? 'var(--agy-error-soft)' : 'transparent',
-                              scrollMarginTop: 'var(--inspector-sticky-h, 220px)',
-                            }}
-                          >
-                            <span className="font-mono text-[10.5px] w-10 shrink-0 tabular-nums" style={{ color: 'var(--agy-fg-faint)' }}>
-                              #{s.stepIndex}
-                            </span>
-                            <span
-                              className="px-1.5 py-0.5 rounded text-[10px] font-semibold uppercase shrink-0"
+                    <div className={compactMode ? 'divide-y rounded-xl border overflow-hidden' : 'space-y-2'} style={compactMode ? { background: 'var(--agy-card)', borderColor: 'var(--agy-border)' } : undefined}>
+                      {loadedSteps.map((s, idx) => {
+                        const prevStep = idx > 0 ? loadedSteps[idx - 1]! : null;
+                        const isModelSwitch =
+                          prevStep && s.model && prevStep.model && s.model !== prevStep.model;
+                        const isHandoff = s.toolCalls.some((tc) => tc.name === 'exit_plan_mode' || tc.name === 'enter_plan_mode');
+                        const isHighlighted = highlightedStep === s.stepIndex;
+                        const isFlashing = jumpFlash?.stepIndex === s.stepIndex;
+                        const isExpandedCompact = expandedCompactSteps.has(s.stepIndex);
+                        const hasErr = Boolean(s.error || s.status === 'ERROR' || (s.exitCode !== null && s.exitCode !== 0));
+                        const cvClass = idx >= 8 ? 'step-item-cv ' : '';
+
+                        if (compactMode && !isExpandedCompact) {
+                          const preview = s.pairedToolCall
+                            ? `${s.pairedToolCall.name} {${formatCompactArgs(s.pairedToolCall.args)}} → ${(s.error || s.content || '').replace(/\s+/g, ' ').slice(0, 90)}`
+                            : s.toolCalls.length > 0
+                              ? `${s.toolCalls.map((c) => c.name).join(', ')} ${(s.content || '').replace(/\s+/g, ' ').slice(0, 60)}`
+                              : (s.error || s.content || '').replace(/\s+/g, ' ').slice(0, 120);
+                          return (
+                            <button
+                              key={isFlashing ? `${s.stepIndex}-${jumpFlash.seq}` : s.stepIndex}
+                              id={`step-${s.stepIndex}`}
+                              tabIndex={-1}
+                              type="button"
+                              onClick={() =>
+                                setExpandedCompactSteps((prev) => {
+                                  const next = new Set(prev);
+                                  next.add(s.stepIndex);
+                                  return next;
+                                })
+                              }
+                              className={`w-full h-9 px-3 flex items-center gap-2 text-left text-[11.5px] hover:opacity-90 cursor-pointer ${isFlashing ? 'step-jump-flash' : ''}`}
                               style={{
-                                background: hasErr ? 'var(--agy-error-soft)' : 'var(--agy-elevated)',
-                                color: hasErr ? 'var(--agy-error)' : 'var(--agy-fg-2)',
+                                background: isHighlighted ? 'var(--agy-primary-soft)' : hasErr ? 'var(--agy-error-soft)' : 'transparent',
+                                scrollMarginTop: 'var(--inspector-sticky-h, 220px)',
                               }}
                             >
-                              {s.type === 'PLANNER_RESPONSE' ? 'PLAN' : s.type === 'USER_INPUT' ? 'USER' : s.type === 'SYSTEM_MESSAGE' ? 'SYS' : s.type === 'CHECKPOINT' ? 'CMP' : 'TOOL'}
-                            </span>
-                            {s.model && <span className="hidden sm:inline shrink-0"><ModelBadge model={s.model} /></span>}
-                            <span className="flex-1 min-w-0 truncate font-mono" style={{ color: 'var(--agy-fg-2)' }}>
-                              {preview || '(empty)'}
-                            </span>
-                            <span className="text-[10.5px] tabular-nums shrink-0 hidden md:inline" style={{ color: 'var(--agy-fg-faint)' }}>
-                              {formatShortDateTime(s.createdAt)}
-                            </span>
-                          </button>
-                        );
-                      }
-
-                      return (
-                        <div key={s.stepIndex}>
-                          {(isModelSwitch || isHandoff) && (
-                            <div className="my-1 px-3 py-1 text-[10.5px] font-medium flex items-center gap-2" style={{ color: '#22d3ee' }}>
-                              <span className="flex-1 border-t border-dashed" style={{ borderColor: 'rgba(34, 211, 238, 0.4)' }} />
-                              <span>
-                                {isHandoff
-                                  ? 'Plan/Execute handoff'
-                                  : `Model switch (${stepOrder === 'desc' ? `${s.model} → ${prevStep?.model}` : `${prevStep?.model} → ${s.model}`})`}
+                              <span className="font-mono text-[10.5px] w-10 shrink-0 tabular-nums" style={{ color: 'var(--agy-fg-faint)' }}>
+                                #{s.stepIndex}
                               </span>
-                              <span className="flex-1 border-t border-dashed" style={{ borderColor: 'rgba(34, 211, 238, 0.4)' }} />
-                            </div>
-                          )}
-                          <div
-                            key={isFlashing ? `card-${s.stepIndex}-${jumpFlash.seq}` : `card-${s.stepIndex}`}
-                            id={`step-${s.stepIndex}`}
-                            tabIndex={-1}
-                            className={`step-item-cv p-3 rounded-xl border space-y-2 focus:outline-none ${isFlashing ? 'step-jump-flash' : ''}`}
+                              <span
+                                className="px-1.5 py-0.5 rounded text-[10px] font-semibold uppercase shrink-0"
+                                style={{
+                                  background: hasErr ? 'var(--agy-error-soft)' : 'var(--agy-elevated)',
+                                  color: hasErr ? 'var(--agy-error)' : 'var(--agy-fg-2)',
+                                }}
+                              >
+                                {s.type === 'PLANNER_RESPONSE' ? 'PLAN' : s.type === 'USER_INPUT' ? 'USER' : s.type === 'SYSTEM_MESSAGE' ? 'SYS' : s.type === 'CHECKPOINT' ? 'CMP' : 'TOOL'}
+                              </span>
+                              {s.model && <span className="hidden sm:inline shrink-0"><ModelBadge model={s.model} /></span>}
+                              <span className="flex-1 min-w-0 truncate font-mono" style={{ color: 'var(--agy-fg-2)' }}>
+                                {preview || '(empty)'}
+                              </span>
+                              <span className="text-[10.5px] tabular-nums shrink-0 hidden md:inline" style={{ color: 'var(--agy-fg-faint)' }}>
+                                {formatShortDateTime(s.createdAt)}
+                              </span>
+                            </button>
+                          );
+                        }
+
+                        return (
+                          <div key={s.stepIndex}>
+                            {(isModelSwitch || isHandoff) && (
+                              <div className="my-1 px-3 py-1 text-[10.5px] font-medium flex items-center gap-2" style={{ color: '#22d3ee' }}>
+                                <span className="flex-1 border-t border-dashed" style={{ borderColor: 'rgba(34, 211, 238, 0.4)' }} />
+                                <span>
+                                  {isHandoff
+                                    ? 'Plan/Execute handoff'
+                                    : `Model switch (${stepOrder === 'desc' ? `${s.model} → ${prevStep?.model}` : `${prevStep?.model} → ${s.model}`})`}
+                                </span>
+                                <span className="flex-1 border-t border-dashed" style={{ borderColor: 'rgba(34, 211, 238, 0.4)' }} />
+                              </div>
+                            )}
+                            <div
+                              key={isFlashing ? `card-${s.stepIndex}-${jumpFlash.seq}` : `card-${s.stepIndex}`}
+                              id={`step-${s.stepIndex}`}
+                              tabIndex={-1}
+                              className={`${cvClass}p-3 rounded-xl border space-y-2 focus:outline-none ${isFlashing ? 'step-jump-flash' : ''}`}
                             style={{
                               background: 'var(--agy-card)',
                               borderColor: isHighlighted ? 'var(--agy-primary)' : hasErr ? 'var(--agy-error)' : 'var(--agy-border)',
@@ -1388,9 +1948,34 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                             )}
                           </div>
                         </div>
-                      );
-                    })}
-                  </div>
+                        );
+                      })}
+                    </div>
+
+                    {/* Bottom sentinel + edge load-below bar (auto-loads via IntersectionObserver) */}
+                    {hasMoreBelow && (
+                      <div ref={bottomSentinelRef}>
+                        <button
+                          type="button"
+                          onClick={loadBelow}
+                          disabled={loadingBelow || loadingInitial}
+                          className="w-full py-2 px-3 rounded-xl border flex items-center justify-center gap-1.5 text-[12px] font-medium tabular-nums transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-default"
+                          style={{
+                            background: 'var(--agy-card)',
+                            borderColor: 'var(--agy-border)',
+                            color: 'var(--agy-fg-2)',
+                          }}
+                        >
+                          <ChevronDown className="w-3.5 h-3.5 shrink-0" />
+                          <span>
+                            {loadingBelow
+                              ? 'Loading…'
+                              : `Load ${Math.min(STEP_CHUNK_SIZE, totalSteps - endOffset)} ${stepOrder === 'desc' ? 'older' : 'newer'} (${totalSteps - endOffset} below)`}
+                          </span>
+                        </button>
+                      </div>
+                    )}
+                  </>
                 )}
               </div>
             )}
