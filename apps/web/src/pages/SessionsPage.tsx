@@ -22,6 +22,7 @@ import {
   ChevronRight,
   ChevronUp,
   Clock3,
+  Copy,
   ExternalLink,
   FileCode2,
   FileText,
@@ -58,6 +59,12 @@ import {
   hitRateColor,
   hitRateSoftBg,
 } from '../lib/format';
+import {
+  copyTextToClipboard,
+  estimateContentTokens,
+  isDefaultMarkdownStep,
+  prepareMarkdownContent,
+} from '../lib/markdownHelpers';
 
 interface SessionsPageProps {
   streamVersion: number;
@@ -68,6 +75,7 @@ type TimelineOrder = 'desc' | 'asc';
 
 const TIMELINE_ORDER_KEY = 'agy-timeline-order';
 const TIMELINE_COMPACT_KEY = 'agy-timeline-compact';
+const TIMELINE_MARKDOWN_KEY = 'agy-timeline-markdown';
 const STEP_CHUNK_SIZE = 60;
 const STEP_MAX_WINDOW = 240;
 
@@ -157,6 +165,14 @@ function readSavedCompact(): boolean {
     return localStorage.getItem(TIMELINE_COMPACT_KEY) === 'true';
   } catch {
     return false;
+  }
+}
+
+function readSavedMarkdown(): boolean {
+  try {
+    return localStorage.getItem(TIMELINE_MARKDOWN_KEY) !== 'false';
+  } catch {
+    return true;
   }
 }
 
@@ -306,7 +322,13 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
   const [debouncedStepSearch, setDebouncedStepSearch] = useState('');
   const [stepOrder, setStepOrder] = useState<TimelineOrder>(readSavedOrder);
   const [compactMode, setCompactMode] = useState<boolean>(readSavedCompact);
+  const [timelineMarkdown, setTimelineMarkdown] = useState<boolean>(readSavedMarkdown);
   const [expandedCompactSeqs, setExpandedCompactSeqs] = useState<Set<number>>(() => new Set());
+  const [stepRenderMode, setStepRenderMode] = useState<Record<number, 'md' | 'raw'>>({});
+  const [stepExpandedHeight, setStepExpandedHeight] = useState<Set<number>>(() => new Set());
+  const [openThinkingSeqs, setOpenThinkingSeqs] = useState<Set<number>>(() => new Set());
+  const [copiedStepSeq, setCopiedStepSeq] = useState<number | null>(null);
+  const stepCopyTimerRef = useRef<number | null>(null);
   const [highlightedStep, setHighlightedStep] = useState<number | null>(() => {
     const s = searchParams.get('step');
     return s !== null && /^\d+$/.test(s) ? Number.parseInt(s, 10) : null;
@@ -655,6 +677,10 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
       setHighlightedSeq(null);
       setExpandedStepFull({});
       setExpandedCompactSeqs(new Set());
+      setStepRenderMode({});
+      setStepExpandedHeight(new Set());
+      setOpenThinkingSeqs(new Set());
+      setCopiedStepSeq(null);
       setTtlScope('self');
       setExpandedSubagentIds(new Set());
       setShowGantt(false);
@@ -1298,6 +1324,33 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
       }
       return next;
     });
+  };
+
+  const toggleTimelineMarkdown = () => {
+    setStepRenderMode({});
+    setTimelineMarkdown((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(TIMELINE_MARKDOWN_KEY, String(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  };
+
+  useEffect(() => {
+    return () => {
+      if (stepCopyTimerRef.current !== null) window.clearTimeout(stepCopyTimerRef.current);
+    };
+  }, []);
+
+  const handleCopyStepContent = async (seq: number, text: string) => {
+    const ok = await copyTextToClipboard(text);
+    if (!ok) return;
+    setCopiedStepSeq(seq);
+    if (stepCopyTimerRef.current !== null) window.clearTimeout(stepCopyTimerRef.current);
+    stepCopyTimerRef.current = window.setTimeout(() => setCopiedStepSeq(null), 1500);
   };
 
   const jumpToLatest = () => {
@@ -2140,6 +2193,20 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                         >
                           {compactMode ? 'Compact' : 'Expanded'}
                         </button>
+                        <button
+                          type="button"
+                          aria-pressed={timelineMarkdown}
+                          onClick={toggleTimelineMarkdown}
+                          title="Render Markdown on prose steps (replies, prompts, checkpoints, thinking)"
+                          className="px-2 py-1 rounded-md text-[11px] border cursor-pointer"
+                          style={{
+                            background: timelineMarkdown ? 'var(--agy-primary-soft)' : 'var(--agy-card)',
+                            borderColor: timelineMarkdown ? 'var(--agy-primary)' : 'var(--agy-border)',
+                            color: timelineMarkdown ? 'var(--agy-primary)' : 'var(--agy-fg-2)',
+                          }}
+                        >
+                          Markdown
+                        </button>
                       </div>
                     </div>
 
@@ -2749,6 +2816,16 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                         const isExpandedCompact = expandedCompactSeqs.has(s.seq);
                         const hasErr = Boolean(s.error || s.status === 'ERROR' || (s.exitCode !== null && s.exitCode !== 0));
                         const isUndone = Boolean(s.undone);
+                        const displayContent = expandedStepFull[s.seq] ?? s.content;
+                        const hasContent = Boolean(displayContent);
+                        const isTruncatedContent = Boolean(s.truncatedFields?.includes('content') && !expandedStepFull[s.seq]);
+                        const renderOverride = stepRenderMode[s.seq];
+                        const shouldRenderMd = renderOverride ? renderOverride === 'md' : (timelineMarkdown && isDefaultMarkdownStep(s.type));
+                        const shouldRenderThinkingMd = renderOverride ? renderOverride === 'md' : timelineMarkdown;
+                        const isThinkingOpen = openThinkingSeqs.has(s.seq);
+                        const isHeightExpanded = stepExpandedHeight.has(s.seq);
+                        const isTallContent = hasContent && (displayContent.length > 420 || displayContent.split('\n').length > 10);
+                        const showEstTok = s.type !== 'PLANNER_RESPONSE' && s.inputTokens === null && hasContent;
 
                         if (compactMode && !isExpandedCompact) {
                           const preview = s.pairedToolCall
@@ -2908,20 +2985,56 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                                   </span>
                                 )}
                               </div>
-                              <span className="text-[11px] tabular-nums" style={{ color: 'var(--agy-fg-faint)' }}>
-                                {s.inputTokens !== null ? `in ${formatTokens(s.inputTokens)} · cr ${formatTokens(s.cacheReadTokens)} · out ${formatTokens(s.outputTokens)} · ` : ''}
-                                {formatShortDateTime(s.createdAt)}
+                              <span className="inline-flex items-center gap-1.5 text-[11px] tabular-nums" style={{ color: 'var(--agy-fg-faint)' }}>
+                                {showEstTok && (
+                                  <span
+                                    className="px-1.5 py-0.2 rounded text-[10px] font-mono"
+                                    style={{ background: 'var(--agy-bg)', color: 'var(--agy-fg-muted)' }}
+                                    title={
+                                      isTruncatedContent
+                                        ? 'Estimated tokens (~chars/4) of preview only — content truncated'
+                                        : 'Estimated tokens (~chars/4)'
+                                    }
+                                  >
+                                    ~{formatTokens(estimateContentTokens(displayContent))}{isTruncatedContent ? '+' : ''} tok
+                                  </span>
+                                )}
+                                <span>
+                                  {s.inputTokens !== null ? `in ${formatTokens(s.inputTokens)} · cr ${formatTokens(s.cacheReadTokens)} · out ${formatTokens(s.outputTokens)} · ` : ''}
+                                  {formatShortDateTime(s.createdAt)}
+                                </span>
                               </span>
                             </div>
 
                             {s.thinking && (
-                              <details className="text-[12px] min-w-0 max-w-full">
+                              <details
+                                open={isThinkingOpen}
+                                onToggle={(e) => {
+                                  const nextOpen = (e.currentTarget as HTMLDetailsElement).open;
+                                  setOpenThinkingSeqs((prev) => {
+                                    if (prev.has(s.seq) === nextOpen) return prev;
+                                    const next = new Set(prev);
+                                    if (nextOpen) next.add(s.seq);
+                                    else next.delete(s.seq);
+                                    return next;
+                                  });
+                                }}
+                                className="text-[12px] min-w-0 max-w-full"
+                              >
                                 <summary className="cursor-pointer select-none" style={{ color: 'var(--agy-fg-muted)' }}>
                                   Thinking trace
                                 </summary>
-                                <pre className="mt-1.5 p-2.5 rounded-lg min-w-0 max-w-full overflow-x-auto whitespace-pre-wrap [overflow-wrap:anywhere] text-[11.5px]" style={{ background: 'var(--agy-bg)', color: 'var(--agy-fg-2)' }}>
-                                  {s.thinking}
-                                </pre>
+                                {isThinkingOpen && (
+                                  shouldRenderThinkingMd ? (
+                                    <div className="mt-1.5 p-2.5 rounded-lg min-w-0 max-w-full max-h-80 overflow-y-auto overflow-x-auto" style={{ background: 'var(--agy-bg)' }}>
+                                      <MarkdownView content={s.thinking} compact />
+                                    </div>
+                                  ) : (
+                                    <pre className="mt-1.5 p-2.5 rounded-lg min-w-0 max-w-full overflow-x-auto whitespace-pre-wrap [overflow-wrap:anywhere] text-[11.5px]" style={{ background: 'var(--agy-bg)', color: 'var(--agy-fg-2)' }}>
+                                      {s.thinking}
+                                    </pre>
+                                  )
+                                )}
                               </details>
                             )}
 
@@ -3180,21 +3293,99 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                               </div>
                             )}
 
-                            {(expandedStepFull[s.seq] ?? s.content) && (
-                              <pre className="p-2.5 rounded-lg text-[12px] min-w-0 max-w-full overflow-x-auto whitespace-pre-wrap [overflow-wrap:anywhere] max-h-80 overflow-y-auto" style={{ background: 'var(--agy-bg)', color: 'var(--agy-fg-2)' }}>
-                                {expandedStepFull[s.seq] ?? s.content}
-                              </pre>
+                            {hasContent && (
+                              shouldRenderMd ? (
+                                <div
+                                  className={`p-2.5 rounded-lg min-w-0 max-w-full overflow-x-auto ${isHeightExpanded ? '' : 'max-h-80 overflow-y-auto'}`}
+                                  style={{ background: 'var(--agy-bg)' }}
+                                >
+                                  <MarkdownView content={prepareMarkdownContent(displayContent, s.type)} compact />
+                                </div>
+                              ) : (
+                                <pre
+                                  className={`p-2.5 rounded-lg text-[12px] min-w-0 max-w-full overflow-x-auto whitespace-pre-wrap [overflow-wrap:anywhere] ${isHeightExpanded ? '' : 'max-h-80 overflow-y-auto'}`}
+                                  style={{ background: 'var(--agy-bg)', color: 'var(--agy-fg-2)' }}
+                                >
+                                  {displayContent}
+                                </pre>
+                              )
                             )}
 
-                            {s.truncatedFields.includes('content') && !expandedStepFull[s.seq] && (
-                              <button
-                                type="button"
-                                onClick={() => loadFullStep(s.stepIndex, s.seq)}
-                                className="text-[11.5px] cursor-pointer hover:underline"
-                                style={{ color: 'var(--agy-primary)' }}
-                              >
-                                Load full untruncated content
-                              </button>
+                            {(hasContent || isTruncatedContent) && (
+                              <div className="flex items-center justify-between gap-2 flex-wrap text-[11px]">
+                                <div>
+                                  {isTruncatedContent && (
+                                    <button
+                                      type="button"
+                                      onClick={() => loadFullStep(s.stepIndex, s.seq)}
+                                      className="cursor-pointer hover:underline"
+                                      style={{ color: 'var(--agy-primary)' }}
+                                    >
+                                      Load full untruncated content
+                                    </button>
+                                  )}
+                                </div>
+                                {hasContent && (
+                                  <div className="flex items-center gap-1.5 ml-auto">
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setStepRenderMode((prev) => ({
+                                          ...prev,
+                                          [s.seq]: shouldRenderMd ? 'raw' : 'md',
+                                        }))
+                                      }
+                                      title={shouldRenderMd ? 'Switch to raw text' : 'Render as Markdown'}
+                                      className="px-1.5 py-0.5 rounded border cursor-pointer"
+                                      style={{
+                                        background: 'var(--agy-bg)',
+                                        borderColor: 'var(--agy-border)',
+                                        color: 'var(--agy-fg-muted)',
+                                      }}
+                                    >
+                                      {shouldRenderMd ? 'Raw' : 'MD'}
+                                    </button>
+                                    {isTallContent && (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setStepExpandedHeight((prev) => {
+                                            const next = new Set(prev);
+                                            if (next.has(s.seq)) next.delete(s.seq);
+                                            else next.add(s.seq);
+                                            return next;
+                                          })
+                                        }
+                                        className="px-1.5 py-0.5 rounded border cursor-pointer"
+                                        style={{
+                                          background: 'var(--agy-bg)',
+                                          borderColor: 'var(--agy-border)',
+                                          color: 'var(--agy-fg-muted)',
+                                        }}
+                                      >
+                                        {isHeightExpanded ? 'Limit height' : 'Full height'}
+                                      </button>
+                                    )}
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleCopyStepContent(s.seq, displayContent)}
+                                      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border cursor-pointer"
+                                      style={{
+                                        background: 'var(--agy-bg)',
+                                        borderColor: 'var(--agy-border)',
+                                        color: 'var(--agy-fg-muted)',
+                                      }}
+                                    >
+                                      {copiedStepSeq === s.seq ? (
+                                        <Check className="w-3 h-3" style={{ color: 'var(--agy-success)' }} />
+                                      ) : (
+                                        <Copy className="w-3 h-3" />
+                                      )}
+                                      <span>{copiedStepSeq === s.seq ? 'Copied' : 'Copy'}</span>
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
                             )}
                           </div>
                         </div>

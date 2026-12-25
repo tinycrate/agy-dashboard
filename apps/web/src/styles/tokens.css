@@ -265,18 +265,27 @@ dialog.lightbox-dialog {
 }
 
 /* Rendered Markdown prose inside artifact viewer */
+.agy-prose {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
 .agy-prose h1 { font-size: 1.35rem; font-weight: 600; margin: 0.9rem 0 0.5rem; }
 .agy-prose h2 { font-size: 1.1rem; font-weight: 600; margin: 0.85rem 0 0.45rem; padding-bottom: 0.2rem; border-bottom: 1px solid var(--agy-border); }
 .agy-prose h3 { font-size: 0.98rem; font-weight: 600; margin: 0.7rem 0 0.35rem; }
 .agy-prose p { margin: 0.45rem 0; color: var(--agy-fg-2); }
 .agy-prose ul, .agy-prose ol { margin: 0.4rem 0; padding-left: 1.4rem; color: var(--agy-fg-2); }
 .agy-prose li { margin: 0.2rem 0; }
-.agy-prose a { color: var(--agy-primary); text-decoration: underline; }
+.agy-prose a { color: var(--agy-primary); text-decoration: underline; overflow-wrap: anywhere; }
+.agy-prose img { max-width: 100%; height: auto; border-radius: 6px; }
 .agy-prose code {
   font-size: 0.85em;
   padding: 0.1rem 0.32rem;
   border-radius: 4px;
   background: var(--agy-elevated);
+}
+.agy-prose :not(pre) > code {
+  overflow-wrap: anywhere;
 }
 .agy-prose pre {
   margin: 0.6rem 0;
@@ -284,12 +293,20 @@ dialog.lightbox-dialog {
   border-radius: 8px;
   background: var(--agy-bg);
   border: 1px solid var(--agy-border);
+  max-width: 100%;
   overflow-x: auto;
   font-size: 12px;
   line-height: 1.55;
 }
-.agy-prose pre code { padding: 0; background: none; }
-.agy-prose table { width: 100%; border-collapse: collapse; margin: 0.65rem 0; font-size: 12.5px; }
+.agy-prose pre code { padding: 0; background: none; white-space: pre; overflow-wrap: normal; }
+.agy-prose table {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+  border-collapse: collapse;
+  margin: 0.65rem 0;
+  font-size: 12.5px;
+}
 .agy-prose th, .agy-prose td { border: 1px solid var(--agy-border); padding: 0.35rem 0.55rem; text-align: left; }
 .agy-prose th { background: var(--agy-elevated); font-weight: 600; }
 .agy-prose blockquote {
@@ -299,6 +316,26 @@ dialog.lightbox-dialog {
   background: var(--agy-primary-soft);
   border-radius: 0 6px 6px 0;
 }
+.agy-prose-compact h1 { font-size: 1.05rem; margin: 0.5rem 0 0.25rem; }
+.agy-prose-compact h2 { font-size: 0.95rem; margin: 0.5rem 0 0.25rem; padding-bottom: 0.15rem; }
+.agy-prose-compact h3 { font-size: 0.87rem; margin: 0.4rem 0 0.2rem; }
+.agy-prose-compact p { margin: 0.3rem 0; }
+.agy-prose-compact p:first-child,
+.agy-prose-compact h1:first-child,
+.agy-prose-compact h2:first-child,
+.agy-prose-compact h3:first-child,
+.agy-prose-compact ul:first-child,
+.agy-prose-compact ol:first-child,
+.agy-prose-compact pre:first-child { margin-top: 0; }
+.agy-prose-compact p:last-child,
+.agy-prose-compact ul:last-child,
+.agy-prose-compact ol:last-child,
+.agy-prose-compact pre:last-child { margin-bottom: 0; }
+.agy-prose-compact ul, .agy-prose-compact ol { margin: 0.25rem 0; padding-left: 1.25rem; }
+.agy-prose-compact li { margin: 0.1rem 0; }
+.agy-prose-compact pre { margin: 0.4rem 0; padding: 0.5rem 0.7rem; font-size: 11.5px; }
+.agy-prose-compact table { margin: 0.4rem 0; font-size: 11.5px; }
+.agy-prose-compact blockquote { margin: 0.4rem 0; padding: 0.25rem 0.6rem; }
 
 @keyframes pulse-dot {
   0%, 100% { opacity: 1; transform: scale(1); }

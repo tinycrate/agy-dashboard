@@ -1,12 +1,16 @@
 import DOMPurify from 'dompurify';
 import { marked } from 'marked';
-import { useMemo } from 'react';
+import { memo, useMemo } from 'react';
 
 interface MarkdownViewProps {
   content: string;
+  compact?: boolean;
 }
 
-export function MarkdownView({ content }: MarkdownViewProps) {
+export const MarkdownView = memo(function MarkdownView({
+  content,
+  compact = false,
+}: MarkdownViewProps) {
   const html = useMemo(() => {
     const raw = marked.parse(content, { async: false, gfm: true, breaks: false }) as string;
     const clean = DOMPurify.sanitize(raw, { USE_PROFILES: { html: true } });
@@ -24,9 +28,9 @@ export function MarkdownView({ content }: MarkdownViewProps) {
 
   return (
     <div
-      className="agy-prose text-[13.5px] leading-relaxed break-words"
+      className={`agy-prose ${compact ? 'agy-prose-compact text-[12.5px] leading-normal' : 'text-[13.5px] leading-relaxed'} break-words`}
       // Sanitized strictly through DOMPurify above
       dangerouslySetInnerHTML={{ __html: html }}
     />
   );
-}
+});

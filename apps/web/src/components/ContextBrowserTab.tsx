@@ -18,6 +18,11 @@ import {
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { apiFetch } from '../lib/api';
 import { formatTokens } from '../lib/format';
+import {
+  copyTextToClipboard,
+  isDefaultMarkdownContextCategory,
+  prepareMarkdownContent,
+} from '../lib/markdownHelpers';
 import { ContextCompositionBar } from './ContextCompositionBar';
 import { MarkdownView } from './MarkdownView';
 
@@ -82,7 +87,7 @@ export function ContextBrowserTab({
   const [stepCache, setStepCache] = useState<Record<number, StepItem>>({});
   const [loadingSeq, setLoadingSeq] = useState<number | null>(null);
   const [itemError, setItemError] = useState<string | null>(null);
-  const [rawModeIds, setRawModeIds] = useState<Set<string>>(() => new Set());
+  const [renderModeOverrides, setRenderModeOverrides] = useState<Record<string, 'md' | 'raw'>>({});
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const copyTimerRef = useRef<number | null>(null);
 
@@ -95,7 +100,7 @@ export function ContextBrowserTab({
     setOpenMcps(new Set());
     setSearch('');
     setFlatLimit(INITIAL_FLAT_LIMIT);
-    setRawModeIds(new Set());
+    setRenderModeOverrides({});
   }, [conversationId]);
 
   // Sync incoming focusRequest from ContextGauge breakdown click-through / "Browse context →"
@@ -226,14 +231,11 @@ export function ContextBrowserTab({
   };
 
   const handleCopy = async (itemId: string, text: string) => {
-    try {
-      await navigator.clipboard.writeText(text);
-      setCopiedId(itemId);
-      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
-      copyTimerRef.current = window.setTimeout(() => setCopiedId(null), 1500);
-    } catch {
-      // ignore clipboard errors
-    }
+    const ok = await copyTextToClipboard(text);
+    if (!ok) return;
+    setCopiedId(itemId);
+    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = window.setTimeout(() => setCopiedId(null), 1500);
   };
 
   const renderItemRow = (item: ContextBrowserItem, barDenom: number, showCategoryBadge: boolean) => {
@@ -244,8 +246,9 @@ export function ContextBrowserTab({
     const usedDenom = Math.max(data?.actualContextTokens ?? 0, data?.estimatedTranscriptTokens ?? 0, 1);
     const pctUsed = (item.estimatedTokens / usedDenom) * 100;
     const barPct = Math.max(2, Math.min(100, (item.estimatedTokens / Math.max(1, barDenom)) * 100));
-    const supportsMarkdown = item.category === 'skills' || item.category === 'checkpoint_summary';
-    const isRaw = rawModeIds.has(item.id);
+    const defaultMd = isDefaultMarkdownContextCategory(item.category);
+    const effectiveMode: 'md' | 'raw' = renderModeOverrides[item.id] ?? (defaultMd ? 'md' : 'raw');
+    const isRenderedMd = effectiveMode === 'md';
     const bodyText = step ? getItemBodyText(item, step) : '';
 
     return (
@@ -307,21 +310,20 @@ export function ContextBrowserTab({
           <div className="border-t px-3 py-2.5 space-y-2" style={{ borderColor: 'var(--agy-border)', background: 'var(--agy-card)' }}>
             <div className="flex items-center justify-between gap-2 flex-wrap text-[11px]">
               <div className="flex items-center gap-2">
-                {supportsMarkdown && step && (
+                {step && bodyText.length > 0 && (
                   <button
                     type="button"
                     onClick={() =>
-                      setRawModeIds((prev) => {
-                        const next = new Set(prev);
-                        if (next.has(item.id)) next.delete(item.id);
-                        else next.add(item.id);
-                        return next;
-                      })
+                      setRenderModeOverrides((prev) => ({
+                        ...prev,
+                        [item.id]: isRenderedMd ? 'raw' : 'md',
+                      }))
                     }
                     className="px-2 py-0.5 rounded border cursor-pointer"
                     style={{ background: 'var(--agy-bg)', borderColor: 'var(--agy-border)', color: 'var(--agy-fg-2)' }}
+                    title={isRenderedMd ? 'Switch to raw text' : 'Render as Markdown'}
                   >
-                    {isRaw ? 'Rendered' : 'Raw'}
+                    {isRenderedMd ? 'Raw' : 'Rendered'}
                   </button>
                 )}
                 {step && (
@@ -357,9 +359,9 @@ export function ContextBrowserTab({
               </div>
             )}
             {step && (
-              supportsMarkdown && !isRaw ? (
-                <div className="max-h-96 overflow-y-auto p-3 rounded-lg border text-[12.5px]" style={{ background: 'var(--agy-bg)', borderColor: 'var(--agy-border)' }}>
-                  <MarkdownView content={bodyText} />
+              isRenderedMd && bodyText.length > 0 ? (
+                <div className="max-h-96 min-w-0 max-w-full overflow-y-auto p-3 rounded-lg border text-[12.5px]" style={{ background: 'var(--agy-bg)', borderColor: 'var(--agy-border)' }}>
+                  <MarkdownView content={prepareMarkdownContent(bodyText, item.category)} />
                 </div>
               ) : (
                 <pre
