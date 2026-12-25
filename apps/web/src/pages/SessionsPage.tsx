@@ -2,6 +2,7 @@ import type {
   AgentMessageItem,
   BrainArtifact,
   ChildConversationSummary,
+  ContextCompositionResponse,
   ConversationDetail,
   ConversationSummary,
   StepItem,
@@ -33,6 +34,7 @@ import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, use
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { CacheHitPopover } from '../components/CacheHitPopover';
 import { CacheTtlTab } from '../components/CacheTtlTab';
+import { ContextCompositionBar } from '../components/ContextCompositionBar';
 import { ContextGauge } from '../components/ContextGauge';
 import { ContextTrajectoryChart } from '../components/ContextTrajectoryChart';
 import { LightboxDialog } from '../components/LightboxDialog';
@@ -272,6 +274,13 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
   const [expandedSubagentIds, setExpandedSubagentIds] = useState<Set<string>>(() => new Set());
   const [showGantt, setShowGantt] = useState(false);
   const [subagentFilter, setSubagentFilter] = useState<'all' | 'running'>('all');
+
+  // On-demand context composition breakdown
+  const [compositionOpen, setCompositionOpen] = useState(false);
+  const [compositionData, setCompositionData] = useState<ContextCompositionResponse | null>(null);
+  const [compositionLoading, setCompositionLoading] = useState(false);
+  const [compositionError, setCompositionError] = useState<string | null>(null);
+  const lastCompositionFetchRef = useRef<{ id: string; stepCount: number } | null>(null);
 
   const [tasks, setTasks] = useState<TaskLogSummary[] | null>(null);
   const [selectedTask, setSelectedTask] = useState<TaskLogContentResponse | null>(null);
@@ -592,6 +601,11 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
       setExpandedSubagentIds(new Set());
       setShowGantt(false);
       setSubagentFilter('all');
+      setCompositionOpen(false);
+      setCompositionData(null);
+      setCompositionLoading(false);
+      setCompositionError(null);
+      lastCompositionFetchRef.current = null;
       setTasks(null);
       setSelectedTask(null);
       setMessages(null);
@@ -1026,6 +1040,44 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
 
     return () => ctrl.abort();
   }, [selectedId, tab, liveRefreshTick, queryKey, stepTypeFilter, errorsOnly, includeNonZeroExits, showUndone, debouncedStepSearch, detail?.stepCount, getTimelineScroller, captureVisibleAnchor]);
+
+  // On-demand fetch for context composition breakdown (only when opened)
+  useEffect(() => {
+    if (!selectedId || !compositionOpen) return;
+    const stepCount = detail?.stepCount ?? 0;
+    const isRunning = detail?.status === 'RUNNING';
+    const prev = lastCompositionFetchRef.current;
+    const needFetch =
+      !prev || prev.id !== selectedId || isRunning || prev.stepCount !== stepCount;
+    if (!needFetch) return;
+
+    const ctrl = new AbortController();
+    const isInitialForConv = !prev || prev.id !== selectedId;
+    if (isInitialForConv) {
+      setCompositionLoading(true);
+      setCompositionError(null);
+    }
+
+    apiFetch<ContextCompositionResponse>(
+      `/api/conversations/${selectedId}/context-composition`,
+      ctrl.signal,
+    )
+      .then((res) => {
+        if (ctrl.signal.aborted) return;
+        setCompositionData(res);
+        setCompositionError(null);
+        lastCompositionFetchRef.current = { id: selectedId, stepCount };
+      })
+      .catch((err) => {
+        if (ctrl.signal.aborted) return;
+        if (isInitialForConv) setCompositionError((err as Error).message || 'Failed to load breakdown');
+      })
+      .finally(() => {
+        if (!ctrl.signal.aborted && isInitialForConv) setCompositionLoading(false);
+      });
+
+    return () => ctrl.abort();
+  }, [selectedId, compositionOpen, streamVersion, detail?.status, detail?.stepCount]);
 
   // Lazy load non-Timeline tabs (Tasks / Messages / Artifacts)
   useEffect(() => {
@@ -1582,12 +1634,43 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                 <ModelBadge model={detail.latestModel} short={false} />
               </div>
 
-              <div className="p-3.5 rounded-xl border" style={{ background: 'var(--agy-card)' }}>
+              <div className="p-3.5 rounded-xl border space-y-2.5" style={{ background: 'var(--agy-card)' }}>
                 <ContextGauge
                   metrics={detail.contextMetrics}
                   showCompactionBadge
                   cacheHitByModel={detail.cacheHitByModel}
                 />
+                {detail.contextMetrics.currentContextTokens > 0 && (
+                  <>
+                    <div className="flex justify-end">
+                      <button
+                        type="button"
+                        aria-expanded={compositionOpen}
+                        onClick={() => setCompositionOpen((v) => !v)}
+                        className="text-[11.5px] font-medium hover:underline cursor-pointer"
+                        style={{ color: compositionOpen ? 'var(--agy-primary)' : 'var(--agy-fg-muted)' }}
+                      >
+                        {compositionOpen ? 'Context breakdown ▴' : 'Context breakdown ▾'}
+                      </button>
+                    </div>
+                    {compositionOpen && (
+                      <div className="pt-2.5 border-t" style={{ borderColor: 'var(--agy-border)' }}>
+                        {compositionLoading && !compositionData && (
+                          <div className="space-y-2 py-1" aria-label="Loading context breakdown">
+                            <div className="h-3 rounded-full animate-pulse" style={{ background: 'var(--agy-bg)' }} />
+                            <div className="h-5 w-2/3 rounded animate-pulse" style={{ background: 'var(--agy-bg)' }} />
+                          </div>
+                        )}
+                        {compositionError && !compositionData && (
+                          <div className="text-[11.5px]" style={{ color: 'var(--agy-error)' }}>
+                            {compositionError}
+                          </div>
+                        )}
+                        {compositionData && <ContextCompositionBar data={compositionData} />}
+                      </div>
+                    )}
+                  </>
+                )}
               </div>
             </div>
 

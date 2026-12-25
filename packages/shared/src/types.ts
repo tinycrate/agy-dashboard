@@ -717,3 +717,33 @@ export interface SSEEvent {
   stateVersion: number;
   timestamp: string;
 }
+
+export type ContextCompositionCategoryKey =
+  | 'tool_outputs'
+  | 'system_overhead'
+  | 'system_messages'
+  | 'tool_calls'
+  | 'assistant_text'
+  | 'thinking'
+  | 'checkpoint_summary'
+  | 'skills'
+  | 'user_input';
+
+export interface ContextCompositionCategory {
+  key: ContextCompositionCategoryKey;
+  label: string;
+  color: string;
+  estimatedTokens: number;
+  pct: number;
+  itemCount?: number;
+}
+
+export interface ContextCompositionResponse {
+  conversationId: string;
+  actualContextTokens: number;
+  estimatedTranscriptTokens: number;
+  sinceCheckpointStep: number | null;
+  sourceFile: 'transcript_full' | 'transcript';
+  mediaCount: number;
+  categories: ContextCompositionCategory[];
+}

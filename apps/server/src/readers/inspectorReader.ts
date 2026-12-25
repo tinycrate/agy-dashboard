@@ -4,6 +4,9 @@ import { createInterface } from 'node:readline';
 import type {
   AgentMessageItem,
   BrainArtifact,
+  ContextCompositionCategory,
+  ContextCompositionCategoryKey,
+  ContextCompositionResponse,
   StepItem,
   StepMinimapItem,
   StepsResponse,
@@ -18,6 +21,28 @@ const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif']);
 const MARKDOWN_EXTS = new Set(['.md', '.markdown', '.txt']);
 const MAX_PARSED_CACHE = 4;
 const MAX_FULL_STEP_CHARS = 512_000;
+
+const CONTEXT_COMPOSITION_META: Record<ContextCompositionCategoryKey, { label: string; color: string }> = {
+  tool_outputs: { label: 'Tool Outputs', color: '#fb923c' },
+  system_overhead: { label: 'System / Schemas / Rules', color: '#64748b' },
+  system_messages: { label: 'System Messages', color: '#34d399' },
+  tool_calls: { label: 'Tool Calls', color: '#38bdf8' },
+  assistant_text: { label: 'Assistant Text', color: '#8ab4f8' },
+  thinking: { label: 'Thinking', color: '#c084fc' },
+  checkpoint_summary: { label: 'Checkpoint Summary', color: '#f59e0b' },
+  skills: { label: 'Skills', color: '#2dd4bf' },
+  user_input: { label: 'User Input', color: '#60a5fa' },
+};
+
+function isSkillReadCall(name: string, args: unknown): boolean {
+  if (name !== 'read_file' && name !== 'view_file') return false;
+  if (!args || typeof args !== 'object') return false;
+  const rec = args as Record<string, unknown>;
+  const raw = rec.Path ?? rec.AbsolutePath ?? rec.path ?? rec.file_path ?? '';
+  const pathStr = typeof raw === 'string' ? raw : '';
+  const lower = pathStr.toLowerCase();
+  return lower.includes('skill.md') || lower.includes('/skills/') || lower.includes('\\skills\\');
+}
 
 const MIME_BY_EXT: Record<string, string> = {
   '.png': 'image/png',
@@ -377,6 +402,277 @@ export class InspectorReader {
       rl.close();
       input.destroy();
     }
+  }
+
+  async getContextComposition(convId: string): Promise<ContextCompositionResponse | null> {
+    if (!this.assertValidConvId(convId)) return null;
+    const logsDir = join(this.appDataDir, 'brain', convId, '.system_generated', 'logs');
+    const fullPath = join(logsDir, 'transcript_full.jsonl');
+    const compactPath = join(logsDir, 'transcript.jsonl');
+    const hasFull = existsSync(fullPath);
+    const hasCompact = !hasFull && existsSync(compactPath);
+    const sourceFile: 'transcript_full' | 'transcript' = hasFull ? 'transcript_full' : 'transcript';
+
+    if (!hasFull && !hasCompact) {
+      return {
+        conversationId: convId,
+        actualContextTokens: 0,
+        estimatedTranscriptTokens: 0,
+        sinceCheckpointStep: null,
+        sourceFile,
+        mediaCount: 0,
+        categories: [],
+      };
+    }
+
+    interface LightRecord {
+      stepIndex: number;
+      type: string;
+      contentChars: number;
+      errorChars: number;
+      thinkingChars: number;
+      toolArgsChars: number;
+      mediaCount: number;
+      inputTokens: number;
+      cacheReadTokens: number;
+      outputTokens: number;
+      isSkillOutput: boolean;
+      undone?: boolean;
+    }
+
+    const records: LightRecord[] = [];
+    let pendingIsSkill: boolean[] = [];
+    let pendingIdx = 0;
+    let prevStepIndex: number | null = null;
+
+    const targetPath = hasFull ? fullPath : compactPath;
+    const input = createReadStream(targetPath, { encoding: 'utf-8' });
+    const rl = createInterface({ input, crlfDelay: Infinity });
+    try {
+      for await (const line of rl) {
+        if (!line.trim()) continue;
+        let obj: Record<string, unknown>;
+        try {
+          obj = JSON.parse(line) as Record<string, unknown>;
+        } catch {
+          continue;
+        }
+        const stepIndex = typeof obj.step_index === 'number' ? obj.step_index : 0;
+        const type = typeof obj.type === 'string' ? obj.type : 'UNKNOWN';
+
+        if (prevStepIndex !== null && stepIndex <= prevStepIndex) {
+          pendingIsSkill = [];
+          pendingIdx = 0;
+        }
+        prevStepIndex = stepIndex;
+
+        const contentChars = typeof obj.content === 'string' ? obj.content.length : 0;
+        const errorChars = typeof obj.error === 'string' ? obj.error.length : 0;
+        const thinkingChars = typeof obj.thinking === 'string' ? obj.thinking.length : 0;
+        const mediaCount = Array.isArray(obj.media) ? obj.media.length : 0;
+        const inputTokens = typeof obj.input_tokens === 'number' ? obj.input_tokens : 0;
+        const cacheReadTokens = typeof obj.cache_read_tokens === 'number' ? obj.cache_read_tokens : 0;
+        const outputTokens = typeof obj.output_tokens === 'number' ? obj.output_tokens : 0;
+
+        let toolArgsChars = 0;
+        if (type === 'PLANNER_RESPONSE' && Array.isArray(obj.tool_calls) && obj.tool_calls.length > 0) {
+          const skillsFlags: boolean[] = [];
+          for (const tc of obj.tool_calls) {
+            const rec = (tc ?? {}) as { name?: unknown; args?: unknown };
+            const name = typeof rec.name === 'string' ? rec.name : 'unknown';
+            skillsFlags.push(isSkillReadCall(name, rec.args));
+            try {
+              toolArgsChars += JSON.stringify(tc).length;
+            } catch {
+              toolArgsChars += name.length;
+            }
+          }
+          pendingIsSkill = skillsFlags;
+          pendingIdx = 0;
+        }
+
+        let isSkillOutput = false;
+        if (type === 'GENERIC' && pendingIdx < pendingIsSkill.length) {
+          isSkillOutput = Boolean(pendingIsSkill[pendingIdx]);
+          pendingIdx += 1;
+        }
+
+        records.push({
+          stepIndex,
+          type,
+          contentChars,
+          errorChars,
+          thinkingChars,
+          toolArgsChars,
+          mediaCount,
+          inputTokens,
+          cacheReadTokens,
+          outputTokens,
+          isSkillOutput,
+        });
+      }
+    } finally {
+      rl.close();
+      input.destroy();
+    }
+
+    // O(N) reverse pass to discard rewound/undone steps
+    let minActive = Infinity;
+    for (let i = records.length - 1; i >= 0; i--) {
+      if (records[i]!.stepIndex >= minActive) {
+        records[i]!.undone = true;
+      } else {
+        minActive = records[i]!.stepIndex;
+      }
+    }
+
+    const active = records.filter((r) => !r.undone);
+    if (active.length === 0) {
+      return {
+        conversationId: convId,
+        actualContextTokens: 0,
+        estimatedTranscriptTokens: 0,
+        sinceCheckpointStep: null,
+        sourceFile,
+        mediaCount: 0,
+        categories: [],
+      };
+    }
+
+    let lastCpIdx = -1;
+    for (let i = active.length - 1; i >= 0; i--) {
+      if (active[i]!.type === 'CHECKPOINT') {
+        lastCpIdx = i;
+        break;
+      }
+    }
+    const sinceCheckpointStep = lastCpIdx >= 0 ? active[lastCpIdx]!.stepIndex : null;
+    const slice = lastCpIdx >= 0 ? active.slice(lastCpIdx) : active;
+
+    let actualContextTokens = 0;
+    for (let i = slice.length - 1; i >= 0; i--) {
+      const r = slice[i]!;
+      if (r.type === 'CHECKPOINT') {
+        actualContextTokens = r.outputTokens;
+        break;
+      }
+      if (r.type === 'PLANNER_RESPONSE' && r.inputTokens + r.cacheReadTokens > 0) {
+        actualContextTokens = r.inputTokens + r.cacheReadTokens;
+        break;
+      }
+    }
+
+    const charsByKey: Record<ContextCompositionCategoryKey, number> = {
+      tool_outputs: 0,
+      system_overhead: 0,
+      system_messages: 0,
+      tool_calls: 0,
+      assistant_text: 0,
+      thinking: 0,
+      checkpoint_summary: 0,
+      skills: 0,
+      user_input: 0,
+    };
+    const itemsByKey: Partial<Record<ContextCompositionCategoryKey, number>> = {};
+    const incItem = (key: ContextCompositionCategoryKey) => {
+      itemsByKey[key] = (itemsByKey[key] ?? 0) + 1;
+    };
+
+    let mediaCount = 0;
+    for (const r of slice) {
+      if (r.type === 'CHECKPOINT') {
+        if (r.contentChars > 0) {
+          charsByKey.checkpoint_summary += r.contentChars;
+          incItem('checkpoint_summary');
+        }
+      } else if (r.type === 'USER_INPUT') {
+        if (r.contentChars > 0) {
+          charsByKey.user_input += r.contentChars;
+          incItem('user_input');
+        }
+        mediaCount += r.mediaCount;
+      } else if (r.type === 'PLANNER_RESPONSE') {
+        if (r.contentChars > 0) {
+          charsByKey.assistant_text += r.contentChars;
+          incItem('assistant_text');
+        }
+        if (r.thinkingChars > 0) {
+          charsByKey.thinking += r.thinkingChars;
+          incItem('thinking');
+        }
+        if (r.toolArgsChars > 0) {
+          charsByKey.tool_calls += r.toolArgsChars;
+          incItem('tool_calls');
+        }
+      } else if (r.type === 'GENERIC') {
+        const total = r.contentChars + r.errorChars;
+        if (total > 0) {
+          if (r.isSkillOutput) {
+            charsByKey.skills += total;
+            incItem('skills');
+          } else {
+            charsByKey.tool_outputs += total;
+            incItem('tool_outputs');
+          }
+        }
+        mediaCount += r.mediaCount;
+      } else if (r.type === 'SYSTEM_MESSAGE') {
+        if (r.contentChars > 0) {
+          charsByKey.system_messages += r.contentChars;
+          incItem('system_messages');
+        }
+      }
+    }
+
+    const transcriptKeys: ContextCompositionCategoryKey[] = [
+      'tool_outputs',
+      'system_messages',
+      'tool_calls',
+      'assistant_text',
+      'thinking',
+      'checkpoint_summary',
+      'skills',
+      'user_input',
+    ];
+
+    let estimatedTranscriptTokens = 0;
+    const estByKey: Partial<Record<ContextCompositionCategoryKey, number>> = {};
+    for (const k of transcriptKeys) {
+      const est = Math.round(charsByKey[k] / 4);
+      estByKey[k] = est;
+      estimatedTranscriptTokens += est;
+    }
+
+    const overhead = Math.max(0, actualContextTokens - estimatedTranscriptTokens);
+    estByKey.system_overhead = overhead;
+    const denom = Math.max(actualContextTokens, estimatedTranscriptTokens, 1);
+
+    const allKeys: ContextCompositionCategoryKey[] = [...transcriptKeys, 'system_overhead'];
+    const categories: ContextCompositionCategory[] = allKeys
+      .map((key) => {
+        const estimatedTokens = estByKey[key] ?? 0;
+        const meta = CONTEXT_COMPOSITION_META[key];
+        return {
+          key,
+          label: meta.label,
+          color: meta.color,
+          estimatedTokens,
+          pct: Math.round((estimatedTokens / denom) * 1000) / 10,
+          ...(itemsByKey[key] !== undefined ? { itemCount: itemsByKey[key] } : {}),
+        };
+      })
+      .filter((c) => c.estimatedTokens > 0)
+      .sort((a, b) => b.estimatedTokens - a.estimatedTokens);
+
+    return {
+      conversationId: convId,
+      actualContextTokens,
+      estimatedTranscriptTokens,
+      sinceCheckpointStep,
+      sourceFile,
+      mediaCount,
+      categories,
+    };
   }
 
   getMinimap(

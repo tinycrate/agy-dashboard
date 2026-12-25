@@ -217,6 +217,12 @@ export async function buildApp(config: AppConfig, opts?: { startPoller?: boolean
     return { conversationId: req.params.id, minimap: res.minimap, undoneCount: res.undoneCount };
   });
 
+  app.get<{ Params: { id: string } }>(p('/api/conversations/:id/context-composition'), async (req, reply) => {
+    const res = await state.inspector.getContextComposition(req.params.id);
+    if (!res) return reply.code(400).send({ error: 'Invalid conversation ID' });
+    return res;
+  });
+
   app.get<{ Params: { id: string } }>(p('/api/conversations/:id/tasks'), async (req, reply) => {
     const tasks = state.inspector.listTasks(req.params.id);
     if (!tasks) return reply.code(400).send({ error: 'Invalid conversation ID' });

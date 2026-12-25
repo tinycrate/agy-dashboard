@@ -196,4 +196,70 @@ describe('InspectorReader pairing, order=desc, errorsOnly & minimap (Bug #13, FR
     const defaultErrs = reader.getSteps(cid, { order: 'asc', errorsOnly: true })!;
     expect(defaultErrs.steps.map((s) => s.stepIndex)).toEqual([1, 2, 3, 4]);
   });
+
+  it('computes on-demand context composition resetting at checkpoint, excluding undone turns, classifying skills, and computing residual overhead', async () => {
+    const appData = makeTmp();
+    const cid = '66666666-7777-8888-9999-aaaaaaaaaaaa';
+    const logsDir = join(appData, 'brain', cid, '.system_generated', 'logs');
+    mkdirSync(logsDir, { recursive: true });
+
+    const lines = [
+      // Pre-checkpoint step (should be ignored after checkpoint #2)
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', status: 'DONE', content: 'x'.repeat(4000) }),
+      JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'old', input_tokens: 500, cache_read_tokens: 0, output_tokens: 100 }),
+      // Active checkpoint #2 (1000 chars = ~250 est tokens)
+      JSON.stringify({ step_index: 2, type: 'CHECKPOINT', status: 'DONE', content: 'c'.repeat(400), output_tokens: 1000 }),
+      // Rewound/undone step at step_index 3 (should be excluded!)
+      JSON.stringify({ step_index: 3, type: 'USER_INPUT', status: 'DONE', content: 'u'.repeat(8000) }),
+      // Active revision starting at step_index 3
+      JSON.stringify({ step_index: 3, type: 'USER_INPUT', status: 'DONE', content: 'q'.repeat(200), media: [{ path: '/shot.png' }] }),
+      JSON.stringify({
+        step_index: 4,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        content: 'a'.repeat(120),
+        thinking: 't'.repeat(80),
+        input_tokens: 300,
+        cache_read_tokens: 1700,
+        output_tokens: 50,
+        tool_calls: [
+          { name: 'read_file', args: { Path: '/repo/.agents/skills/demo/SKILL.md' } },
+          { name: 'run_command', args: { CommandLine: 'ls' } },
+        ],
+      }),
+      // Paired with SKILL.md read -> skills
+      JSON.stringify({ step_index: 5, type: 'GENERIC', status: 'DONE', content: 's'.repeat(400) }),
+      // Paired with run_command -> tool_outputs
+      JSON.stringify({ step_index: 6, type: 'GENERIC', status: 'DONE', content: 'o'.repeat(600), media: [{ path: '/out.png' }] }),
+      JSON.stringify({ step_index: 7, type: 'SYSTEM_MESSAGE', status: 'DONE', content: 'm'.repeat(200) }),
+    ];
+    writeFileSync(join(logsDir, 'transcript_full.jsonl'), lines.join('\n') + '\n');
+
+    const reader = new InspectorReader(appData);
+    const comp = (await reader.getContextComposition(cid))!;
+    expect(comp.sourceFile).toBe('transcript_full');
+    expect(comp.sinceCheckpointStep).toBe(2);
+    expect(comp.actualContextTokens).toBe(2000);
+    expect(comp.mediaCount).toBe(2);
+
+    const byKey = new Map(comp.categories.map((c) => [c.key, c]));
+    expect(byKey.get('checkpoint_summary')?.estimatedTokens).toBe(100);
+    expect(byKey.get('user_input')?.estimatedTokens).toBe(50);
+    expect(byKey.get('assistant_text')?.estimatedTokens).toBe(30);
+    expect(byKey.get('thinking')?.estimatedTokens).toBe(20);
+    expect(byKey.get('skills')?.estimatedTokens).toBe(100);
+    expect(byKey.get('tool_outputs')?.estimatedTokens).toBe(150);
+    expect(byKey.get('system_messages')?.estimatedTokens).toBe(50);
+    expect(byKey.get('tool_calls')?.estimatedTokens).toBeGreaterThan(0);
+
+    const expectedResidual = 2000 - comp.estimatedTranscriptTokens;
+    expect(expectedResidual).toBeGreaterThan(0);
+    expect(byKey.get('system_overhead')?.estimatedTokens).toBe(expectedResidual);
+
+    // Categories sorted descending
+    for (let i = 1; i < comp.categories.length; i++) {
+      expect(comp.categories[i - 1]!.estimatedTokens).toBeGreaterThanOrEqual(comp.categories[i]!.estimatedTokens);
+    }
+    expect(await reader.getContextComposition('not-a-uuid')).toBeNull();
+  });
 });
