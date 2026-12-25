@@ -30,7 +30,7 @@ const MIME_BY_EXT: Record<string, string> = {
   '.txt': 'text/plain; charset=utf-8',
 };
 
-function sanitizeStep(raw: Record<string, unknown>): StepItem {
+function sanitizeStep(raw: Record<string, unknown>, seq = 0): StepItem {
   const rawCalls = Array.isArray(raw.tool_calls) ? raw.tool_calls : [];
   const toolCalls: ToolCallItem[] = rawCalls.map((c) => {
     const obj = (c ?? {}) as { name?: unknown; args?: unknown };
@@ -47,6 +47,7 @@ function sanitizeStep(raw: Record<string, unknown>): StepItem {
 
   return {
     stepIndex: typeof raw.step_index === 'number' ? raw.step_index : 0,
+    seq,
     source: typeof raw.source === 'string' ? raw.source : 'UNKNOWN',
     type: typeof raw.type === 'string' ? raw.type : 'UNKNOWN',
     status: typeof raw.status === 'string' ? raw.status : 'DONE',
@@ -97,15 +98,22 @@ function isStepError(step: StepItem): boolean {
   return Boolean(step.error || step.status === 'ERROR' || (step.exitCode !== null && step.exitCode !== 0));
 }
 
-function parseTranscriptAscending(rawText: string): { steps: StepItem[]; minimap: StepMinimapItem[] } {
+function parseTranscriptAscending(rawText: string): {
+  steps: StepItem[];
+  minimap: StepMinimapItem[];
+  undoneCount: number;
+} {
   const lines = rawText.split('\n');
   const steps: StepItem[] = [];
 
   // CRITICAL: Pair PLANNER_RESPONSE.tool_calls[] -> subsequent GENERIC steps in ascending order FIRST!
+  // Reset pending tool calls on rewind so tool pairing never bleeds across rewound revisions.
   let pendingToolCalls: ToolCallItem[] = [];
   let pendingIdx = 0;
+  let prevStepIndex: number | null = null;
 
-  for (const line of lines) {
+  for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
+    const line = lines[lineIdx]!;
     if (!line.trim()) continue;
     let obj: Record<string, unknown>;
     try {
@@ -113,7 +121,13 @@ function parseTranscriptAscending(rawText: string): { steps: StepItem[]; minimap
     } catch {
       continue;
     }
-    const step = sanitizeStep(obj);
+    const step = sanitizeStep(obj, lineIdx);
+    if (prevStepIndex !== null && step.stepIndex <= prevStepIndex) {
+      pendingToolCalls = [];
+      pendingIdx = 0;
+    }
+    prevStepIndex = step.stepIndex;
+
     if (step.type === 'PLANNER_RESPONSE') {
       pendingToolCalls = step.toolCalls;
       pendingIdx = 0;
@@ -125,6 +139,33 @@ function parseTranscriptAscending(rawText: string): { steps: StepItem[]; minimap
       pendingIdx += 1;
     }
     steps.push(step);
+  }
+
+  // O(N) reverse pass: any step whose stepIndex >= minActive seen later is undone/rewound
+  let minActive = Infinity;
+  let undoneCount = 0;
+  for (let i = steps.length - 1; i >= 0; i--) {
+    if (steps[i]!.stepIndex >= minActive) {
+      steps[i]!.undone = true;
+      undoneCount += 1;
+    } else {
+      minActive = steps[i]!.stepIndex;
+    }
+  }
+
+  // Assign contiguous rewindGroup (1, 2, ...) to each consecutive run of undone steps
+  let groupId = 0;
+  let inUndoneRun = false;
+  for (let i = 0; i < steps.length; i++) {
+    if (steps[i]!.undone) {
+      if (!inUndoneRun) {
+        groupId += 1;
+        inUndoneRun = true;
+      }
+      steps[i]!.rewindGroup = groupId;
+    } else {
+      inUndoneRun = false;
+    }
   }
 
   // Compute durations (GENERIC Created/Completed preferred; else delta to next step)
@@ -148,6 +189,8 @@ function parseTranscriptAscending(rawText: string): { steps: StepItem[]; minimap
 
     minimap.push({
       stepIndex: s.stepIndex,
+      seq: s.seq,
+      ...(s.undone ? { undone: true, rewindGroup: s.rewindGroup } : {}),
       type: s.type,
       model: s.model,
       status: s.status,
@@ -160,13 +203,14 @@ function parseTranscriptAscending(rawText: string): { steps: StepItem[]; minimap
     });
   }
 
-  return { steps, minimap };
+  return { steps, minimap, undoneCount };
 }
 
 interface ParsedTranscriptCacheEntry {
   sig: string;
   steps: StepItem[];
   minimap: StepMinimapItem[];
+  undoneCount: number;
 }
 
 /**
@@ -194,17 +238,17 @@ export class InspectorReader {
     }
   }
 
-  private loadParsed(convId: string): { steps: StepItem[]; minimap: StepMinimapItem[] } {
+  private loadParsed(convId: string): { steps: StepItem[]; minimap: StepMinimapItem[]; undoneCount: number } {
     const path = join(this.appDataDir, 'brain', convId, '.system_generated', 'logs', 'transcript.jsonl');
     if (!existsSync(path)) {
-      return { steps: [], minimap: [] };
+      return { steps: [], minimap: [], undoneCount: 0 };
     }
     let sig = '';
     try {
       const st = statSync(path);
       sig = `${convId}:${st.size}:${st.mtimeMs}`;
     } catch {
-      return { steps: [], minimap: [] };
+      return { steps: [], minimap: [], undoneCount: 0 };
     }
 
     const cached = this.parsedCache.get(convId);
@@ -257,9 +301,9 @@ export class InspectorReader {
     return safe;
   }
 
-  async getFullStep(convId: string, stepIndex: number): Promise<StepsResponse | null> {
+  async getFullStep(convId: string, stepIndex: number, seq?: number): Promise<StepsResponse | null> {
     if (!this.assertValidConvId(convId)) return null;
-    if (!Number.isFinite(stepIndex)) return null;
+    if (seq === undefined && !Number.isFinite(stepIndex)) return null;
     const fullPath = join(this.appDataDir, 'brain', convId, '.system_generated', 'logs', 'transcript_full.jsonl');
     if (!existsSync(fullPath)) {
       return { conversationId: convId, totalSteps: 0, offset: 0, limit: 1, steps: [], isFull: true };
@@ -267,8 +311,11 @@ export class InspectorReader {
 
     const input = createReadStream(fullPath, { encoding: 'utf-8' });
     const rl = createInterface({ input, crlfDelay: Infinity });
+    let lastMatch: { obj: Record<string, unknown>; lineIdx: number } | null = null;
+    let lineIdx = -1;
     try {
       for await (const line of rl) {
+        lineIdx += 1;
         if (!line.trim()) continue;
         let obj: Record<string, unknown>;
         try {
@@ -276,23 +323,46 @@ export class InspectorReader {
         } catch {
           continue;
         }
-        if (obj.step_index === stepIndex) {
-          const step = sanitizeStep(obj);
-          if (step.content.length > MAX_FULL_STEP_CHARS) {
-            step.content = `${step.content.slice(0, MAX_FULL_STEP_CHARS)}\n\n… [truncated at ${MAX_FULL_STEP_CHARS.toLocaleString()} chars]`;
+        if (seq !== undefined) {
+          if (lineIdx === seq) {
+            const step = sanitizeStep(obj, lineIdx);
+            if (step.content.length > MAX_FULL_STEP_CHARS) {
+              step.content = `${step.content.slice(0, MAX_FULL_STEP_CHARS)}\n\n… [truncated at ${MAX_FULL_STEP_CHARS.toLocaleString()} chars]`;
+            }
+            if (step.thinking && step.thinking.length > MAX_FULL_STEP_CHARS) {
+              step.thinking = `${step.thinking.slice(0, MAX_FULL_STEP_CHARS)}\n\n… [truncated at ${MAX_FULL_STEP_CHARS.toLocaleString()} chars]`;
+            }
+            return {
+              conversationId: convId,
+              totalSteps: 1,
+              offset: 0,
+              limit: 1,
+              steps: [step],
+              isFull: true,
+            };
           }
-          if (step.thinking && step.thinking.length > MAX_FULL_STEP_CHARS) {
-            step.thinking = `${step.thinking.slice(0, MAX_FULL_STEP_CHARS)}\n\n… [truncated at ${MAX_FULL_STEP_CHARS.toLocaleString()} chars]`;
-          }
-          return {
-            conversationId: convId,
-            totalSteps: 1,
-            offset: 0,
-            limit: 1,
-            steps: [step],
-            isFull: true,
-          };
+          continue;
         }
+        if (obj.step_index === stepIndex) {
+          lastMatch = { obj, lineIdx };
+        }
+      }
+      if (lastMatch) {
+        const step = sanitizeStep(lastMatch.obj, lastMatch.lineIdx);
+        if (step.content.length > MAX_FULL_STEP_CHARS) {
+          step.content = `${step.content.slice(0, MAX_FULL_STEP_CHARS)}\n\n… [truncated at ${MAX_FULL_STEP_CHARS.toLocaleString()} chars]`;
+        }
+        if (step.thinking && step.thinking.length > MAX_FULL_STEP_CHARS) {
+          step.thinking = `${step.thinking.slice(0, MAX_FULL_STEP_CHARS)}\n\n… [truncated at ${MAX_FULL_STEP_CHARS.toLocaleString()} chars]`;
+        }
+        return {
+          conversationId: convId,
+          totalSteps: 1,
+          offset: 0,
+          limit: 1,
+          steps: [step],
+          isFull: true,
+        };
       }
       return { conversationId: convId, totalSteps: 0, offset: 0, limit: 1, steps: [], isFull: true };
     } finally {
@@ -301,9 +371,14 @@ export class InspectorReader {
     }
   }
 
-  getMinimap(convId: string): StepMinimapItem[] | null {
+  getMinimap(
+    convId: string,
+    opts?: { includeUndone?: boolean },
+  ): { minimap: StepMinimapItem[]; undoneCount: number } | null {
     if (!this.assertValidConvId(convId)) return null;
-    return this.loadParsed(convId).minimap;
+    const parsed = this.loadParsed(convId);
+    const minimap = opts?.includeUndone ? parsed.minimap : parsed.minimap.filter((m) => !m.undone);
+    return { minimap, undoneCount: parsed.undoneCount };
   }
 
   getSteps(
@@ -316,50 +391,59 @@ export class InspectorReader {
       errorsOnly?: boolean;
       order?: 'asc' | 'desc';
       includeMinimap?: boolean;
+      includeUndone?: boolean;
       stepIndex?: number;
+      seq?: number;
       full?: boolean;
     },
   ): StepsResponse | null {
     if (!this.assertValidConvId(convId)) return null;
-    const useFull = Boolean(opts.full && typeof opts.stepIndex === 'number');
-    if (useFull) {
-      const fullPath = join(this.appDataDir, 'brain', convId, '.system_generated', 'logs', 'transcript_full.jsonl');
-      if (!existsSync(fullPath)) {
-        return { conversationId: convId, totalSteps: 0, offset: 0, limit: 1, steps: [], isFull: true };
-      }
-      const lines = readFileSync(fullPath, 'utf-8').split('\n');
-      for (const line of lines) {
-        if (!line.trim()) continue;
-        try {
-          const obj = JSON.parse(line) as Record<string, unknown>;
-          if (obj.step_index === opts.stepIndex) {
-            return {
-              conversationId: convId,
-              totalSteps: 1,
-              offset: 0,
-              limit: 1,
-              steps: [sanitizeStep(obj)],
-              isFull: true,
-            };
-          }
-        } catch {
-          continue;
-        }
-      }
-      return { conversationId: convId, totalSteps: 0, offset: 0, limit: 1, steps: [], isFull: true };
-    }
 
-    const { steps: allPaired, minimap } = this.loadParsed(convId);
+    const { steps: allPaired, minimap: allMinimap, undoneCount } = this.loadParsed(convId);
+    const includeUndone = Boolean(opts.includeUndone);
+    const visibleMinimap = includeUndone ? allMinimap : allMinimap.filter((m) => !m.undone);
 
-    if (typeof opts.stepIndex === 'number') {
-      const found = allPaired.find((s) => s.stepIndex === opts.stepIndex);
+    if (opts.seq !== undefined) {
+      const found = allPaired.find((s) => s.seq === opts.seq);
       return {
         conversationId: convId,
         totalSteps: found ? 1 : 0,
         offset: 0,
         limit: 1,
         steps: found ? [found] : [],
-        minimap: opts.includeMinimap ? minimap : undefined,
+        minimap: opts.includeMinimap ? visibleMinimap : undefined,
+        undoneCount,
+        isFull: false,
+      };
+    }
+
+    if (typeof opts.stepIndex === 'number') {
+      // Prefer the last active (!undone) revision, falling back to the last matching stepIndex
+      let found: StepItem | undefined;
+      for (let i = allPaired.length - 1; i >= 0; i--) {
+        const s = allPaired[i]!;
+        if (s.stepIndex === opts.stepIndex && !s.undone) {
+          found = s;
+          break;
+        }
+      }
+      if (!found) {
+        for (let i = allPaired.length - 1; i >= 0; i--) {
+          const s = allPaired[i]!;
+          if (s.stepIndex === opts.stepIndex) {
+            found = s;
+            break;
+          }
+        }
+      }
+      return {
+        conversationId: convId,
+        totalSteps: found ? 1 : 0,
+        offset: 0,
+        limit: 1,
+        steps: found ? [found] : [],
+        minimap: opts.includeMinimap ? visibleMinimap : undefined,
+        undoneCount,
         isFull: false,
       };
     }
@@ -369,6 +453,7 @@ export class InspectorReader {
     const errorsOnly = Boolean(opts.errorsOnly);
 
     const filtered = allPaired.filter((s) => {
+      if (!includeUndone && s.undone) return false;
       if (typeFilter && s.type.toUpperCase() !== typeFilter) return false;
       if (errorsOnly && !isStepError(s)) return false;
       if (searchLower) {
@@ -392,7 +477,8 @@ export class InspectorReader {
       limit,
       order,
       steps: ordered.slice(offset, offset + limit),
-      minimap: opts.includeMinimap ? minimap : undefined,
+      minimap: opts.includeMinimap ? visibleMinimap : undefined,
+      undoneCount,
       isFull: false,
     };
   }

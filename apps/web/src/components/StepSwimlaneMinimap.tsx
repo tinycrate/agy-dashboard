@@ -8,9 +8,10 @@ import { useModelCatalog } from '../lib/modelCatalog';
 interface StepSwimlaneMinimapProps {
   minimap: StepMinimapItem[];
   childrenList: ConversationSummary[];
-  onJumpToStep: (stepIndex: number) => void;
+  onJumpToStep: (stepIndex: number, seq?: number) => void;
   activeStepIndex?: number | null;
-  loadedStepRange?: { min: number; max: number } | null;
+  activeSeq?: number | null;
+  loadedSeqRange?: { min: number; max: number } | null;
 }
 
 export function StepSwimlaneMinimap({
@@ -18,7 +19,8 @@ export function StepSwimlaneMinimap({
   childrenList,
   onJumpToStep,
   activeStepIndex = null,
-  loadedStepRange = null,
+  activeSeq = null,
+  loadedSeqRange = null,
 }: StepSwimlaneMinimapProps) {
   useModelCatalog();
   const [widthMode, setWidthMode] = useState<'steps' | 'duration'>('steps');
@@ -54,12 +56,12 @@ export function StepSwimlaneMinimap({
   }, [minimap, widthMode]);
 
   const bracket = useMemo(() => {
-    if (!loadedStepRange || segments.length === 0) return null;
+    if (!loadedSeqRange || segments.length === 0) return null;
     let minLeft = Infinity;
     let maxRight = -Infinity;
     for (const seg of segments) {
-      const idx = seg.item.stepIndex;
-      if (idx >= loadedStepRange.min && idx <= loadedStepRange.max) {
+      const s = seg.item.seq;
+      if (s >= loadedSeqRange.min && s <= loadedSeqRange.max) {
         if (seg.left < minLeft) minLeft = seg.left;
         const right = seg.left + seg.width;
         if (right > maxRight) maxRight = right;
@@ -69,7 +71,7 @@ export function StepSwimlaneMinimap({
     const left = Math.max(0, Math.min(100, minLeft));
     const width = Math.max(0.8, Math.min(100 - left, maxRight - left));
     return { left, width };
-  }, [loadedStepRange, segments]);
+  }, [loadedSeqRange, segments]);
 
   if (minimap.length === 0) return null;
 
@@ -89,6 +91,7 @@ export function StepSwimlaneMinimap({
               {hovered.model ? ` · ${getShortModelLabel(hovered.model)}` : ''}
               {hovered.durationMs ? ` · ${formatDurationMs(hovered.durationMs)}` : ''}
               {hovered.summary ? ` — ${hovered.summary}` : ''}
+              {hovered.undone ? ' · undone' : ''}
             </span>
           ) : (
             <span className="hidden sm:inline shrink-0" style={{ color: 'var(--agy-fg-faint)' }}>Click any block to jump</span>
@@ -144,13 +147,14 @@ export function StepSwimlaneMinimap({
                   : item.type === 'CHECKPOINT'
                     ? '#f59e0b'
                     : '#34d399';
+              const isActive = activeSeq !== null ? activeSeq === item.seq : activeStepIndex === item.stepIndex;
               return (
                 <button
-                  key={`in-${item.stepIndex}`}
+                  key={`in-${item.seq}`}
                   type="button"
                   tabIndex={-1}
-                  aria-label={`Jump to step ${item.stepIndex}`}
-                  onClick={() => onJumpToStep(item.stepIndex)}
+                  aria-label={`Jump to step ${item.stepIndex}${item.undone ? ' (undone)' : ''}`}
+                  onClick={() => onJumpToStep(item.stepIndex, item.seq)}
                   onMouseEnter={() => setHovered(item)}
                   onMouseLeave={() => setHovered(null)}
                   className="absolute inset-y-0 cursor-pointer border-0 p-0"
@@ -158,7 +162,8 @@ export function StepSwimlaneMinimap({
                     left: `${left}%`,
                     width: `${Math.max(0.45, width)}%`,
                     background: bg,
-                    outline: activeStepIndex === item.stepIndex ? '1px solid var(--agy-fg)' : undefined,
+                    opacity: item.undone ? 0.35 : 1,
+                    outline: isActive ? '1px solid var(--agy-fg)' : undefined,
                   }}
                 />
               );
@@ -171,13 +176,14 @@ export function StepSwimlaneMinimap({
             {segments.map(({ item, left, width }) => {
               if (item.type !== 'PLANNER_RESPONSE') return null;
               const color = getModelInfo(item.model).color;
+              const isActive = activeSeq !== null ? activeSeq === item.seq : activeStepIndex === item.stepIndex;
               return (
                 <button
-                  key={`md-${item.stepIndex}`}
+                  key={`md-${item.seq}`}
                   type="button"
                   tabIndex={-1}
-                  aria-label={`Jump to step ${item.stepIndex}`}
-                  onClick={() => onJumpToStep(item.stepIndex)}
+                  aria-label={`Jump to step ${item.stepIndex}${item.undone ? ' (undone)' : ''}`}
+                  onClick={() => onJumpToStep(item.stepIndex, item.seq)}
                   onMouseEnter={() => setHovered(item)}
                   onMouseLeave={() => setHovered(null)}
                   className="absolute inset-y-0 cursor-pointer border-0 p-0"
@@ -185,7 +191,7 @@ export function StepSwimlaneMinimap({
                     left: `${left}%`,
                     width: `${width}%`,
                     background: item.isError ? 'var(--agy-error)' : color,
-                    opacity: activeStepIndex === item.stepIndex ? 1 : 0.85,
+                    opacity: item.undone ? 0.35 : isActive ? 1 : 0.85,
                   }}
                 />
               );
@@ -204,11 +210,11 @@ export function StepSwimlaneMinimap({
                 : '#fb923c';
               return (
                 <button
-                  key={`tl-${item.stepIndex}`}
+                  key={`tl-${item.seq}`}
                   type="button"
                   tabIndex={-1}
-                  aria-label={`Jump to step ${item.stepIndex}`}
-                  onClick={() => onJumpToStep(item.stepIndex)}
+                  aria-label={`Jump to step ${item.stepIndex}${item.undone ? ' (undone)' : ''}`}
+                  onClick={() => onJumpToStep(item.stepIndex, item.seq)}
                   onMouseEnter={() => setHovered(item)}
                   onMouseLeave={() => setHovered(null)}
                   className="absolute inset-y-0 cursor-pointer border-0 p-0"
@@ -216,7 +222,7 @@ export function StepSwimlaneMinimap({
                     left: `${left}%`,
                     width: `${item.isError ? Math.max(0.55, width) : width}%`,
                     background: bg,
-                    opacity: item.isError ? 1 : 0.72,
+                    opacity: item.undone ? 0.35 : item.isError ? 1 : 0.72,
                   }}
                 />
               );
@@ -233,11 +239,11 @@ export function StepSwimlaneMinimap({
                 if (!kids) return null;
                 return (
                   <button
-                    key={`sub-${item.stepIndex}`}
+                    key={`sub-${item.seq}`}
                     type="button"
                     tabIndex={-1}
-                    aria-label={`Jump to subcall spawn step ${item.stepIndex}`}
-                    onClick={() => onJumpToStep(item.stepIndex)}
+                    aria-label={`Jump to subcall spawn step ${item.stepIndex}${item.undone ? ' (undone)' : ''}`}
+                    onClick={() => onJumpToStep(item.stepIndex, item.seq)}
                     onMouseEnter={() => setHovered({ ...item, summary: `Spawned ${kids.map((k) => k.title).join(', ')}` })}
                     onMouseLeave={() => setHovered(null)}
                     className="absolute inset-y-0 cursor-pointer border-0 p-0"
@@ -245,6 +251,7 @@ export function StepSwimlaneMinimap({
                       left: `${left}%`,
                       width: `${Math.max(0.8, width)}%`,
                       background: '#c084fc',
+                      opacity: item.undone ? 0.35 : 1,
                     }}
                   />
                 );

@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { getModelInfo } from '@agy-dashboard/shared';
-import { downsampleCurve, TranscriptIndexer } from '../readers/transcriptIndex.js';
+import { downsampleCurve, downsampleSparklineCurve, TranscriptIndexer } from '../readers/transcriptIndex.js';
 
 const temps: string[] = [];
 function makeTmp(): string {
@@ -133,5 +133,77 @@ describe('TranscriptIndexer & Model Catalog', () => {
     expect(ds.some((p) => p.stepIndex === 333)).toBe(true);
     expect(ds.some((p) => p.stepIndex === 335)).toBe(true);
     expect(ds.some((p) => p.stepIndex === 336)).toBe(true);
+  });
+
+  it('marks rewound contextCurve points as undone while keeping all tokens counted, and downsamples sparklines with checkpoints', () => {
+    const appData = makeTmp();
+    const cid = '44444444-5555-6666-7777-888888888888';
+    const logsDir = join(appData, 'brain', cid, '.system_generated', 'logs');
+    mkdirSync(logsDir, { recursive: true });
+
+    const lines = [
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-24T09:00:00Z',
+        model: 'gemini-4-neon-high',
+        input_tokens: 1000,
+        cache_read_tokens: 9000,
+        output_tokens: 100,
+      },
+      {
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-24T09:01:00Z',
+        model: 'gemini-4-neon-high',
+        input_tokens: 2000,
+        cache_read_tokens: 8000,
+        output_tokens: 200,
+      },
+      // Rewind to step 2!
+      {
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-24T09:02:00Z',
+        model: 'gemini-4-neon-high',
+        input_tokens: 3000,
+        cache_read_tokens: 7000,
+        output_tokens: 300,
+      },
+    ];
+    writeFileSync(join(logsDir, 'transcript.jsonl'), `${lines.map((l) => JSON.stringify(l)).join('\n')}\n`);
+
+    const idx = new TranscriptIndexer(appData, 500_000);
+    const stats = idx.getStats(cid);
+    expect(stats.contextCurve).toHaveLength(3);
+    expect(stats.contextCurve[0]!.undone).toBeUndefined();
+    expect(stats.contextCurve[1]!.undone).toBe(true);
+    expect(stats.contextCurve[2]!.undone).toBeUndefined();
+    expect(stats.contextCurve.map((p) => p.seq)).toEqual([0, 1, 2]);
+    // Quota accounting still includes ALL 3 turns
+    expect(stats.cumulativeTokens.turns).toBe(3);
+    expect(stats.cumulativeTokens.inputTokens).toBe(6000);
+    expect(stats.cumulativeTokens.outputTokens).toBe(600);
+
+    // Sparkline downsampler caps length and preserves checkpoints & undone transitions
+    const many = Array.from({ length: 180 }, (_, i) => ({
+      stepIndex: i,
+      seq: i,
+      timestamp: '2026-12-24T09:00:00Z',
+      model: 'gemini-4-neon-high',
+      inputTokens: 1000,
+      cacheReadTokens: 10000,
+      outputTokens: 100,
+      contextTokens: 11000,
+      isCheckpoint: i === 77,
+      undone: i >= 120 && i <= 125 ? true : undefined,
+    }));
+    const spark = downsampleSparklineCurve(many, 60);
+    expect(spark.length).toBeLessThan(many.length);
+    expect(spark.some((p) => p.stepIndex === 77 && p.isCheckpoint)).toBe(true);
+    expect(spark.some((p) => p.stepIndex === 120 && p.undone)).toBe(true);
   });
 });

@@ -44,6 +44,7 @@ export interface ModelCacheHitStats {
 
 export interface ContextPoint {
   stepIndex: number;
+  seq?: number;
   timestamp: string;
   model: string;
   inputTokens: number;
@@ -51,6 +52,7 @@ export interface ContextPoint {
   outputTokens: number;
   contextTokens: number;
   isCheckpoint: boolean;
+  undone?: boolean;
 }
 
 export interface ErrorEventItem {
@@ -121,13 +123,19 @@ export interface ConversationSummary {
   sideQuestionIds: string[];
 }
 
+export interface ChildConversationSummary extends ConversationSummary {
+  contextCurve: ContextPoint[];
+}
+
 export interface ConversationDetail extends ConversationSummary {
   contextCurve: ContextPoint[];
   touchedFiles: string[];
   errors: ErrorEventItem[];
   quotaHits: QuotaHitEvent[];
-  children: ConversationSummary[];
-  sideQuestions: ConversationSummary[];
+  children: ChildConversationSummary[];
+  sideQuestions: ChildConversationSummary[];
+  cacheTtl: CacheTtlInsights;
+  treeCacheTtl?: CacheTtlInsights;
 }
 
 export interface ToolCallItem {
@@ -137,6 +145,9 @@ export interface ToolCallItem {
 
 export interface StepItem {
   stepIndex: number;
+  seq: number;
+  undone?: boolean;
+  rewindGroup?: number;
   source: string;
   type: string;
   status: string;
@@ -159,6 +170,9 @@ export interface StepItem {
 
 export interface StepMinimapItem {
   stepIndex: number;
+  seq: number;
+  undone?: boolean;
+  rewindGroup?: number;
   type: string;
   model: string | null;
   status: string;
@@ -178,6 +192,7 @@ export interface StepsResponse {
   order?: 'asc' | 'desc';
   steps: StepItem[];
   minimap?: StepMinimapItem[];
+  undoneCount?: number;
   isFull?: boolean;
 }
 

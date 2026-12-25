@@ -22,10 +22,35 @@ describe('Fastify API, BASE_PATH asset rewriting & Bug #18 nested routes', () =>
     const webDist = makeTmp();
     const snapDir = makeTmp();
     const convUuid = '11111111-2222-3333-4444-555555555555';
+    const childUuid = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
 
     mkdirSync(join(gemini, 'antigravity-cli', 'daemon'), { recursive: true });
     mkdirSync(join(gemini, 'antigravity-cli', 'brain', 'tempmediaStorage'), { recursive: true });
     mkdirSync(join(gemini, 'antigravity-cli', 'brain', convUuid, '.system_generated', 'logs'), { recursive: true });
+    mkdirSync(join(gemini, 'antigravity-cli', 'brain', childUuid, '.system_generated', 'logs'), { recursive: true });
+    mkdirSync(join(gemini, 'antigravity-cli', 'brain', convUuid, '.system_generated', 'subagents'), { recursive: true });
+    writeFileSync(
+      join(gemini, 'antigravity-cli', 'brain', convUuid, '.system_generated', 'subagents', `${childUuid}.json`),
+      JSON.stringify({
+        conversationId: childUuid,
+        subagentDescriptor: { role: 'Child Helper', typeName: 'researcher' },
+        state: 'SUBAGENT_STATE_IDLE',
+        spawnStepIndex: 0,
+      }),
+    );
+    writeFileSync(
+      join(gemini, 'antigravity-cli', 'brain', childUuid, '.system_generated', 'logs', 'transcript.jsonl'),
+      JSON.stringify({
+        step_index: 0,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-24T10:01:00Z',
+        model: 'gemini-4-hydrogen-low',
+        input_tokens: 2000,
+        cache_read_tokens: 6000,
+        output_tokens: 150,
+      }) + '\n',
+    );
 
     writeFileSync(
       join(gemini, 'antigravity-cli', 'daemon', 'cli-server.json'),
@@ -92,7 +117,17 @@ describe('Fastify API, BASE_PATH asset rewriting & Bug #18 nested routes', () =>
 
     // Bug #4: tempmediaStorage must NOT be indexed as a conversation
     const convs = (await app.inject({ method: 'GET', url: '/agy-dash/api/conversations' })).json();
-    expect(convs.conversations.map((c: { id: string }) => c.id)).toEqual([convUuid]);
+    expect(convs.conversations.map((c: { id: string }) => c.id).sort()).toEqual([convUuid, childUuid].sort());
+
+    // A1 & B1: GET /api/conversations/:id returns cacheTtl, treeCacheTtl, and children[].contextCurve
+    const detail = (await app.inject({ method: 'GET', url: `/agy-dash/api/conversations/${convUuid}` })).json();
+    expect(detail.cacheTtl).toBeDefined();
+    expect(detail.cacheTtl.bucketsByProvider.all).toHaveLength(7);
+    expect(detail.treeCacheTtl).toBeDefined();
+    expect(detail.children).toHaveLength(1);
+    expect(detail.children[0].id).toBe(childUuid);
+    expect(detail.children[0].contextCurve).toHaveLength(1);
+    expect(detail.children[0].contextCurve[0].inputTokens).toBe(2000);
 
     // Security: no csrfToken leakage
     const health = await app.inject({ method: 'GET', url: '/agy-dash/api/health' });

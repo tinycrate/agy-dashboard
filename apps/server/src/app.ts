@@ -169,14 +169,18 @@ export async function buildApp(config: AppConfig, opts?: { startPoller?: boolean
       errorsOnly?: string;
       order?: string;
       includeMinimap?: string;
+      includeUndone?: string;
       stepIndex?: string;
+      seq?: string;
       full?: string;
     };
   }>(p('/api/conversations/:id/steps'), async (req, reply) => {
     const q = req.query;
     const stepIndex = parseOptionalInt(q.stepIndex);
-    if (q.full === 'true' && stepIndex !== undefined) {
-      const fullRes = await state.inspector.getFullStep(req.params.id, stepIndex);
+    const seq = parseOptionalInt(q.seq);
+    const includeUndone = q.includeUndone === 'true' || q.includeUndone === '1';
+    if (q.full === 'true' && (stepIndex !== undefined || seq !== undefined)) {
+      const fullRes = await state.inspector.getFullStep(req.params.id, stepIndex ?? -1, seq);
       if (!fullRes) return reply.code(400).send({ error: 'Invalid conversation ID' });
       return fullRes;
     }
@@ -188,17 +192,23 @@ export async function buildApp(config: AppConfig, opts?: { startPoller?: boolean
       errorsOnly: q.errorsOnly === 'true' || q.errorsOnly === '1',
       order: q.order === 'desc' ? 'desc' : 'asc',
       includeMinimap: q.includeMinimap === 'true' || q.includeMinimap === '1',
+      includeUndone,
       stepIndex,
+      seq,
       full: false,
     });
     if (!res) return reply.code(400).send({ error: 'Invalid conversation ID' });
     return res;
   });
 
-  app.get<{ Params: { id: string } }>(p('/api/conversations/:id/steps/minimap'), async (req, reply) => {
-    const minimap = state.inspector.getMinimap(req.params.id);
-    if (!minimap) return reply.code(400).send({ error: 'Invalid conversation ID' });
-    return { conversationId: req.params.id, minimap };
+  app.get<{
+    Params: { id: string };
+    Querystring: { includeUndone?: string };
+  }>(p('/api/conversations/:id/steps/minimap'), async (req, reply) => {
+    const includeUndone = req.query.includeUndone === 'true' || req.query.includeUndone === '1';
+    const res = state.inspector.getMinimap(req.params.id, { includeUndone });
+    if (!res) return reply.code(400).send({ error: 'Invalid conversation ID' });
+    return { conversationId: req.params.id, minimap: res.minimap, undoneCount: res.undoneCount };
   });
 
   app.get<{ Params: { id: string } }>(p('/api/conversations/:id/tasks'), async (req, reply) => {

@@ -22,6 +22,7 @@ import { ModelBadge } from './ModelBadge';
 
 interface CacheTtlTabProps {
   insights: CacheTtlInsights;
+  onJumpToStep?: (conversationId: string, stepIndex: number) => void;
 }
 
 const LOG_MIN = Math.log10(60_000); // 1m
@@ -50,7 +51,7 @@ function causeBadge(cause: CacheRetentionEvent['cause']) {
   return { label: 'Warm', bg: 'var(--agy-success-soft)', fg: 'var(--agy-success)' };
 }
 
-export function CacheTtlTab({ insights }: CacheTtlTabProps) {
+export function CacheTtlTab({ insights, onJumpToStep }: CacheTtlTabProps) {
   const [viewMode, setViewMode] = useState<'all' | 'gemini' | 'claude' | 'by_model'>('all');
   const [eventTab, setEventTab] = useState<'evictions' | 'warm'>('evictions');
   const [hoveredDot, setHoveredDot] = useState<CacheRetentionEvent | null>(null);
@@ -92,6 +93,12 @@ export function CacheTtlTab({ insights }: CacheTtlTabProps) {
             <>
               <Link
                 to={`/sessions/${kpis.longestWarmHit.conversationId}?tab=timeline&step=${kpis.longestWarmHit.stepIndex}`}
+                onClick={(e) => {
+                  if (onJumpToStep) {
+                    e.preventDefault();
+                    onJumpToStep(kpis.longestWarmHit!.conversationId, kpis.longestWarmHit!.stepIndex);
+                  }
+                }}
                 className="text-[22px] font-semibold tabular-nums mt-0.5 block hover:underline"
                 style={{ color: 'var(--agy-success)' }}
               >
@@ -304,6 +311,12 @@ export function CacheTtlTab({ insights }: CacheTtlTabProps) {
                   key={`${ev.conversationId}-${ev.stepIndex}-${idx}`}
                   to={`/sessions/${ev.conversationId}?tab=timeline&step=${ev.stepIndex}`}
                   tabIndex={-1}
+                  onClick={(e) => {
+                    if (onJumpToStep) {
+                      e.preventDefault();
+                      onJumpToStep(ev.conversationId, ev.stepIndex);
+                    }
+                  }}
                   onMouseEnter={() => setHoveredDot(ev)}
                   onMouseLeave={() => setHoveredDot(null)}
                   className="absolute w-2.5 h-2.5 rounded-full -translate-x-1/2 -translate-y-1/2 transition-transform hover:scale-150"
@@ -373,6 +386,12 @@ export function CacheTtlTab({ insights }: CacheTtlTabProps) {
                     <td className="py-2 px-2">
                       <Link
                         to={`/sessions/${ev.conversationId}?tab=timeline&step=${ev.stepIndex}`}
+                        onClick={(e) => {
+                          if (onJumpToStep) {
+                            e.preventDefault();
+                            onJumpToStep(ev.conversationId, ev.stepIndex);
+                          }
+                        }}
                         className="font-medium hover:underline"
                         style={{ color: 'var(--agy-primary)' }}
                       >

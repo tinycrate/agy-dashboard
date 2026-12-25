@@ -77,6 +77,8 @@ export interface TranscriptStats {
   pendingBgTasks: Map<string, string>;
   hasTranscript: boolean;
   lastCatalogVersion: number;
+  lineSeq: number;
+  lastSeenStepIndex: number | null;
 }
 
 function emptyStats(conversationId: string, softCompactionLimit: number): TranscriptStats {
@@ -131,6 +133,8 @@ function emptyStats(conversationId: string, softCompactionLimit: number): Transc
     pendingBgTasks: new Map(),
     hasTranscript: false,
     lastCatalogVersion: 0,
+    lineSeq: -1,
+    lastSeenStepIndex: null,
   };
 }
 
@@ -167,6 +171,34 @@ interface RawStep {
   }>;
 }
 
+export function downsampleSparklineCurve(points: ContextPoint[], maxPoints = 60): ContextPoint[] {
+  if (points.length <= maxPoints) return points;
+  const keep: ContextPoint[] = [];
+  const budget = Math.max(2, maxPoints - 10);
+  const stride = Math.max(1, Math.ceil(points.length / budget));
+  for (let i = 0; i < points.length; i++) {
+    const p = points[i]!;
+    const prev = i > 0 ? points[i - 1]! : null;
+    const next = i < points.length - 1 ? points[i + 1]! : null;
+    const isSwitchBoundary =
+      (prev !== null && p.model !== prev.model) || (next !== null && p.model !== next.model);
+    const isUndoneTransition =
+      (prev !== null && Boolean(p.undone) !== Boolean(prev.undone)) ||
+      (next !== null && Boolean(p.undone) !== Boolean(next.undone));
+    if (
+      i === 0 ||
+      i === points.length - 1 ||
+      p.isCheckpoint ||
+      isSwitchBoundary ||
+      isUndoneTransition ||
+      i % stride === 0
+    ) {
+      keep.push(p);
+    }
+  }
+  return keep;
+}
+
 export function downsampleCurve(points: ContextPoint[]): ContextPoint[] {
   if (points.length <= MAX_CURVE_POINTS) return points;
   const keep: ContextPoint[] = [];
@@ -177,7 +209,17 @@ export function downsampleCurve(points: ContextPoint[]): ContextPoint[] {
     const next = i < points.length - 1 ? points[i + 1]! : null;
     const isSwitchBoundary =
       (prev !== null && p.model !== prev.model) || (next !== null && p.model !== next.model);
-    if (i === 0 || i === points.length - 1 || p.isCheckpoint || isSwitchBoundary || i % stride === 0) {
+    const isUndoneTransition =
+      (prev !== null && Boolean(p.undone) !== Boolean(prev.undone)) ||
+      (next !== null && Boolean(p.undone) !== Boolean(next.undone));
+    if (
+      i === 0 ||
+      i === points.length - 1 ||
+      p.isCheckpoint ||
+      isSwitchBoundary ||
+      isUndoneTransition ||
+      i % stride === 0
+    ) {
       keep.push(p);
     }
   }
@@ -308,7 +350,18 @@ export class TranscriptIndexer {
   }
 
   private applyStep(stats: TranscriptStats, step: RawStep): void {
+    stats.lineSeq += 1;
     const idx = typeof step.step_index === 'number' ? step.step_index : stats.stepCount;
+    // Detect rewind: mark prior contextCurve points >= idx as undone while preserving total quota accounting
+    if (stats.lastSeenStepIndex !== null && idx <= stats.lastSeenStepIndex) {
+      for (let i = stats.contextCurve.length - 1; i >= 0; i--) {
+        const pt = stats.contextCurve[i]!;
+        if (pt.stepIndex >= idx && !pt.undone) {
+          pt.undone = true;
+        }
+      }
+    }
+    stats.lastSeenStepIndex = idx;
     stats.stepCount = Math.max(stats.stepCount, idx + 1);
     const createdAt = typeof step.created_at === 'string' ? step.created_at : null;
     if (createdAt) {
@@ -429,6 +482,7 @@ export class TranscriptIndexer {
       if (ctxTokens > 0 || out > 0) {
         stats.contextCurve.push({
           stepIndex: idx,
+          seq: stats.lineSeq,
           timestamp: createdAt ?? new Date(stats.lastStepMs || Date.now()).toISOString(),
           model: effectiveModel,
           inputTokens: inp,

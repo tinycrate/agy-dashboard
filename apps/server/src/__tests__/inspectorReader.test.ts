@@ -99,4 +99,68 @@ describe('InspectorReader pairing, order=desc, errorsOnly & minimap (Bug #13, FR
     expect(reader.resolveSafeBrainImage(pngPath)?.contentType).toBe('image/png');
     expect(reader.getSteps('not-a-uuid', { limit: 10 })).toBeNull();
   });
+
+  it('detects rewound/undone steps with seq, rewindGroup, tool-pairing reset, and exact getFullStep revision', async () => {
+    const appData = makeTmp();
+    const cid = '33333333-4444-5555-6666-777777777777';
+    const logsDir = join(appData, 'brain', cid, '.system_generated', 'logs');
+    mkdirSync(logsDir, { recursive: true });
+
+    const lines = [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', status: 'DONE', content: 'start' }),
+      JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        content: 'old-plan-1',
+        tool_calls: [{ name: 'old_tool', args: {} }],
+      }),
+      JSON.stringify({ step_index: 2, type: 'GENERIC', status: 'DONE', content: 'old-result-2' }),
+      // Rewind back to step_index 1!
+      JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'new-plan-1' }),
+      JSON.stringify({ step_index: 2, type: 'GENERIC', status: 'DONE', content: 'new-generic-no-tool-2' }),
+    ];
+    writeFileSync(join(logsDir, 'transcript.jsonl'), lines.join('\n') + '\n');
+    writeFileSync(join(logsDir, 'transcript_full.jsonl'), lines.join('\n') + '\n');
+
+    const reader = new InspectorReader(appData);
+
+    // Default excludes undone steps, reports undoneCount=2
+    const activeOnly = reader.getSteps(cid, { order: 'asc', includeMinimap: true })!;
+    expect(activeOnly.undoneCount).toBe(2);
+    expect(activeOnly.steps.map((s) => s.seq)).toEqual([0, 3, 4]);
+    expect(activeOnly.steps[1]!.content).toBe('new-plan-1');
+    // Tool-call pairing MUST have reset on rewind so step seq=4 does NOT inherit old_tool!
+    expect(activeOnly.steps[2]!.pairedToolCall).toBeNull();
+    expect(activeOnly.minimap!.map((m) => m.seq)).toEqual([0, 3, 4]);
+
+    // includeUndone=true returns all 5 rows with exact seq & rewindGroup
+    const all = reader.getSteps(cid, { order: 'asc', includeUndone: true, includeMinimap: true })!;
+    expect(all.undoneCount).toBe(2);
+    expect(all.steps).toHaveLength(5);
+    expect(all.steps[1]!.seq).toBe(1);
+    expect(all.steps[1]!.undone).toBe(true);
+    expect(all.steps[1]!.rewindGroup).toBe(1);
+    expect(all.steps[2]!.seq).toBe(2);
+    expect(all.steps[2]!.undone).toBe(true);
+    expect(all.steps[2]!.rewindGroup).toBe(1);
+    expect(all.steps[2]!.pairedToolCall?.name).toBe('old_tool');
+    expect(all.steps[3]!.undone).toBeUndefined();
+    expect(all.minimap!.filter((m) => m.undone)).toHaveLength(2);
+
+    // getFullStep without seq returns the LAST (active) revision
+    const activeFull = await reader.getFullStep(cid, 1);
+    expect(activeFull?.steps[0]?.seq).toBe(3);
+    expect(activeFull?.steps[0]?.content).toBe('new-plan-1');
+
+    // getFullStep with explicit seq=1 returns the EXACT undone revision
+    const undoneFull = await reader.getFullStep(cid, 1, 1);
+    expect(undoneFull?.steps[0]?.seq).toBe(1);
+    expect(undoneFull?.steps[0]?.content).toBe('old-plan-1');
+
+    // getMinimap respects includeUndone
+    expect(reader.getMinimap(cid)?.minimap).toHaveLength(3);
+    expect(reader.getMinimap(cid)?.undoneCount).toBe(2);
+    expect(reader.getMinimap(cid, { includeUndone: true })?.minimap).toHaveLength(5);
+  });
 });

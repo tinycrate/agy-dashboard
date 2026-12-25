@@ -23,6 +23,7 @@ interface ContextTrajectoryChartProps {
 }
 
 interface EnrichedPoint extends ContextPoint {
+  pointKey: string;
   modelLabel: string;
   modelColor: string;
   turnHitPct: number;
@@ -35,8 +36,8 @@ interface EnrichedPoint extends ContextPoint {
 }
 
 interface BridgeLine {
-  x1: number;
-  x2: number;
+  x1: string;
+  x2: string;
   y: number;
   model: string;
   color: string;
@@ -54,7 +55,7 @@ export function ContextTrajectoryChart({
   const [modelFilter, setModelFilter] = useState<string>('all');
   const [bridgeMode, setBridgeMode] = useState<BridgeMode>('auto');
   const [zoom, setZoom] = useState<ZoomMode>(curve.length > 150 ? '150' : 'all');
-  const [hoveredStep, setHoveredStep] = useState<number | null>(null);
+  const [hoveredKey, setHoveredKey] = useState<string | null>(null);
 
   // Build per-model cache hit lookup & distinct models present in curve
   const modelsInCurve = useMemo(() => {
@@ -81,12 +82,15 @@ export function ContextTrajectoryChart({
       ? modelFilter
       : 'all';
 
-  const { points, bridges, checkpoints } = useMemo(() => {
-    const lastByModel = new Map<string, { stepIndex: number; tsMs: number; prevCtx: number }>();
+  const { points, bridges, checkpoints, stepByPointKey } = useMemo(() => {
+    const lastByModel = new Map<string, { pointKey: string; tsMs: number; prevCtx: number }>();
     const allBridges: BridgeLine[] = [];
-    const cps: number[] = [];
+    const cps: string[] = [];
+    const labelMap = new Map<string, number>();
 
     const enriched: EnrichedPoint[] = curve.map((p, i) => {
+      const pointKey = String(p.seq ?? i);
+      labelMap.set(pointKey, p.stepIndex);
       const info = getModelInfo(p.model);
       const prevAny = i > 0 ? curve[i - 1]! : null;
       const isSwitch = Boolean(prevAny && !p.isCheckpoint && !prevAny.isCheckpoint && p.model !== prevAny.model);
@@ -99,7 +103,7 @@ export function ContextTrajectoryChart({
       let reprefillTokens = 0;
 
       if (p.isCheckpoint) {
-        cps.push(p.stepIndex);
+        cps.push(pointKey);
         lastByModel.clear();
       } else {
         const prevSame = lastByModel.get(p.model);
@@ -111,8 +115,8 @@ export function ContextTrajectoryChart({
             if (hadGap) {
               bridgeStatus = `Cache survived pause (${formatDurationMs(gapMs)})`;
               allBridges.push({
-                x1: prevSame.stepIndex,
-                x2: p.stepIndex,
+                x1: prevSame.pointKey,
+                x2: pointKey,
                 y: Math.min(prevSame.prevCtx, p.cacheReadTokens),
                 model: p.model,
                 color: info.color,
@@ -130,13 +134,14 @@ export function ContextTrajectoryChart({
           }
         }
         if (prompt > 0) {
-          lastByModel.set(p.model, { stepIndex: p.stepIndex, tsMs, prevCtx: prompt });
+          lastByModel.set(p.model, { pointKey, tsMs, prevCtx: prompt });
         }
       }
 
       const matchesFilter = effectiveModelFilter === 'all' || p.model === effectiveModelFilter;
       return {
         ...p,
+        pointKey,
         modelLabel: getShortModelLabel(p.model),
         modelColor: info.color,
         turnHitPct,
@@ -152,13 +157,13 @@ export function ContextTrajectoryChart({
     // Apply zoom window
     const limit = zoom === '60' ? 60 : zoom === '150' ? 150 : enriched.length;
     const sliced = enriched.slice(Math.max(0, enriched.length - limit));
-    const minStep = sliced[0]?.stepIndex ?? 0;
+    const visibleKeys = new Set(sliced.map((p) => p.pointKey));
     const visibleBridges = allBridges.filter(
-      (b) => b.x1 >= minStep && (effectiveModelFilter === 'all' || b.model === effectiveModelFilter),
+      (b) => visibleKeys.has(b.x1) && visibleKeys.has(b.x2) && (effectiveModelFilter === 'all' || b.model === effectiveModelFilter),
     );
-    const visibleCps = cps.filter((s) => s >= minStep);
+    const visibleCps = cps.filter((k) => visibleKeys.has(k));
 
-    return { points: sliced, bridges: visibleBridges, checkpoints: visibleCps };
+    return { points: sliced, bridges: visibleBridges, checkpoints: visibleCps, stepByPointKey: labelMap };
   }, [curve, effectiveModelFilter, zoom]);
 
   const showBridgesDefault =
@@ -166,11 +171,11 @@ export function ContextTrajectoryChart({
 
   const visibleBridges = useMemo(() => {
     if (bridgeMode === 'off') return [];
-    if (hoveredStep !== null) {
-      return bridges.filter((b) => b.x2 === hoveredStep || b.x1 === hoveredStep);
+    if (hoveredKey !== null) {
+      return bridges.filter((b) => b.x2 === hoveredKey || b.x1 === hoveredKey);
     }
     return showBridgesDefault || effectiveModelFilter !== 'all' ? bridges : [];
-  }, [bridgeMode, bridges, hoveredStep, showBridgesDefault, effectiveModelFilter]);
+  }, [bridgeMode, bridges, hoveredKey, showBridgesDefault, effectiveModelFilter]);
 
   const tightBars = points.length > 100;
 
@@ -267,14 +272,15 @@ export function ContextTrajectoryChart({
             margin={{ top: 12, right: 12, left: 0, bottom: 0 }}
             barCategoryGap={tightBars ? 0 : '14%'}
             onMouseMove={(state) => {
-              const step = state?.activeLabel;
-              setHoveredStep(typeof step === 'number' ? step : typeof step === 'string' ? Number(step) : null);
+              const key = state?.activeLabel;
+              setHoveredKey(key !== undefined && key !== null ? String(key) : null);
             }}
-            onMouseLeave={() => setHoveredStep(null)}
+            onMouseLeave={() => setHoveredKey(null)}
           >
             <CartesianGrid stroke="var(--agy-border)" strokeDasharray="3 3" vertical={false} />
             <XAxis
-              dataKey="stepIndex"
+              dataKey="pointKey"
+              tickFormatter={(k) => String(stepByPointKey.get(String(k)) ?? k)}
               tick={{ fill: 'var(--agy-fg-faint)', fontSize: 11 }}
               tickLine={false}
               axisLine={{ stroke: 'var(--agy-border)' }}
@@ -312,6 +318,11 @@ export function ContextTrajectoryChart({
                         Output: {formatTokens(d.outputTokens)} · Turn hit:{' '}
                         <strong style={{ color: 'var(--agy-fg)' }}>{d.turnHitPct.toFixed(1)}%</strong>
                       </div>
+                      {d.undone && (
+                        <div className="text-[11px] mt-1" style={{ color: '#fbbf24' }}>
+                          Undone / rewound turn (tokens still counted in quota)
+                        </div>
+                      )}
                       {d.isSwitch && (
                         <div className="text-[11px] mt-1" style={{ color: '#22d3ee' }}>
                           Model handoff → {d.modelLabel}
@@ -337,10 +348,10 @@ export function ContextTrajectoryChart({
               strokeDasharray="4 4"
               label={{ value: 'Compaction', fill: 'var(--agy-warning)', fontSize: 10, position: 'insideTopRight' }}
             />
-            {checkpoints.map((cpIdx) => (
+            {checkpoints.map((cpKey) => (
               <ReferenceLine
-                key={`cp-${cpIdx}`}
-                x={cpIdx}
+                key={`cp-${cpKey}`}
+                x={cpKey}
                 stroke="var(--agy-error)"
                 strokeDasharray="3 3"
                 label={{ value: 'Compact', fill: 'var(--agy-error)', fontSize: 10, position: 'top' }}
@@ -354,26 +365,32 @@ export function ContextTrajectoryChart({
                   { x: b.x2, y: b.y },
                 ]}
                 stroke={b.color}
-                strokeOpacity={hoveredStep !== null || effectiveModelFilter !== 'all' ? 0.85 : 0.35}
-                strokeWidth={hoveredStep !== null || effectiveModelFilter !== 'all' ? 2 : 1.5}
+                strokeOpacity={hoveredKey !== null || effectiveModelFilter !== 'all' ? 0.85 : 0.35}
+                strokeWidth={hoveredKey !== null || effectiveModelFilter !== 'all' ? 2 : 1.5}
                 strokeDasharray="4 3"
               />
             ))}
             <Bar dataKey="displayCached" stackId="ctx" name="Cached" isAnimationActive={false}>
               {points.map((p) => (
                 <Cell
-                  key={`c-${p.stepIndex}`}
+                  key={`c-${p.pointKey}`}
                   fill={p.isCheckpoint ? 'var(--agy-error)' : p.modelColor}
-                  fillOpacity={p.isCheckpoint ? 0.18 : 0.36}
+                  fillOpacity={p.undone ? 0.2 : p.isCheckpoint ? 0.18 : 0.36}
+                  stroke={p.undone ? p.modelColor : undefined}
+                  strokeDasharray={p.undone ? '2 2' : undefined}
+                  strokeOpacity={p.undone ? 0.65 : undefined}
                 />
               ))}
             </Bar>
             <Bar dataKey="displayFresh" stackId="ctx" name="Fresh" isAnimationActive={false}>
               {points.map((p) => (
                 <Cell
-                  key={`f-${p.stepIndex}`}
+                  key={`f-${p.pointKey}`}
                   fill={p.isCheckpoint ? 'var(--agy-error)' : p.modelColor}
-                  fillOpacity={p.isCheckpoint ? 0.72 : 0.96}
+                  fillOpacity={p.undone ? 0.3 : p.isCheckpoint ? 0.72 : 0.96}
+                  stroke={p.undone ? p.modelColor : undefined}
+                  strokeDasharray={p.undone ? '2 2' : undefined}
+                  strokeOpacity={p.undone ? 0.85 : undefined}
                 />
               ))}
             </Bar>

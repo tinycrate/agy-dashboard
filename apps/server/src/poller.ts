@@ -3,6 +3,7 @@ import { accessSync, constants, existsSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import type {
   AnalyticsWindow,
+  ChildConversationSummary,
   ConversationDetail,
   ConversationRelation,
   ConversationSummary,
@@ -30,6 +31,7 @@ import type { AppConfig } from './config.js';
 import { CONV_UUID_RE } from './config.js';
 import {
   compute5hVelocityAndRollOff,
+  computeCacheTtlInsights,
   computeQuotaAttribution,
   computeUsageAnalytics,
 } from './readers/analyticsEngine.js';
@@ -38,7 +40,7 @@ import { InspectorReader } from './readers/inspectorReader.js';
 import { ModelCatalogManager } from './readers/modelCatalog.js';
 import { readAllAnnotations, readAllProjects, readAllSubagentMetas } from './readers/subagentReader.js';
 import { SwarmReader } from './readers/swarmReader.js';
-import { TranscriptIndexer, type TranscriptStats } from './readers/transcriptIndex.js';
+import { downsampleSparklineCurve, TranscriptIndexer, type TranscriptStats } from './readers/transcriptIndex.js';
 import { WalSnapshotReader } from './readers/walSnapshot.js';
 
 const PULSE_RANGE_MS: Record<PulseRange, number | null> = {
@@ -478,13 +480,30 @@ export class DashboardState {
     const summary = this.convById.get(id);
     if (!summary) return null;
     const tStats = this.transcriptIndexer.getStats(id);
+    const allStats = this.transcriptIndexer.getAllStats();
+    const attachCurve = (c: ConversationSummary): ChildConversationSummary => {
+      const cStats = allStats.get(c.id) ?? this.transcriptIndexer.getStats(c.id);
+      return {
+        ...c,
+        contextCurve: downsampleSparklineCurve(cStats.contextCurve, 60),
+      };
+    };
     const children = summary.childIds
       .map((cid) => this.convById.get(cid))
       .filter((c): c is ConversationSummary => Boolean(c))
-      .sort((a, b) => (a.spawnStepIndex ?? 999999) - (b.spawnStepIndex ?? 999999));
+      .sort((a, b) => (a.spawnStepIndex ?? 999999) - (b.spawnStepIndex ?? 999999))
+      .map(attachCurve);
     const sideQuestions = summary.sideQuestionIds
       .map((cid) => this.convById.get(cid))
-      .filter((c): c is ConversationSummary => Boolean(c));
+      .filter((c): c is ConversationSummary => Boolean(c))
+      .map(attachCurve);
+
+    const cacheTtl = computeCacheTtlInsights([summary], allStats, null);
+    const allTreeConvs = [summary, ...children, ...sideQuestions];
+    const treeCacheTtl =
+      children.length + sideQuestions.length > 0
+        ? computeCacheTtlInsights(allTreeConvs, allStats, null)
+        : undefined;
 
     return {
       ...summary,
@@ -494,6 +513,8 @@ export class DashboardState {
       quotaHits: tStats.quotaHits.map((q) => ({ ...q, conversationTitle: summary.title })),
       children,
       sideQuestions,
+      cacheTtl,
+      treeCacheTtl,
     };
   }
 
