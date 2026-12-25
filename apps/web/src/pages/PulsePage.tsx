@@ -203,7 +203,18 @@ export function PulsePage({ streamVersion }: PulsePageProps) {
             <span>Running Now</span>
             <Cpu className="w-3.5 h-3.5" />
           </div>
-          <div className="text-[24px] font-semibold tabular-nums leading-tight">{data.counts.runningConversations}</div>
+          <div className="flex items-baseline gap-2 flex-wrap">
+            <span className="text-[24px] font-semibold tabular-nums leading-tight">{data.counts.runningConversations}</span>
+            {data.counts.runningConversations > 0 && data.velocity5h.burnVelocity15mPerMin > 0 && (
+              <span
+                className="text-[12.5px] font-medium tabular-nums"
+                style={{ color: 'var(--agy-fg-muted)' }}
+                title={`15m rolling pace: ${formatTokens(data.velocity5h.burnVelocity15mPerMin)} non-cached+out/min · Est. ${formatUsd(data.velocity5h.burnVelocity15mUsdPerHr)}/hr`}
+              >
+                {formatTokens(data.velocity5h.burnVelocity15mPerMin)}/m
+              </span>
+            )}
+          </div>
           <div className="text-[11.5px] mt-1 tabular-nums" style={{ color: 'var(--agy-fg-faint)' }}>
             {data.counts.mainConversations} chats · {data.counts.subagents} subagents ({rangeLabel})
           </div>
@@ -234,8 +245,8 @@ export function PulsePage({ streamVersion }: PulsePageProps) {
                 </span>
                 {cacheMultiplier && (
                   <span
-                    className="text-[11px] font-semibold px-1.5 py-0.5 rounded tabular-nums"
-                    style={{ background: 'var(--agy-elevated)', color: 'var(--agy-fg-2)' }}
+                    className="text-[12.5px] font-medium tabular-nums"
+                    style={{ color: 'var(--agy-fg-muted)' }}
                   >
                     {cacheMultiplier}
                   </span>
