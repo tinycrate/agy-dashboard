@@ -57,12 +57,21 @@ export function ContextTrajectoryChart({
   const [bridgeMode, setBridgeMode] = useState<BridgeMode>('auto');
   const [zoom, setZoom] = useState<ZoomMode>(curve.length > 150 ? '150' : 'all');
   const [customRange, setCustomRange] = useState<[number, number] | null>(null);
+  const [showScrubber, setShowScrubber] = useState(false);
   const [dragStartIdx, setDragStartIdx] = useState<number | null>(null);
   const [dragCurrentIdx, setDragCurrentIdx] = useState<number | null>(null);
   const dragStartRef = useRef<number | null>(null);
   const dragCurrentRef = useRef<number | null>(null);
   dragStartRef.current = dragStartIdx;
   dragCurrentRef.current = dragCurrentIdx;
+  const trackRef = useRef<HTMLDivElement>(null);
+  const scrubDragRef = useRef<{
+    mode: 'start' | 'end' | 'pan';
+    startX: number;
+    origStart: number;
+    origEnd: number;
+    pointerId: number;
+  } | null>(null);
   const [hoveredKey, setHoveredKey] = useState<string | null>(null);
 
   // Build per-model cache hit lookup & distinct models present in curve
@@ -167,24 +176,108 @@ export function ContextTrajectoryChart({
     return { enriched: out, allBridges: bridgesAcc, cps: cpsAcc, stepByPointKey: labelMap, enrichedIdxByKey: idxMap };
   }, [curve, effectiveModelFilter]);
 
-  const { points, bridges, checkpoints } = useMemo(() => {
-    let sliced: EnrichedPoint[];
+  const { points, bridges, checkpoints, visibleStartIdx, visibleEndIdx } = useMemo(() => {
+    let start = 0;
+    let end = Math.max(0, enriched.length - 1);
     if (customRange !== null && enriched.length > 0) {
-      const start = Math.max(0, Math.min(enriched.length - 1, customRange[0]));
-      const end = Math.max(start, Math.min(enriched.length - 1, customRange[1]));
-      sliced = enriched.slice(start, end + 1);
+      start = Math.max(0, Math.min(enriched.length - 1, customRange[0]));
+      end = Math.max(start, Math.min(enriched.length - 1, customRange[1]));
     } else {
       const limit = zoom === '60' ? 60 : zoom === '150' ? 150 : enriched.length;
-      sliced = enriched.slice(Math.max(0, enriched.length - limit));
+      start = Math.max(0, enriched.length - limit);
     }
+    const sliced = enriched.slice(start, end + 1);
     const visibleKeys = new Set(sliced.map((p) => p.pointKey));
     const visibleBridges = allBridges.filter(
       (b) => visibleKeys.has(b.x1) && visibleKeys.has(b.x2) && (effectiveModelFilter === 'all' || b.model === effectiveModelFilter),
     );
     const visibleCps = cps.filter((k) => visibleKeys.has(k));
 
-    return { points: sliced, bridges: visibleBridges, checkpoints: visibleCps };
+    return { points: sliced, bridges: visibleBridges, checkpoints: visibleCps, visibleStartIdx: start, visibleEndIdx: end };
   }, [enriched, allBridges, cps, effectiveModelFilter, zoom, customRange]);
+
+  const maxScrubIdx = Math.max(1, enriched.length - 1);
+  const scrubStartPct = enriched.length > 1 ? (visibleStartIdx / maxScrubIdx) * 100 : 0;
+  const scrubEndPct = enriched.length > 1 ? (visibleEndIdx / maxScrubIdx) * 100 : 100;
+
+  const clientXToIdx = useCallback(
+    (clientX: number): number => {
+      const el = trackRef.current;
+      if (!el || enriched.length <= 1) return 0;
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0) return 0;
+      const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+      return Math.round(ratio * (enriched.length - 1));
+    },
+    [enriched.length],
+  );
+
+  const handleScrubPointerDown = (e: React.PointerEvent<HTMLDivElement>, forcedMode?: 'start' | 'end' | 'pan') => {
+    if (enriched.length <= 1) return;
+    e.stopPropagation();
+    const el = trackRef.current;
+    if (!el) return;
+    el.setPointerCapture(e.pointerId);
+
+    let mode: 'start' | 'end' | 'pan' = forcedMode ?? 'pan';
+    const curStart = visibleStartIdx;
+    const curEnd = visibleEndIdx;
+    if (!forcedMode) {
+      const idx = clientXToIdx(e.clientX);
+      const distStart = Math.abs(idx - curStart);
+      const distEnd = Math.abs(idx - curEnd);
+      mode = distStart <= distEnd ? 'start' : 'end';
+      if (mode === 'start') {
+        const nextStart = Math.min(idx, Math.max(0, curEnd - 1));
+        setCustomRange([nextStart, Math.max(nextStart + 1, curEnd)]);
+      } else {
+        const nextEnd = Math.max(idx, Math.min(enriched.length - 1, curStart + 1));
+        setCustomRange([Math.min(curStart, nextEnd - 1), nextEnd]);
+      }
+    }
+
+    scrubDragRef.current = {
+      mode,
+      startX: e.clientX,
+      origStart: curStart,
+      origEnd: curEnd,
+      pointerId: e.pointerId,
+    };
+  };
+
+  const handleScrubPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = scrubDragRef.current;
+    const el = trackRef.current;
+    if (!drag || !el || drag.pointerId !== e.pointerId || enriched.length <= 1) return;
+    const maxIdx = enriched.length - 1;
+    if (drag.mode === 'pan') {
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      const span = Math.max(1, drag.origEnd - drag.origStart);
+      const deltaIdx = Math.round(((e.clientX - drag.startX) / rect.width) * maxIdx);
+      const nextStart = Math.max(0, Math.min(maxIdx - span, drag.origStart + deltaIdx));
+      setCustomRange([nextStart, nextStart + span]);
+    } else if (drag.mode === 'start') {
+      const idx = clientXToIdx(e.clientX);
+      const nextStart = Math.max(0, Math.min(drag.origEnd - 1, idx));
+      setCustomRange([nextStart, drag.origEnd]);
+    } else {
+      const idx = clientXToIdx(e.clientX);
+      const nextEnd = Math.min(maxIdx, Math.max(drag.origStart + 1, idx));
+      setCustomRange([drag.origStart, nextEnd]);
+    }
+  };
+
+  const handleScrubPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = scrubDragRef.current;
+    if (drag && drag.pointerId === e.pointerId) {
+      scrubDragRef.current = null;
+      const el = trackRef.current;
+      if (el && el.hasPointerCapture(e.pointerId)) {
+        el.releasePointerCapture(e.pointerId);
+      }
+    }
+  };
 
   const commitDrag = useCallback(() => {
     const start = dragStartRef.current;
@@ -333,6 +426,22 @@ export function ContextTrajectoryChart({
                 </button>
               ))}
             </div>
+          )}
+          {enriched.length > 10 && (
+            <button
+              type="button"
+              aria-pressed={showScrubber}
+              onClick={() => setShowScrubber((v) => !v)}
+              className="px-2 py-0.5 rounded border cursor-pointer font-medium"
+              style={{
+                background: showScrubber ? 'var(--agy-primary-soft)' : 'var(--agy-bg)',
+                borderColor: showScrubber ? 'var(--agy-primary)' : 'var(--agy-border)',
+                color: showScrubber ? 'var(--agy-primary)' : 'var(--agy-fg-muted)',
+              }}
+              title="Toggle touch-friendly dual-handle range scrubber"
+            >
+              Range
+            </button>
           )}
         </div>
       </div>
@@ -503,6 +612,103 @@ export function ContextTrajectoryChart({
           </BarChart>
         </ResponsiveContainer>
       </div>
+      {showScrubber && enriched.length > 1 && (
+        <div className="flex items-center gap-2.5 px-1">
+          <span className="text-[10.5px] font-mono tabular-nums min-w-[2.75rem] text-left shrink-0" style={{ color: 'var(--agy-fg-muted)' }}>
+            #{enriched[visibleStartIdx]!.stepIndex}
+          </span>
+          <div
+            ref={trackRef}
+            className="relative h-8 flex-1 flex items-center select-none touch-none"
+            onPointerDown={(e) => handleScrubPointerDown(e)}
+            onPointerMove={handleScrubPointerMove}
+            onPointerUp={handleScrubPointerUp}
+            onPointerCancel={handleScrubPointerUp}
+          >
+            {/* Slim full track */}
+            <div
+              className="w-full h-1.5 rounded-full pointer-events-none"
+              style={{ background: 'var(--agy-border-strong)' }}
+            />
+            {/* Highlighted active range + draggable pan bar */}
+            <div
+              onPointerDown={(e) => handleScrubPointerDown(e, 'pan')}
+              className="absolute h-7 flex items-center cursor-grab active:cursor-grabbing"
+              style={{
+                left: `${scrubStartPct}%`,
+                width: `${Math.max(2, scrubEndPct - scrubStartPct)}%`,
+              }}
+              title="Drag to pan selected step range"
+            >
+              <div
+                className="w-full h-2 rounded-full pointer-events-none"
+                style={{ background: 'var(--agy-primary)', opacity: 0.72 }}
+              />
+            </div>
+            {/* Start thumb handle (28px touch target, 16px visible circle) */}
+            <div
+              role="slider"
+              tabIndex={0}
+              aria-label="Range start step"
+              aria-valuemin={0}
+              aria-valuemax={Math.max(0, visibleEndIdx - 1)}
+              aria-valuenow={visibleStartIdx}
+              aria-valuetext={`Step ${enriched[visibleStartIdx]!.stepIndex}`}
+              onPointerDown={(e) => handleScrubPointerDown(e, 'start')}
+              onKeyDown={(e) => {
+                if (e.key === 'ArrowLeft') {
+                  e.preventDefault();
+                  const next = Math.max(0, visibleStartIdx - 1);
+                  setCustomRange([next, visibleEndIdx]);
+                } else if (e.key === 'ArrowRight') {
+                  e.preventDefault();
+                  const next = Math.min(visibleEndIdx - 1, visibleStartIdx + 1);
+                  setCustomRange([next, visibleEndIdx]);
+                }
+              }}
+              className="absolute w-7 h-7 -translate-x-1/2 flex items-center justify-center cursor-ew-resize focus:outline-none focus-visible:ring-2 rounded-full"
+              style={{ left: `${scrubStartPct}%` }}
+            >
+              <span
+                className="w-4 h-4 rounded-full border-2 shadow-sm pointer-events-none"
+                style={{ background: 'var(--agy-card)', borderColor: 'var(--agy-primary)' }}
+              />
+            </div>
+            {/* End thumb handle (28px touch target, 16px visible circle) */}
+            <div
+              role="slider"
+              tabIndex={0}
+              aria-label="Range end step"
+              aria-valuemin={Math.min(enriched.length - 1, visibleStartIdx + 1)}
+              aria-valuemax={enriched.length - 1}
+              aria-valuenow={visibleEndIdx}
+              aria-valuetext={`Step ${enriched[visibleEndIdx]!.stepIndex}`}
+              onPointerDown={(e) => handleScrubPointerDown(e, 'end')}
+              onKeyDown={(e) => {
+                if (e.key === 'ArrowLeft') {
+                  e.preventDefault();
+                  const next = Math.max(visibleStartIdx + 1, visibleEndIdx - 1);
+                  setCustomRange([visibleStartIdx, next]);
+                } else if (e.key === 'ArrowRight') {
+                  e.preventDefault();
+                  const next = Math.min(enriched.length - 1, visibleEndIdx + 1);
+                  setCustomRange([visibleStartIdx, next]);
+                }
+              }}
+              className="absolute w-7 h-7 -translate-x-1/2 flex items-center justify-center cursor-ew-resize focus:outline-none focus-visible:ring-2 rounded-full"
+              style={{ left: `${scrubEndPct}%` }}
+            >
+              <span
+                className="w-4 h-4 rounded-full border-2 shadow-sm pointer-events-none"
+                style={{ background: 'var(--agy-card)', borderColor: 'var(--agy-primary)' }}
+              />
+            </div>
+          </div>
+          <span className="text-[10.5px] font-mono tabular-nums min-w-[2.75rem] text-right shrink-0" style={{ color: 'var(--agy-fg-muted)' }}>
+            #{enriched[visibleEndIdx]!.stepIndex}
+          </span>
+        </div>
+      )}
       <div className="flex items-center justify-between gap-2 text-[11px] flex-wrap" style={{ color: 'var(--agy-fg-faint)' }}>
         <span>Translucent lower = cached read · Vivid upper = fresh input</span>
         <span className="flex items-center gap-2.5">
