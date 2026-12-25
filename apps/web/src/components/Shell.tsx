@@ -53,11 +53,13 @@ export function Shell({ streamStatus, streamVersion, children }: ShellProps) {
   const [searchOpen, setSearchOpen] = useState(false);
   const hoverTimerRef = useRef<number | null>(null);
 
+  const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
-        setSearchOpen(true);
+        setSearchOpen((prev) => !prev);
       }
     };
     window.addEventListener('keydown', onKey);
@@ -118,7 +120,7 @@ export function Shell({ streamStatus, streamVersion, children }: ShellProps) {
               Search…
             </span>
             <kbd className="text-[10.5px] px-1 py-0.5 rounded font-mono" style={{ background: 'var(--agy-elevated)' }}>
-              ⌘K
+              {isMac ? '⌘K' : 'Ctrl K'}
             </kbd>
           </button>
         </div>

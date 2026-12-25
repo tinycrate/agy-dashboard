@@ -76,4 +76,24 @@ describe('WalSnapshotReader', () => {
     expect(reader.mode).toBe('fallback');
     expect(rows).toEqual([]);
   });
+
+  it('normalizes space-separated timestamps as UTC ISO strings', () => {
+    const srcDir = makeTmp();
+    const snapDir = makeTmp();
+    const dbPath = join(srcDir, 'conversation_summaries.db');
+    const db = new DatabaseSync(dbPath);
+    db.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        last_modified_time TEXT
+      );
+      INSERT INTO conversation_summaries VALUES ('11111111-2222-3333-4444-555555555555', '2026-12-24 10:00:00');
+    `);
+    db.close();
+
+    const reader = new WalSnapshotReader(srcDir, snapDir);
+    const rows = reader.listSummaries();
+    expect(rows[0]!.last_modified_time).toBe('2026-12-24T10:00:00.000Z');
+    reader.closeDb();
+  });
 });

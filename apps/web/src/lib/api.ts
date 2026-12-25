@@ -103,6 +103,7 @@ export async function apiMutate<T>(
     method,
     headers: {
       Accept: 'application/json',
+      'X-Agy-Action': '1',
       ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
     },
     body: body !== undefined ? JSON.stringify(body) : undefined,

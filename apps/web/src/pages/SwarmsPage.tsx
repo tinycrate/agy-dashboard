@@ -17,7 +17,7 @@ import { ContextGauge } from '../components/ContextGauge';
 import { LightboxDialog } from '../components/LightboxDialog';
 import { ModelBadge } from '../components/ModelBadge';
 import { StatusDot } from '../components/StatusDot';
-import { apiFetchSWR, getCached } from '../lib/api';
+import { apiFetch, apiFetchSWR, getCached } from '../lib/api';
 import { formatRelativeTime, formatShortDateTime } from '../lib/format';
 
 interface SwarmsPageProps {
@@ -47,8 +47,24 @@ export function SwarmsPage({ streamVersion }: SwarmsPageProps) {
   const [channel, setChannel] = useState('all');
   const [agentFilter, setAgentFilter] = useState('');
   const [boardQuery, setBoardQuery] = useState('');
+  const [debouncedBoardQuery, setDebouncedBoardQuery] = useState('');
   const [hoveredNode, setHoveredNode] = useState<string | null>(null);
   const [lightbox, setLightbox] = useState<{ src: string; caption: string } | null>(null);
+
+  // Reset filters and hover state whenever the active swarm changes
+  useEffect(() => {
+    setChannel('all');
+    setAgentFilter('');
+    setBoardQuery('');
+    setDebouncedBoardQuery('');
+    setHoveredNode(null);
+    setBoard(null);
+  }, [activeId]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => setDebouncedBoardQuery(boardQuery), 200);
+    return () => window.clearTimeout(timer);
+  }, [boardQuery]);
 
   useEffect(() => {
     let active = true;
@@ -91,8 +107,18 @@ export function SwarmsPage({ streamVersion }: SwarmsPageProps) {
     const params = new URLSearchParams({ limit: '200' });
     if (channel !== 'all') params.set('channel', channel);
     if (agentFilter) params.set('agent', agentFilter);
-    if (boardQuery.trim()) params.set('q', boardQuery.trim());
+    const trimmedQ = debouncedBoardQuery.trim();
+    if (trimmedQ) params.set('q', trimmedQ);
     const boardEndpoint = `/api/swarms/${activeId}/board?${params.toString()}`;
+
+    if (trimmedQ) {
+      const ctrl = new AbortController();
+      apiFetch<SwarmBoardResponse>(boardEndpoint, ctrl.signal)
+        .then((res) => setBoard(res))
+        .catch(() => {});
+      return () => ctrl.abort();
+    }
+
     const cached = getCached<SwarmBoardResponse>(boardEndpoint);
     if (cached) setBoard(cached);
     let active = true;
@@ -104,7 +130,7 @@ export function SwarmsPage({ streamVersion }: SwarmsPageProps) {
     return () => {
       active = false;
     };
-  }, [activeId, tab, channel, agentFilter, boardQuery, streamVersion]);
+  }, [activeId, tab, channel, agentFilter, debouncedBoardQuery, streamVersion]);
 
   // Bug #9 fix: Dynamic viewBox/radius, trimmed edge endpoints (visible arrowheads on circle perimeter), outward radial labels
   const graphLayout = useMemo(() => {
@@ -195,6 +221,7 @@ export function SwarmsPage({ streamVersion }: SwarmsPageProps) {
           )}
         </div>
         <select
+          aria-label="Select swarm"
           value={activeId || ''}
           onChange={(e) => navigate(`/swarms/${e.target.value}`)}
           className="px-3 py-1.5 rounded-lg border text-[13px] max-w-full"
@@ -401,6 +428,7 @@ export function SwarmsPage({ streamVersion }: SwarmsPageProps) {
             <div className="space-y-3">
               <div className="flex flex-wrap items-center gap-2">
                 <select
+                  aria-label="Filter by channel"
                   value={channel}
                   onChange={(e) => setChannel(e.target.value)}
                   className="px-2.5 py-1.5 rounded-lg border text-[12.5px]"
@@ -412,6 +440,7 @@ export function SwarmsPage({ streamVersion }: SwarmsPageProps) {
                   ))}
                 </select>
                 <select
+                  aria-label="Filter by agent"
                   value={agentFilter}
                   onChange={(e) => setAgentFilter(e.target.value)}
                   className="px-2.5 py-1.5 rounded-lg border text-[12.5px]"
@@ -434,6 +463,11 @@ export function SwarmsPage({ streamVersion }: SwarmsPageProps) {
 
               <div className="space-y-2">
                 {!board && <div className="p-6 text-center text-[13px]" style={{ color: 'var(--agy-fg-muted)' }}>Loading board…</div>}
+                {board && board.messages.length === 0 && (
+                  <div className="p-8 rounded-xl border text-center text-[13px]" style={{ background: 'var(--agy-card)', color: 'var(--agy-fg-faint)' }}>
+                    No board messages match the active filter.
+                  </div>
+                )}
                 {board?.messages.map((msg) => (
                   <div key={msg.seq} className="p-3.5 rounded-xl border space-y-1.5" style={{ background: 'var(--agy-card)' }}>
                     <div className="flex items-center justify-between gap-2 text-[12px]">

@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { buildApp } from '../app.js';
+import { buildApp, injectBasePathIntoHtml } from '../app.js';
 import { loadConfig } from '../config.js';
 
 const temps: string[] = [];
@@ -70,14 +70,22 @@ describe('Fastify API, BASE_PATH asset rewriting & Bug #18 nested routes', () =>
     const hz = await app.inject({ method: 'GET', url: '/healthz' });
     expect(hz.statusCode).toBe(200);
     expect(hz.json().ok).toBe(true);
+    expect(hz.headers['x-content-type-options']).toBe('nosniff');
 
     // Bug #18: No <base href>, rewritten ./assets/ -> /agy-dash/assets/, nested route works, missing asset returns 404
     const html = await app.inject({ method: 'GET', url: `/agy-dash/sessions/${convUuid}` });
     expect(html.statusCode).toBe(200);
+    expect(html.headers['cache-control']).toBe('no-cache');
     expect(html.body).not.toContain('<base href');
     expect(html.body).toContain('src="/agy-dash/assets/index-abc.js"');
     expect(html.body).toContain('href="/agy-dash/assets/index-abc.css"');
     expect(html.body).toContain('window.__AGY_BASE_PATH__="/agy-dash"');
+    expect(injectBasePathIntoHtml('<head></head>', '/a</script>')).toContain('\\u003c/script>');
+
+    const idxHtml = await app.inject({ method: 'GET', url: '/agy-dash/index.html' });
+    expect(idxHtml.statusCode).toBe(200);
+    expect(idxHtml.headers['cache-control']).toBe('no-cache');
+    expect(idxHtml.body).toContain('window.__AGY_BASE_PATH__="/agy-dash"');
 
     const badAsset = await app.inject({ method: 'GET', url: '/agy-dash/sessions/assets/nope.js' });
     expect(badAsset.statusCode).toBe(404);
@@ -121,8 +129,57 @@ describe('Fastify API, BASE_PATH asset rewriting & Bug #18 nested routes', () =>
     });
     expect(attr.statusCode).toBe(200);
 
-    // Opt-in agy usage CLI sync is strictly disabled by default
-    const syncRes = await app.inject({ method: 'POST', url: '/agy-dash/api/usage-snapshot/sync' });
+    // Non-image brain file must be rejected by /api/media
+    const brainMd = join(gemini, 'antigravity-cli', 'brain', convUuid, 'note.md');
+    writeFileSync(brainMd, '# not an image');
+    const badMedia = await app.inject({
+      method: 'GET',
+      url: `/agy-dash/api/media?path=${encodeURIComponent(brainMd)}`,
+    });
+    expect(badMedia.statusCode).toBe(404);
+
+    // NaN / invalid integer query params must safely fall back
+    const nanSteps = await app.inject({
+      method: 'GET',
+      url: `/agy-dash/api/conversations/${convUuid}/steps?offset=abc&limit=xyz&stepIndex=nope`,
+    });
+    expect(nanSteps.statusCode).toBe(200);
+    expect(nanSteps.json().steps).toHaveLength(2);
+
+    // Streaming full step endpoint
+    writeFileSync(
+      join(gemini, 'antigravity-cli', 'brain', convUuid, '.system_generated', 'logs', 'transcript_full.jsonl'),
+      JSON.stringify({ step_index: 0, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'streamed-full' }) + '\n',
+    );
+    const fullRes = await app.inject({
+      method: 'GET',
+      url: `/agy-dash/api/conversations/${convUuid}/steps?stepIndex=0&full=true`,
+    });
+    expect(fullRes.statusCode).toBe(200);
+    expect(fullRes.json().isFull).toBe(true);
+    expect(fullRes.json().steps[0].content).toBe('streamed-full');
+
+    // CSRF protection: mutating routes require X-Agy-Action: 1
+    expect((await app.inject({ method: 'POST', url: '/agy-dash/api/models/refresh' })).statusCode).toBe(403);
+    expect((await app.inject({ method: 'PUT', url: '/agy-dash/api/models/overrides', payload: { key: 'x', patch: {} } })).statusCode).toBe(403);
+    expect((await app.inject({ method: 'DELETE', url: '/agy-dash/api/models/overrides/x' })).statusCode).toBe(403);
+    expect((await app.inject({ method: 'POST', url: '/agy-dash/api/usage-snapshot/sync' })).statusCode).toBe(403);
+
+    // Forbidden prototype-pollution keys return 400
+    const badKey = await app.inject({
+      method: 'PUT',
+      url: '/agy-dash/api/models/overrides',
+      headers: { 'x-agy-action': '1' },
+      payload: { key: '__proto__', patch: { inputPer1M: 1 } },
+    });
+    expect(badKey.statusCode).toBe(400);
+
+    // Opt-in agy usage CLI sync is strictly disabled by default even with X-Agy-Action header
+    const syncRes = await app.inject({
+      method: 'POST',
+      url: '/agy-dash/api/usage-snapshot/sync',
+      headers: { 'x-agy-action': '1' },
+    });
     expect(syncRes.statusCode).toBe(403);
 
     await app.close();

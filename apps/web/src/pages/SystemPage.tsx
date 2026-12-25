@@ -21,6 +21,9 @@ interface SystemPageProps {
 export function SystemPage({ streamVersion }: SystemPageProps) {
   const endpoint = '/api/health';
   const [data, setData] = useState<SystemHealthResponse | null>(() => getCached<SystemHealthResponse>(endpoint));
+  const [error, setError] = useState<string | null>(null);
+  const [crashError, setCrashError] = useState<string | null>(null);
+  const [retryCount, setRetryCount] = useState(0);
   const [crashView, setCrashView] = useState<{ name: string; content: string } | null>(null);
   const [showRawLog, setShowRawLog] = useState(false);
 
@@ -28,18 +31,52 @@ export function SystemPage({ streamVersion }: SystemPageProps) {
     let active = true;
     apiFetchSWR<SystemHealthResponse>(endpoint, streamVersion)
       .then((res) => {
-        if (active) setData(res);
+        if (!active) return;
+        setData(res);
+        setError(null);
       })
-      .catch(() => {});
+      .catch((err) => {
+        if (!active) return;
+        setError(String(err));
+      });
     return () => {
       active = false;
     };
-  }, [streamVersion]);
+  }, [streamVersion, retryCount]);
 
   const openCrash = async (name: string) => {
-    const res = await apiFetch<{ name: string; content: string }>(`/api/health/crashes/${encodeURIComponent(name)}`);
-    setCrashView(res);
+    setCrashError(null);
+    try {
+      const res = await apiFetch<{ name: string; content: string }>(`/api/health/crashes/${encodeURIComponent(name)}`);
+      setCrashView(res);
+    } catch (err) {
+      setCrashError(`Failed to load crash log ${name}: ${(err as Error).message}`);
+    }
   };
+
+  if (error && !data) {
+    return (
+      <div className="p-6 max-w-6xl mx-auto">
+        <div
+          className="p-4 rounded-xl border flex flex-wrap items-center justify-between gap-3"
+          style={{ background: 'var(--agy-error-soft)', borderColor: 'var(--agy-error)' }}
+        >
+          <span>Failed to load system health: {error}</span>
+          <button
+            type="button"
+            onClick={() => {
+              setError(null);
+              setRetryCount((c) => c + 1);
+            }}
+            className="px-3 py-1 rounded-lg border text-[12px] font-medium cursor-pointer"
+            style={{ background: 'var(--agy-card)', borderColor: 'var(--agy-border)', color: 'var(--agy-fg)' }}
+          >
+            Retry
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   if (!data) {
     return (
@@ -417,6 +454,14 @@ export function SystemPage({ streamVersion }: SystemPageProps) {
               </button>
             ))}
           </div>
+          {crashError && (
+            <div
+              className="px-3 py-2 rounded-lg border text-[12px]"
+              style={{ background: 'var(--agy-error-soft)', borderColor: 'var(--agy-error)', color: 'var(--agy-error)' }}
+            >
+              {crashError}
+            </div>
+          )}
           {crashView && (
             <pre className="p-3 rounded-lg text-[11px] max-h-72 overflow-auto whitespace-pre-wrap" style={{ background: 'var(--agy-bg)' }}>
               {crashView.content || '(empty crash sink — no crash recorded)'}

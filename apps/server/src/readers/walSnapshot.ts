@@ -1,6 +1,7 @@
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { normalizeUtcIso } from '@agy-dashboard/shared';
 import { CONV_UUID_RE } from '../config.js';
 
 export interface RawConversationRow {
@@ -41,9 +42,7 @@ function parseJsonStringArray(raw: unknown): string[] {
 
 function normalizeIsoTimestamp(raw: unknown): string {
   if (typeof raw !== 'string' || !raw.trim()) return new Date(0).toISOString();
-  const s = raw.trim().replace(' ', 'T');
-  const d = Date.parse(s);
-  return Number.isFinite(d) ? new Date(d).toISOString() : s;
+  return normalizeUtcIso(raw) ?? raw.trim();
 }
 
 /**
@@ -125,7 +124,8 @@ export class WalSnapshotReader {
         }
         copyFileSync(src, this.snapDbPath);
         this.db = new DatabaseSync(this.snapDbPath, { readOnly: true });
-        this.lastSig = sig;
+        // Force retry with a clean WAL/SHM snapshot on the next poll
+        this.lastSig = '';
         this.mode = 'wal-snapshot';
         return true;
       } catch {

@@ -271,55 +271,58 @@ export function CacheTtlTab({ insights }: CacheTtlTabProps) {
           </div>
         </div>
 
-        <div className="relative h-28 rounded-lg border px-2" style={{ background: 'var(--agy-bg)', borderColor: 'var(--agy-border)' }}>
+        <div className="relative h-28 rounded-lg border" style={{ background: 'var(--agy-bg)', borderColor: 'var(--agy-border)' }}>
           <span className="absolute left-2 top-3 text-[10px] font-mono" style={{ color: 'var(--agy-fg-faint)' }}>Gemini</span>
           <span className="absolute left-2 bottom-7 text-[10px] font-mono" style={{ color: 'var(--agy-fg-faint)' }}>Claude</span>
           <div className="absolute inset-x-0 top-1/2 border-t border-dashed" style={{ borderColor: 'var(--agy-border)' }} />
 
-          {RUG_TICKS.map((t) => {
-            const xPct = ((Math.log10(t.ms) - LOG_MIN) / (LOG_MAX - LOG_MIN)) * 100;
-            return (
-              <div
-                key={t.label}
-                className="absolute top-0 bottom-5 border-l"
-                style={{ left: `${xPct}%`, borderColor: 'var(--agy-border)' }}
-              >
-                <span className="absolute bottom-[-18px] -translate-x-1/2 text-[10px] font-mono" style={{ color: 'var(--agy-fg-faint)' }}>
-                  {t.label}
-                </span>
-              </div>
-            );
-          })}
+          <div className="absolute inset-y-0" style={{ left: '48px', right: '12px' }}>
+            {RUG_TICKS.map((t) => {
+              const xPct = ((Math.log10(t.ms) - LOG_MIN) / (LOG_MAX - LOG_MIN)) * 100;
+              return (
+                <div
+                  key={t.label}
+                  className="absolute top-0 bottom-5 border-l"
+                  style={{ left: `${xPct}%`, borderColor: 'var(--agy-border)' }}
+                >
+                  <span className="absolute bottom-[-18px] -translate-x-1/2 text-[10px] font-mono" style={{ color: 'var(--agy-fg-faint)' }}>
+                    {t.label}
+                  </span>
+                </div>
+              );
+            })}
 
-          {rugDots.map(({ ev, xPct, yPct }, idx) => {
-            const fill =
-              ev.outcome === 'warm'
-                ? '#34d399'
-                : ev.outcome === 'partial'
-                  ? '#f59e0b'
-                  : '#f87171';
-            return (
-              <Link
-                key={`${ev.conversationId}-${ev.stepIndex}-${idx}`}
-                to={`/sessions/${ev.conversationId}?tab=timeline&step=${ev.stepIndex}`}
-                onMouseEnter={() => setHoveredDot(ev)}
-                onMouseLeave={() => setHoveredDot(null)}
-                className="absolute w-2.5 h-2.5 rounded-full -translate-x-1/2 -translate-y-1/2 transition-transform hover:scale-150"
-                style={{
-                  left: `${xPct}%`,
-                  top: `${yPct * 0.8}%`,
-                  background: fill,
-                  opacity: ev.outcome === 'warm' ? 0.78 : 0.92,
-                }}
-                aria-label={`${ev.model} ${ev.outcome} after ${formatDurationMs(ev.gapMs)}`}
-              />
-            );
-          })}
-          {rugDots.length === 0 && (
-            <div className="absolute inset-0 flex items-center justify-center text-[12.5px]" style={{ color: 'var(--agy-fg-faint)' }}>
-              No repeat turns with ≥ 1m gap in this window.
-            </div>
-          )}
+            {rugDots.map(({ ev, xPct, yPct }, idx) => {
+              const fill =
+                ev.outcome === 'warm'
+                  ? '#34d399'
+                  : ev.outcome === 'partial'
+                    ? '#f59e0b'
+                    : '#f87171';
+              return (
+                <Link
+                  key={`${ev.conversationId}-${ev.stepIndex}-${idx}`}
+                  to={`/sessions/${ev.conversationId}?tab=timeline&step=${ev.stepIndex}`}
+                  tabIndex={-1}
+                  onMouseEnter={() => setHoveredDot(ev)}
+                  onMouseLeave={() => setHoveredDot(null)}
+                  className="absolute w-2.5 h-2.5 rounded-full -translate-x-1/2 -translate-y-1/2 transition-transform hover:scale-150"
+                  style={{
+                    left: `${xPct}%`,
+                    top: `${yPct * 0.8}%`,
+                    background: fill,
+                    opacity: ev.outcome === 'warm' ? 0.78 : 0.92,
+                  }}
+                  aria-label={`${ev.model} ${ev.outcome} after ${formatDurationMs(ev.gapMs)}`}
+                />
+              );
+            })}
+            {rugDots.length === 0 && (
+              <div className="absolute inset-0 flex items-center justify-center text-[12.5px]" style={{ color: 'var(--agy-fg-faint)' }}>
+                No repeat turns with ≥ 1m gap in this window.
+              </div>
+            )}
+          </div>
         </div>
       </section>
 

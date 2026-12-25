@@ -103,4 +103,21 @@ describe('parseAgyUsageOutput', () => {
     expect(buckets[2]!.pool).toBe('3p');
     expect(buckets[2]!.resetAt).toBe('2026-12-24T18:15:00.000Z');
   });
+
+  it('treats remaining_pct=1 as 1% (not 100%) and scales remainingFraction by 100', () => {
+    const sample = JSON.stringify({
+      groups: [
+        {
+          name: 'Gemini Models',
+          buckets: [
+            { id: 'gemini-5h', window: '5h', remaining_pct: 1 },
+            { id: 'gemini-weekly', window: 'weekly', remainingFraction: 0.5 },
+          ],
+        },
+      ],
+    });
+    const buckets = parseAgyUsageOutput(sample);
+    expect(buckets.find((b) => b.id === 'gemini-5h')?.remainingPct).toBe(1);
+    expect(buckets.find((b) => b.id === 'gemini-weekly')?.remainingPct).toBe(50);
+  });
 });

@@ -21,7 +21,9 @@ export function StepSwimlaneMinimap({
   useModelCatalog();
   const [widthMode, setWidthMode] = useState<'steps' | 'duration'>('steps');
   const [hovered, setHovered] = useState<StepMinimapItem | null>(null);
-  const [collapsed, setCollapsed] = useState(false);
+  const [collapsed, setCollapsed] = useState(
+    () => typeof window !== 'undefined' && window.innerWidth < 768,
+  );
 
   const subcallByStep = useMemo(() => {
     const m = new Map<number, ConversationSummary[]>();
@@ -126,6 +128,7 @@ export function StepSwimlaneMinimap({
                 <button
                   key={`in-${item.stepIndex}`}
                   type="button"
+                  tabIndex={-1}
                   aria-label={`Jump to step ${item.stepIndex}`}
                   onClick={() => onJumpToStep(item.stepIndex)}
                   onMouseEnter={() => setHovered(item)}
@@ -154,6 +157,7 @@ export function StepSwimlaneMinimap({
                 <button
                   key={`md-${item.stepIndex}`}
                   type="button"
+                  tabIndex={-1}
                   aria-label={`Jump to step ${item.stepIndex}`}
                   onClick={() => onJumpToStep(item.stepIndex)}
                   onMouseEnter={() => setHovered(item)}
@@ -186,6 +190,7 @@ export function StepSwimlaneMinimap({
                 <button
                   key={`tl-${item.stepIndex}`}
                   type="button"
+                  tabIndex={-1}
                   aria-label={`Jump to step ${item.stepIndex}`}
                   onClick={() => onJumpToStep(item.stepIndex)}
                   onMouseEnter={() => setHovered(item)}
@@ -215,6 +220,7 @@ export function StepSwimlaneMinimap({
                   <button
                     key={`sub-${item.stepIndex}`}
                     type="button"
+                    tabIndex={-1}
                     aria-label={`Jump to subcall spawn step ${item.stepIndex}`}
                     onClick={() => onJumpToStep(item.stepIndex)}
                     onMouseEnter={() => setHovered({ ...item, summary: `Spawned ${kids.map((k) => k.title).join(', ')}` })}

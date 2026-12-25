@@ -43,6 +43,13 @@ export function PulsePage({ streamVersion }: PulsePageProps) {
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
+    const paramRange = searchParams.get('range');
+    if (paramRange && VALID_RANGES.includes(paramRange as PulseRange) && paramRange !== range) {
+      setRange(paramRange as PulseRange);
+    }
+  }, [searchParams, range]);
+
+  useEffect(() => {
     const cached = getCached<PulseResponse>(endpoint);
     if (cached) setData(cached);
     let active = true;

@@ -19,6 +19,7 @@ export function CommandSearchDialog({ open, onClose }: CommandSearchDialogProps)
   const [query, setQuery] = useState('');
   const [loading, setLoading] = useState(false);
   const [results, setResults] = useState<SearchResponse | null>(null);
+  const [activeIndex, setActiveIndex] = useState(-1);
 
   useEffect(() => {
     const dialog = ref.current;
@@ -50,6 +51,8 @@ export function CommandSearchDialog({ open, onClose }: CommandSearchDialogProps)
     const q = query.trim();
     if (!q) {
       setResults(null);
+      setLoading(false);
+      setActiveIndex(-1);
       return;
     }
     const ctrl = new AbortController();
@@ -57,11 +60,16 @@ export function CommandSearchDialog({ open, onClose }: CommandSearchDialogProps)
       setLoading(true);
       try {
         const res = await apiFetch<SearchResponse>(`/api/search?q=${encodeURIComponent(q)}`, ctrl.signal);
-        setResults(res);
+        if (!ctrl.signal.aborted) {
+          setResults(res);
+          setActiveIndex(res.hits.length > 0 ? 0 : -1);
+        }
       } catch {
         // ignore abort
       } finally {
-        setLoading(false);
+        if (!ctrl.signal.aborted) {
+          setLoading(false);
+        }
       }
     }, 180);
     return () => {
@@ -74,6 +82,21 @@ export function CommandSearchDialog({ open, onClose }: CommandSearchDialogProps)
     ref.current?.close();
     onClose();
     navigate(`/sessions/${id}`);
+  };
+
+  const handleInputKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    const hits = results?.hits ?? [];
+    if (hits.length === 0) return;
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      setActiveIndex((prev) => (prev + 1) % hits.length);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      setActiveIndex((prev) => (prev <= 0 ? hits.length - 1 : prev - 1));
+    } else if (e.key === 'Enter' && activeIndex >= 0 && hits[activeIndex]) {
+      e.preventDefault();
+      openHit(hits[activeIndex]!.conversationId);
+    }
   };
 
   return (
@@ -95,7 +118,9 @@ export function CommandSearchDialog({ open, onClose }: CommandSearchDialogProps)
             type="search"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={handleInputKeyDown}
             placeholder="Search titles, transcripts, models, projects…"
+            aria-activedescendant={activeIndex >= 0 && results?.hits[activeIndex] ? `search-hit-${results.hits[activeIndex]!.conversationId}` : undefined}
             className="flex-1 bg-transparent outline-none text-[14px]"
             style={{ color: 'var(--agy-fg)' }}
           />
@@ -128,16 +153,17 @@ export function CommandSearchDialog({ open, onClose }: CommandSearchDialogProps)
             </div>
           )}
           {!loading && results && results.hits.length > 0 && (
-            <ul className="space-y-1">
-              {results.hits.map((hit) => (
-                <li key={hit.conversationId}>
+            <ul role="listbox" aria-label="Search results" className="space-y-1">
+              {results.hits.map((hit, idx) => {
+                const isSelected = idx === activeIndex;
+                return (
+                <li key={hit.conversationId} id={`search-hit-${hit.conversationId}`} role="option" aria-selected={isSelected}>
                   <button
                     type="button"
                     onClick={() => openHit(hit.conversationId)}
+                    onMouseEnter={() => setActiveIndex(idx)}
                     className="w-full text-left px-3 py-2.5 rounded-lg transition-colors cursor-pointer"
-                    style={{ background: 'transparent' }}
-                    onMouseEnter={(e) => (e.currentTarget.style.background = 'var(--agy-hover)')}
-                    onMouseLeave={(e) => (e.currentTarget.style.background = 'transparent')}
+                    style={{ background: isSelected ? 'var(--agy-hover)' : 'transparent' }}
                   >
                     <div className="flex items-center justify-between gap-2 mb-1">
                       <span className="flex items-center gap-2 min-w-0 font-medium text-[13px]">
@@ -163,7 +189,8 @@ export function CommandSearchDialog({ open, onClose }: CommandSearchDialogProps)
                     )}
                   </button>
                 </li>
-              ))}
+                );
+              })}
             </ul>
           )}
         </div>

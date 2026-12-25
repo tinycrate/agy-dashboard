@@ -1,5 +1,6 @@
-import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync } from 'node:fs';
+import { closeSync, createReadStream, existsSync, fstatSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { extname, join, resolve, sep } from 'node:path';
+import { createInterface } from 'node:readline';
 import type {
   AgentMessageItem,
   BrainArtifact,
@@ -10,13 +11,13 @@ import type {
   TaskLogSummary,
   ToolCallItem,
 } from '@agy-dashboard/shared';
-import { BLOCKED_SENSITIVE_NAMES } from '../config.js';
+import { BLOCKED_SENSITIVE_NAMES, CONV_UUID_RE } from '../config.js';
 
-const CONV_ID_RE = /^[A-Za-z0-9_-]{8,128}$/;
 const TASK_NAME_RE = /^task-[A-Za-z0-9_-]+\.log$/;
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif']);
 const MARKDOWN_EXTS = new Set(['.md', '.markdown', '.txt']);
 const MAX_PARSED_CACHE = 4;
+const MAX_FULL_STEP_CHARS = 512_000;
 
 const MIME_BY_EXT: Record<string, string> = {
   '.png': 'image/png',
@@ -181,7 +182,7 @@ export class InspectorReader {
   }
 
   private assertValidConvId(convId: string): boolean {
-    return CONV_ID_RE.test(convId) && !convId.includes('..');
+    return CONV_UUID_RE.test(convId) && !convId.includes('..');
   }
 
   private brainRootReal(): string | null {
@@ -245,6 +246,58 @@ export class InspectorReader {
       };
     } catch {
       return null;
+    }
+  }
+
+  resolveSafeBrainImage(targetPath: string): { realPath: string; contentType: string } | null {
+    const safe = this.resolveSafeBrainFile(targetPath);
+    if (!safe) return null;
+    const ext = extname(safe.realPath).toLowerCase();
+    if (!IMAGE_EXTS.has(ext)) return null;
+    return safe;
+  }
+
+  async getFullStep(convId: string, stepIndex: number): Promise<StepsResponse | null> {
+    if (!this.assertValidConvId(convId)) return null;
+    if (!Number.isFinite(stepIndex)) return null;
+    const fullPath = join(this.appDataDir, 'brain', convId, '.system_generated', 'logs', 'transcript_full.jsonl');
+    if (!existsSync(fullPath)) {
+      return { conversationId: convId, totalSteps: 0, offset: 0, limit: 1, steps: [], isFull: true };
+    }
+
+    const input = createReadStream(fullPath, { encoding: 'utf-8' });
+    const rl = createInterface({ input, crlfDelay: Infinity });
+    try {
+      for await (const line of rl) {
+        if (!line.trim()) continue;
+        let obj: Record<string, unknown>;
+        try {
+          obj = JSON.parse(line) as Record<string, unknown>;
+        } catch {
+          continue;
+        }
+        if (obj.step_index === stepIndex) {
+          const step = sanitizeStep(obj);
+          if (step.content.length > MAX_FULL_STEP_CHARS) {
+            step.content = `${step.content.slice(0, MAX_FULL_STEP_CHARS)}\n\n… [truncated at ${MAX_FULL_STEP_CHARS.toLocaleString()} chars]`;
+          }
+          if (step.thinking && step.thinking.length > MAX_FULL_STEP_CHARS) {
+            step.thinking = `${step.thinking.slice(0, MAX_FULL_STEP_CHARS)}\n\n… [truncated at ${MAX_FULL_STEP_CHARS.toLocaleString()} chars]`;
+          }
+          return {
+            conversationId: convId,
+            totalSteps: 1,
+            offset: 0,
+            limit: 1,
+            steps: [step],
+            isFull: true,
+          };
+        }
+      }
+      return { conversationId: convId, totalSteps: 0, offset: 0, limit: 1, steps: [], isFull: true };
+    } finally {
+      rl.close();
+      input.destroy();
     }
   }
 

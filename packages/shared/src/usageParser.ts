@@ -129,7 +129,7 @@ function parseJsonObject(obj: unknown, nowMs: number, out: Map<string, ParsedQuo
         } else {
           const pctRaw = bo.remainingPct ?? bo.remaining_pct ?? bo.remainingPercent ?? bo.remaining;
           if (typeof pctRaw === 'number' && Number.isFinite(pctRaw)) {
-            pct = clampPct(pctRaw > 0 && pctRaw <= 1 && !('remainingPct' in bo) ? pctRaw * 100 : pctRaw);
+            pct = clampPct(pctRaw);
           } else if (typeof pctRaw === 'string') {
             const parsed = Number.parseFloat(pctRaw);
             if (Number.isFinite(parsed)) pct = clampPct(parsed);
@@ -181,10 +181,12 @@ function parseJsonObject(obj: unknown, nowMs: number, out: Map<string, ParsedQuo
       let pct: number | null = null;
       if (typeof io.remaining_fraction === 'number' && Number.isFinite(io.remaining_fraction)) {
         pct = clampPct(io.remaining_fraction * 100);
+      } else if (typeof io.remainingFraction === 'number' && Number.isFinite(io.remainingFraction)) {
+        pct = clampPct(io.remainingFraction * 100);
       } else {
         const pctRaw = io.remainingPct ?? io.remaining_pct ?? io.remainingPercent ?? io.remaining;
         if (typeof pctRaw === 'number' && Number.isFinite(pctRaw)) {
-          pct = clampPct(pctRaw > 0 && pctRaw <= 1 && !('remainingPct' in io) ? pctRaw * 100 : pctRaw);
+          pct = clampPct(pctRaw);
         } else if (typeof pctRaw === 'string') {
           const parsed = Number.parseFloat(pctRaw);
           if (Number.isFinite(parsed)) pct = clampPct(parsed);

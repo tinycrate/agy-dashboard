@@ -1,4 +1,4 @@
-import type { ModelOverridePatch, ModelPricingSource, QuotaPool } from '@agy-dashboard/shared';
+import { type ModelOverridePatch, type ModelPricingSource, type QuotaPool, getModelInfo } from '@agy-dashboard/shared';
 import { RefreshCw, RotateCcw } from 'lucide-react';
 import { useState } from 'react';
 import { formatRelativeTime } from '../lib/format';
@@ -18,19 +18,31 @@ function sourceStyle(source: ModelPricingSource) {
   }
 }
 
+interface OverrideDraft {
+  quotaPool: QuotaPool;
+  contextLimit: string;
+  inputPer1M: string;
+  cacheReadPer1M: string;
+  outputPer1M: string;
+}
+
 export function ModelsPricingTab() {
   const { catalog, refreshing, refreshFromRemote, saveOverride, deleteOverride } = useModelCatalog();
   const [editingKey, setEditingKey] = useState<string | null>(null);
-  const [draft, setDraft] = useState<ModelOverridePatch>({});
-  const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [draft, setDraft] = useState<OverrideDraft | null>(null);
+  const [statusMsg, setStatusMsg] = useState<{ text: string; isError?: boolean } | null>(null);
 
   const handleRefresh = async () => {
     setStatusMsg(null);
-    const res = await refreshFromRemote();
-    if (res.error && res.updatedCount === 0) {
-      setStatusMsg(`Refresh failed: ${res.error}`);
-    } else {
-      setStatusMsg(`Synced ${res.updatedCount} catalog item(s).`);
+    try {
+      const res = await refreshFromRemote();
+      if (res.error && res.updatedCount === 0) {
+        setStatusMsg({ text: `Refresh failed: ${res.error}`, isError: true });
+      } else {
+        setStatusMsg({ text: `Synced ${res.updatedCount} catalog item(s).` });
+      }
+    } catch (err) {
+      setStatusMsg({ text: `Refresh failed: ${(err as Error).message}`, isError: true });
     }
   };
 
@@ -43,19 +55,55 @@ export function ModelsPricingTab() {
   }) => {
     setEditingKey(id);
     setDraft({
-      contextLimit: current.contextLimit,
-      inputPer1M: current.inputPer1M,
-      cacheReadPer1M: current.cacheReadPer1M,
-      outputPer1M: current.outputPer1M,
       quotaPool: current.quotaPool,
+      contextLimit: String(current.contextLimit),
+      inputPer1M: String(current.inputPer1M),
+      cacheReadPer1M: String(current.cacheReadPer1M),
+      outputPer1M: String(current.outputPer1M),
     });
   };
 
   const commitEdit = async () => {
-    if (!editingKey) return;
-    await saveOverride(editingKey, draft);
-    setEditingKey(null);
-    setStatusMsg(`Saved override for ${editingKey}${catalog?.serverWritable ? ' (persisted to server & browser)' : ' (saved in browser localStorage)'}.`);
+    if (!editingKey || !draft) return;
+    const contextLimit = Number.parseFloat(draft.contextLimit);
+    const inputPer1M = Number.parseFloat(draft.inputPer1M);
+    const cacheReadPer1M = Number.parseFloat(draft.cacheReadPer1M);
+    const outputPer1M = Number.parseFloat(draft.outputPer1M);
+    if (
+      !Number.isFinite(contextLimit) || contextLimit <= 0 ||
+      !Number.isFinite(inputPer1M) || inputPer1M < 0 ||
+      !Number.isFinite(cacheReadPer1M) || cacheReadPer1M < 0 ||
+      !Number.isFinite(outputPer1M) || outputPer1M < 0
+    ) {
+      setStatusMsg({ text: 'Invalid numeric value. Context limit must be > 0 and prices must be >= 0.', isError: true });
+      return;
+    }
+    const patch: ModelOverridePatch = {
+      quotaPool: draft.quotaPool,
+      contextLimit: Math.round(contextLimit),
+      inputPer1M,
+      cacheReadPer1M,
+      outputPer1M,
+    };
+    try {
+      await saveOverride(editingKey, patch);
+      setEditingKey(null);
+      setDraft(null);
+      setStatusMsg({
+        text: `Saved override for ${editingKey}${catalog?.serverWritable ? ' (persisted to server & browser)' : ' (saved in browser localStorage)'}.`,
+      });
+    } catch (err) {
+      setStatusMsg({ text: `Failed to save override: ${(err as Error).message}`, isError: true });
+    }
+  };
+
+  const handleDeleteOverride = async (id: string) => {
+    try {
+      await deleteOverride(id);
+      setStatusMsg({ text: `Reset override for ${id}.` });
+    } catch (err) {
+      setStatusMsg({ text: `Failed to reset override: ${(err as Error).message}`, isError: true });
+    }
   };
 
   if (!catalog) {
@@ -86,8 +134,15 @@ export function ModelsPricingTab() {
       </div>
 
       {statusMsg && (
-        <div className="px-3.5 py-2 rounded-lg text-[12px] border" style={{ background: 'var(--agy-elevated)', borderColor: 'var(--agy-border)', color: 'var(--agy-fg-2)' }}>
-          {statusMsg}
+        <div
+          className="px-3.5 py-2 rounded-lg text-[12px] border"
+          style={{
+            background: statusMsg.isError ? 'var(--agy-error-soft)' : 'var(--agy-elevated)',
+            borderColor: statusMsg.isError ? 'var(--agy-error)' : 'var(--agy-border)',
+            color: statusMsg.isError ? 'var(--agy-error)' : 'var(--agy-fg-2)',
+          }}
+        >
+          {statusMsg.text}
         </div>
       )}
 
@@ -111,9 +166,9 @@ export function ModelsPricingTab() {
             </thead>
             <tbody className="divide-y" style={{ borderColor: 'var(--agy-border)' }}>
               {catalog.observedModels.map((item) => {
-                const r = item.resolved;
+                const r = getModelInfo(item.id);
                 const sStyle = sourceStyle(r.source);
-                const isEditing = editingKey === item.id;
+                const isEditing = editingKey === item.id && draft !== null;
                 const hasOverride = Boolean(catalog.overrides[item.id.toLowerCase()]);
 
                 return (
@@ -129,8 +184,9 @@ export function ModelsPricingTab() {
                     <td className="py-2 px-2 uppercase text-[11px]" data-label="Pool">
                       {isEditing ? (
                         <select
-                          value={draft.quotaPool ?? r.quotaPool}
-                          onChange={(e) => setDraft((d) => ({ ...d, quotaPool: e.target.value === '3p' ? '3p' : 'gemini' }))}
+                          aria-label={`Quota pool for ${item.id}`}
+                          value={draft.quotaPool}
+                          onChange={(e) => setDraft((d) => (d ? { ...d, quotaPool: e.target.value === '3p' ? '3p' : 'gemini' } : d))}
                           className="px-1.5 py-0.5 rounded border text-[11px]"
                           style={{ background: 'var(--agy-bg)', borderColor: 'var(--agy-border)' }}
                         >
@@ -143,8 +199,8 @@ export function ModelsPricingTab() {
                       {isEditing ? (
                         <input
                           type="number"
-                          value={draft.contextLimit ?? r.contextLimit}
-                          onChange={(e) => setDraft((d) => ({ ...d, contextLimit: Number(e.target.value) || 0 }))}
+                          value={draft.contextLimit}
+                          onChange={(e) => setDraft((d) => (d ? { ...d, contextLimit: e.target.value } : d))}
                           className="w-24 px-1.5 py-0.5 rounded border text-right tabular-nums"
                           style={{ background: 'var(--agy-bg)', borderColor: 'var(--agy-border)' }}
                         />
@@ -155,8 +211,8 @@ export function ModelsPricingTab() {
                         <input
                           type="number"
                           step="0.01"
-                          value={draft.inputPer1M ?? r.inputPer1M}
-                          onChange={(e) => setDraft((d) => ({ ...d, inputPer1M: Number(e.target.value) || 0 }))}
+                          value={draft.inputPer1M}
+                          onChange={(e) => setDraft((d) => (d ? { ...d, inputPer1M: e.target.value } : d))}
                           className="w-16 px-1.5 py-0.5 rounded border text-right tabular-nums"
                           style={{ background: 'var(--agy-bg)', borderColor: 'var(--agy-border)' }}
                         />
@@ -167,8 +223,8 @@ export function ModelsPricingTab() {
                         <input
                           type="number"
                           step="0.005"
-                          value={draft.cacheReadPer1M ?? r.cacheReadPer1M}
-                          onChange={(e) => setDraft((d) => ({ ...d, cacheReadPer1M: Number(e.target.value) || 0 }))}
+                          value={draft.cacheReadPer1M}
+                          onChange={(e) => setDraft((d) => (d ? { ...d, cacheReadPer1M: e.target.value } : d))}
                           className="w-16 px-1.5 py-0.5 rounded border text-right tabular-nums"
                           style={{ background: 'var(--agy-bg)', borderColor: 'var(--agy-border)' }}
                         />
@@ -179,8 +235,8 @@ export function ModelsPricingTab() {
                         <input
                           type="number"
                           step="0.05"
-                          value={draft.outputPer1M ?? r.outputPer1M}
-                          onChange={(e) => setDraft((d) => ({ ...d, outputPer1M: Number(e.target.value) || 0 }))}
+                          value={draft.outputPer1M}
+                          onChange={(e) => setDraft((d) => (d ? { ...d, outputPer1M: e.target.value } : d))}
                           className="w-16 px-1.5 py-0.5 rounded border text-right tabular-nums"
                           style={{ background: 'var(--agy-bg)', borderColor: 'var(--agy-border)' }}
                         />
@@ -207,7 +263,10 @@ export function ModelsPricingTab() {
                           </button>
                           <button
                             type="button"
-                            onClick={() => setEditingKey(null)}
+                            onClick={() => {
+                              setEditingKey(null);
+                              setDraft(null);
+                            }}
                             className="px-2 py-0.5 rounded text-[11px] border cursor-pointer"
                             style={{ borderColor: 'var(--agy-border)' }}
                           >
@@ -227,7 +286,7 @@ export function ModelsPricingTab() {
                           {hasOverride && (
                             <button
                               type="button"
-                              onClick={() => deleteOverride(item.id)}
+                              onClick={() => handleDeleteOverride(item.id)}
                               className="p-1 rounded border cursor-pointer"
                               style={{ borderColor: 'var(--agy-border)', color: 'var(--agy-fg-muted)' }}
                               title="Reset override"

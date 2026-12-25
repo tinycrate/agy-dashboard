@@ -111,7 +111,9 @@ export class ModelCatalogManager {
 
   saveOverride(key: string, patch: ModelOverridePatch): { persisted: 'file' | 'memory' } {
     const norm = key.trim().toLowerCase();
-    if (!norm) throw new Error('Model key is required');
+    if (!norm || norm === '__proto__' || norm === 'constructor' || norm === 'prototype') {
+      throw new Error('Invalid model key');
+    }
     const clean: ModelOverridePatch = {
       updatedAt: new Date().toISOString().slice(0, 10),
     };

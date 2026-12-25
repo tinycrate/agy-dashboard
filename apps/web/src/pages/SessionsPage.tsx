@@ -146,6 +146,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
   const [stepTypeFilter, setStepTypeFilter] = useState('');
   const [errorsOnly, setErrorsOnly] = useState(() => searchParams.get('errorsOnly') === '1' || searchParams.get('errorsOnly') === 'true');
   const [stepSearch, setStepSearch] = useState('');
+  const [debouncedStepSearch, setDebouncedStepSearch] = useState('');
   const [stepOrder, setStepOrder] = useState<TimelineOrder>(readSavedOrder);
   const [stepOffset, setStepOffset] = useState<number | undefined>(undefined);
   const [compactMode, setCompactMode] = useState<boolean>(readSavedCompact);
@@ -156,6 +157,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
   });
   const [jumpFlash, setJumpFlash] = useState<{ stepIndex: number; seq: number } | null>(null);
   const [expandedStepFull, setExpandedStepFull] = useState<Record<number, string>>({});
+  const [actionError, setActionError] = useState<string | null>(null);
 
   const [tasks, setTasks] = useState<TaskLogSummary[] | null>(null);
   const [selectedTask, setSelectedTask] = useState<TaskLogContentResponse | null>(null);
@@ -166,10 +168,17 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
   const [errorsOpen, setErrorsOpen] = useState(false);
 
   const pendingScrollStepRef = useRef<number | null>(highlightedStep);
+  const lastAutoOffsetStepRef = useRef<number | null>(null);
+  const lastLiveTabFetchRef = useRef<{ key: string; stepCount: number; streamVersion: number } | null>(null);
   const rightPaneRef = useRef<HTMLDivElement>(null);
   const pinnedHeaderRef = useRef<HTMLDivElement>(null);
   const scrollTokenRef = useRef(0);
   const flashTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => setDebouncedStepSearch(stepSearch), 200);
+    return () => window.clearTimeout(timer);
+  }, [stepSearch]);
 
   const [stickyPadPx, setStickyPadPx] = useState(220);
 
@@ -260,34 +269,72 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
     };
   }, [selectedId, detailEndpoint, streamVersion]);
 
-  // Reset lazy tab caches on conversation change (preserving deep-link params if present)
+  // Reset lazy tab caches on conversation change AND apply deep-link searchParams even if selectedId is unchanged
   const prevSelectedRef = useRef<string | undefined>(selectedId);
+  const searchParamsStr = searchParams.toString();
+  const prevLinkKeyRef = useRef<string>(`${selectedId ?? ''}?${searchParamsStr}`);
   useEffect(() => {
-    if (prevSelectedRef.current === selectedId) return;
+    const convChanged = prevSelectedRef.current !== selectedId;
+    const linkKey = `${selectedId ?? ''}?${searchParamsStr}`;
+    const linkChanged = prevLinkKeyRef.current !== linkKey;
+
+    if (!convChanged && !linkChanged) return;
     prevSelectedRef.current = selectedId;
-    setStepsData(null);
-    setMinimap([]);
-    setExpandedStepFull({});
-    setExpandedCompactSteps(new Set());
-    setStepOffset(undefined);
-    setTasks(null);
-    setSelectedTask(null);
-    setMessages(null);
-    setArtifacts(null);
-    setSelectedMd(null);
-    setErrorsOpen(false);
+    prevLinkKeyRef.current = linkKey;
+
+    if (convChanged) {
+      setStepsData(null);
+      setMinimap([]);
+      setExpandedStepFull({});
+      setExpandedCompactSteps(new Set());
+      setStepOffset(undefined);
+      setTasks(null);
+      setSelectedTask(null);
+      setMessages(null);
+      setArtifacts(null);
+      setSelectedMd(null);
+      setErrorsOpen(false);
+      setActionError(null);
+      setStepSearch('');
+      setDebouncedStepSearch('');
+      lastAutoOffsetStepRef.current = null;
+      lastLiveTabFetchRef.current = null;
+    }
+
     const paramTab = searchParams.get('tab') as InspectorTab | null;
     if (paramTab && ['overview', 'timeline', 'tasks', 'messages', 'files', 'artifacts'].includes(paramTab)) {
       setTab(paramTab);
-    } else {
+    } else if (convChanged) {
       setTab('overview');
     }
     const pStep = searchParams.get('step');
     const stepNum = pStep !== null && /^\d+$/.test(pStep) ? Number.parseInt(pStep, 10) : null;
-    setHighlightedStep(stepNum);
-    pendingScrollStepRef.current = stepNum;
-    setErrorsOnly(searchParams.get('errorsOnly') === '1' || searchParams.get('errorsOnly') === 'true');
-  }, [selectedId, searchParams]);
+    if (convChanged || stepNum !== null) {
+      setHighlightedStep(stepNum);
+      pendingScrollStepRef.current = stepNum;
+      lastAutoOffsetStepRef.current = null;
+    }
+    const hasErrorsParam = searchParams.has('errorsOnly');
+    if (convChanged || hasErrorsParam) {
+      setErrorsOnly(searchParams.get('errorsOnly') === '1' || searchParams.get('errorsOnly') === 'true');
+    }
+  }, [selectedId, searchParamsStr, searchParams]);
+
+  // Live SSE trigger for active tab when session is RUNNING or stepCount changed
+  const [liveRefreshTick, setLiveRefreshTick] = useState(0);
+  useEffect(() => {
+    if (!selectedId || !detail || tab === 'overview' || tab === 'files') return;
+    const key = `${selectedId}:${tab}`;
+    const prev = lastLiveTabFetchRef.current;
+    if (!prev || prev.key !== key) {
+      lastLiveTabFetchRef.current = { key, stepCount: detail.stepCount, streamVersion };
+      return;
+    }
+    if (streamVersion !== prev.streamVersion && (detail.status === 'RUNNING' || detail.stepCount !== prev.stepCount)) {
+      lastLiveTabFetchRef.current = { key, stepCount: detail.stepCount, streamVersion };
+      setLiveRefreshTick((t) => t + 1);
+    }
+  }, [selectedId, detail?.status, detail?.stepCount, tab, streamVersion]);
 
   // Lazy load active tab (keeps previous steps visible while toggling sort/filters to eliminate flicker)
   useEffect(() => {
@@ -297,43 +344,68 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
       const params = new URLSearchParams({
         limit: String(STEP_PAGE_LIMIT),
         order: stepOrder,
-        includeMinimap: minimap.length === 0 ? 'true' : 'false',
+        includeMinimap: minimap.length === 0 || liveRefreshTick > 0 ? 'true' : 'false',
       });
       if (stepTypeFilter) params.set('type', stepTypeFilter);
       if (errorsOnly) params.set('errorsOnly', 'true');
-      if (stepSearch.trim()) params.set('search', stepSearch.trim());
+      if (debouncedStepSearch.trim()) params.set('search', debouncedStepSearch.trim());
       if (stepOffset !== undefined) params.set('offset', String(stepOffset));
 
       apiFetch<StepsResponse>(`/api/conversations/${selectedId}/steps?${params.toString()}`, ctrl.signal)
         .then((res) => {
           setStepsData(res);
+          const nextMinimap = res.minimap && res.minimap.length > 0 ? res.minimap : minimap;
           if (res.minimap && res.minimap.length > 0) setMinimap(res.minimap);
           if (pendingScrollStepRef.current !== null) {
             const target = pendingScrollStepRef.current;
-            pendingScrollStepRef.current = null;
-            window.requestAnimationFrame(() => {
+            const visible = res.steps.some((s) => s.stepIndex === target);
+            if (visible) {
+              pendingScrollStepRef.current = null;
+              lastAutoOffsetStepRef.current = null;
               window.requestAnimationFrame(() => {
-                void scrollAndFlashStep(target);
+                window.requestAnimationFrame(() => {
+                  void scrollAndFlashStep(target);
+                });
               });
-            });
+            } else if (nextMinimap.length > 0 && lastAutoOffsetStepRef.current !== target) {
+              const idxAsc = nextMinimap.findIndex((m) => m.stepIndex === target);
+              if (idxAsc >= 0) {
+                lastAutoOffsetStepRef.current = target;
+                const posInOrder = stepOrder === 'desc' ? nextMinimap.length - 1 - idxAsc : idxAsc;
+                const targetOffset = Math.floor(posInOrder / STEP_PAGE_LIMIT) * STEP_PAGE_LIMIT;
+                if (stepTypeFilter) setStepTypeFilter('');
+                if (stepSearch) {
+                  setStepSearch('');
+                  setDebouncedStepSearch('');
+                }
+                if (errorsOnly) setErrorsOnly(false);
+                if (targetOffset !== stepOffset) {
+                  setStepOffset(targetOffset);
+                  return;
+                }
+              }
+              pendingScrollStepRef.current = null;
+            } else {
+              pendingScrollStepRef.current = null;
+            }
           }
         })
         .catch(() => {});
-    } else if (tab === 'tasks' && !tasks) {
+    } else if (tab === 'tasks' && (!tasks || liveRefreshTick > 0)) {
       apiFetch<{ tasks: TaskLogSummary[] }>(`/api/conversations/${selectedId}/tasks`, ctrl.signal)
         .then((res) => setTasks(res.tasks))
-        .catch(() => setTasks([]));
-    } else if (tab === 'messages' && !messages) {
+        .catch(() => setTasks((prev) => prev ?? []));
+    } else if (tab === 'messages' && (!messages || liveRefreshTick > 0)) {
       apiFetch<{ messages: AgentMessageItem[] }>(`/api/conversations/${selectedId}/messages`, ctrl.signal)
         .then((res) => setMessages(res.messages))
-        .catch(() => setMessages([]));
-    } else if (tab === 'artifacts' && !artifacts) {
+        .catch(() => setMessages((prev) => prev ?? []));
+    } else if (tab === 'artifacts' && (!artifacts || liveRefreshTick > 0)) {
       apiFetch<{ artifacts: BrainArtifact[] }>(`/api/conversations/${selectedId}/artifacts`, ctrl.signal)
         .then((res) => setArtifacts(res.artifacts))
-        .catch(() => setArtifacts([]));
+        .catch(() => setArtifacts((prev) => prev ?? []));
     }
     return () => ctrl.abort();
-  }, [selectedId, tab, stepTypeFilter, errorsOnly, stepSearch, stepOrder, stepOffset, tasks, messages, artifacts, minimap.length]);
+  }, [selectedId, tab, stepTypeFilter, errorsOnly, debouncedStepSearch, stepOrder, stepOffset, tasks === null, messages === null, artifacts === null, liveRefreshTick]);
 
   const byId = useMemo(() => {
     const m = new Map<string, ConversationSummary>();
@@ -444,27 +516,42 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
 
   const openTaskLog = async (name: string) => {
     if (!selectedId) return;
-    const res = await apiFetch<TaskLogContentResponse>(
-      `/api/conversations/${selectedId}/tasks/${encodeURIComponent(name)}?tailBytes=65536`,
-    );
-    setSelectedTask(res);
+    setActionError(null);
+    try {
+      const res = await apiFetch<TaskLogContentResponse>(
+        `/api/conversations/${selectedId}/tasks/${encodeURIComponent(name)}?tailBytes=65536`,
+      );
+      setSelectedTask(res);
+    } catch (err) {
+      setActionError(`Failed to load task log ${name}: ${(err as Error).message}`);
+    }
   };
 
   const openArtifactMd = async (art: BrainArtifact) => {
     if (!selectedId) return;
-    const res = await apiFetch<{ content: string }>(
-      `/api/conversations/${selectedId}/artifacts/content?path=${encodeURIComponent(art.relPath)}`,
-    );
-    setSelectedMd({ name: art.name, content: res.content });
+    setActionError(null);
+    try {
+      const res = await apiFetch<{ content: string }>(
+        `/api/conversations/${selectedId}/artifacts/content?path=${encodeURIComponent(art.relPath)}`,
+      );
+      setSelectedMd({ name: art.name, content: res.content });
+    } catch (err) {
+      setActionError(`Failed to load artifact ${art.name}: ${(err as Error).message}`);
+    }
   };
 
   const loadFullStep = async (stepIndex: number) => {
     if (!selectedId) return;
-    const res = await apiFetch<StepsResponse>(
-      `/api/conversations/${selectedId}/steps?stepIndex=${stepIndex}&full=true`,
-    );
-    if (res.steps[0]) {
-      setExpandedStepFull((prev) => ({ ...prev, [stepIndex]: res.steps[0]!.content }));
+    setActionError(null);
+    try {
+      const res = await apiFetch<StepsResponse>(
+        `/api/conversations/${selectedId}/steps?stepIndex=${stepIndex}&full=true`,
+      );
+      if (res.steps[0]) {
+        setExpandedStepFull((prev) => ({ ...prev, [stepIndex]: res.steps[0]!.content }));
+      }
+    } catch (err) {
+      setActionError(`Failed to load full content for step #${stepIndex}: ${(err as Error).message}`);
     }
   };
 
@@ -498,6 +585,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
           />
           <div className="flex items-center gap-1.5">
             <select
+              aria-label="Filter sessions by project"
               value={projectFilter}
               onChange={(e) => setProjectFilter(e.target.value)}
               className="flex-1 min-w-0 px-2 py-1 rounded-md text-[12px] border"
@@ -509,6 +597,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
               ))}
             </select>
             <select
+              aria-label="Filter sessions by status"
               value={statusFilter}
               onChange={(e) => setStatusFilter(e.target.value as 'all' | 'RUNNING' | 'SWARM')}
               className="px-2 py-1 rounded-md text-[12px] border"
@@ -831,6 +920,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                             type="button"
                             onClick={() => {
                               setStepTypeFilter(t);
+                              setErrorsOnly(false);
                               setStepOffset(undefined);
                             }}
                             className="px-2 py-1 rounded-md text-[11px] border cursor-pointer"
@@ -929,6 +1019,22 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
               </div>
             </div>
 
+            {actionError && (
+              <div
+                className="flex items-center justify-between gap-2 px-3.5 py-2 rounded-lg border text-[12px]"
+                style={{ background: 'var(--agy-error-soft)', borderColor: 'var(--agy-error)', color: 'var(--agy-error)' }}
+              >
+                <span className="min-w-0 break-words">{actionError}</span>
+                <button
+                  type="button"
+                  onClick={() => setActionError(null)}
+                  className="text-[11px] underline shrink-0 cursor-pointer"
+                >
+                  Dismiss
+                </button>
+              </div>
+            )}
+
             {/* Tab: Overview */}
             {tab === 'overview' && (
               <div className="space-y-4">
@@ -940,6 +1046,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                     </span>
                   </div>
                   <ContextTrajectoryChart
+                    key={detail.id}
                     curve={detail.contextCurve}
                     softCompactionLimit={detail.contextMetrics.softCompactionLimit}
                     cacheHitByModel={detail.cacheHitByModel}
@@ -1172,7 +1279,11 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                           {(isModelSwitch || isHandoff) && (
                             <div className="my-1 px-3 py-1 text-[10.5px] font-medium flex items-center gap-2" style={{ color: '#22d3ee' }}>
                               <span className="flex-1 border-t border-dashed" style={{ borderColor: 'rgba(34, 211, 238, 0.4)' }} />
-                              <span>{isHandoff ? 'Plan/Execute handoff' : `Model switch (${prevStep?.model} → ${s.model})`}</span>
+                              <span>
+                                {isHandoff
+                                  ? 'Plan/Execute handoff'
+                                  : `Model switch (${stepOrder === 'desc' ? `${s.model} → ${prevStep?.model}` : `${prevStep?.model} → ${s.model}`})`}
+                              </span>
                               <span className="flex-1 border-t border-dashed" style={{ borderColor: 'rgba(34, 211, 238, 0.4)' }} />
                             </div>
                           )}

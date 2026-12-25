@@ -235,6 +235,10 @@ dialog.lightbox-dialog {
     border: none;
   }
 
+  .responsive-table td:not([data-label]) {
+    display: block;
+  }
+
   .responsive-table td[data-label]::before {
     content: attr(data-label);
     color: var(--agy-fg-muted);
@@ -322,7 +326,7 @@ dialog.lightbox-dialog {
 
 .inspector-sticky-wrap {
   position: sticky;
-  top: 49px;
+  top: 53px;
   z-index: 15;
   container-type: scroll-state;
   container-name: inspector-sticky;

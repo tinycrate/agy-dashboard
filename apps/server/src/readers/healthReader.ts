@@ -24,8 +24,14 @@ function parseGlogTimestamp(mmddTime: string): string {
   // e.g. "1224 09:55:41.524495"
   const m = /^(\d{2})(\d{2})\s+(\d{2}:\d{2}:\d{2}\.\d+)/.exec(mmddTime);
   if (!m) return new Date().toISOString();
-  const year = new Date().getUTCFullYear();
-  return `${year}-${m[1]}-${m[2]}T${m[3]!.slice(0, 12)}Z`;
+  const nowMs = Date.now();
+  const year = new Date(nowMs).getUTCFullYear();
+  let iso = `${year}-${m[1]}-${m[2]}T${m[3]!.slice(0, 12)}Z`;
+  const parsedMs = Date.parse(iso);
+  if (Number.isFinite(parsedMs) && parsedMs > nowMs + 24 * 60 * 60 * 1000) {
+    iso = `${year - 1}-${m[1]}-${m[2]}T${m[3]!.slice(0, 12)}Z`;
+  }
+  return iso;
 }
 
 function readHeadBytes(filePath: string, maxBytes = 1024): string {
@@ -591,9 +597,15 @@ export class HealthReader {
       try {
         const st = fstatSync(fd);
         const start = Math.max(0, st.size - tailBytes);
-        const buf = Buffer.allocUnsafe(st.size - start);
-        const n = readSync(fd, buf, 0, buf.length, start);
-        return buf.subarray(0, n).toString('utf-8');
+        const length = st.size - start;
+        const buf = Buffer.allocUnsafe(length);
+        let readTotal = 0;
+        while (readTotal < length) {
+          const n = readSync(fd, buf, readTotal, length - readTotal, start + readTotal);
+          if (n <= 0) break;
+          readTotal += n;
+        }
+        return buf.subarray(0, readTotal).toString('utf-8');
       } finally {
         closeSync(fd);
       }

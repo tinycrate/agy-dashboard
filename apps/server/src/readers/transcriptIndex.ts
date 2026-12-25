@@ -25,6 +25,7 @@ const FILE_TOUCH_TOOLS = new Set([
 const MAX_CURVE_POINTS = 600;
 const MAX_TOUCHED_FILES = 200;
 const MAX_ERRORS = 100;
+const MAX_QUOTA_HITS = 200;
 
 export interface TurnLedgerEntry {
   stepIndex: number;
@@ -295,6 +296,17 @@ export class TranscriptIndexer {
     return this.statsMap;
   }
 
+  prune(activeIds: Set<string>): void {
+    for (const id of this.statsMap.keys()) {
+      if (!activeIds.has(id)) {
+        this.statsMap.delete(id);
+        this.tailer.delete(
+          join(this.appDataDir, 'brain', id, '.system_generated', 'logs', 'transcript.jsonl'),
+        );
+      }
+    }
+  }
+
   private applyStep(stats: TranscriptStats, step: RawStep): void {
     const idx = typeof step.step_index === 'number' ? step.step_index : stats.stepCount;
     stats.stepCount = Math.max(stats.stepCount, idx + 1);
@@ -364,6 +376,9 @@ export class TranscriptIndexer {
           snippet: errText.replace(/\s+/g, ' ').slice(0, 180),
           source: 'transcript',
         });
+        if (stats.quotaHits.length > MAX_QUOTA_HITS) {
+          stats.quotaHits.splice(0, stats.quotaHits.length - MAX_QUOTA_HITS);
+        }
       }
     } else if (type === 'PLANNER_RESPONSE' || type === 'USER_INPUT') {
       stats.lastErrorText = null;
@@ -474,7 +489,12 @@ export class TranscriptIndexer {
             stats.latestActivity = null;
           }
           if (name === 'manage_task' && unwrapArgString(tc.args?.Action) === 'kill') {
-            stats.pendingBgTasks.clear();
+            const targetTaskId = unwrapArgString(tc.args?.TaskId);
+            if (targetTaskId) {
+              stats.pendingBgTasks.delete(targetTaskId);
+            } else {
+              stats.pendingBgTasks.clear();
+            }
           }
         }
       }

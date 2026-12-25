@@ -10,6 +10,7 @@ interface FileCursor {
   headAnchor: Buffer;
   tailAnchor: Buffer;
   remainder: Buffer;
+  emittedTrailingLine: string | null;
 }
 
 export interface TailDeltaResult {
@@ -166,6 +167,9 @@ export class IncrementalFileTailer {
       }
 
       const { lines, remainder, completeBytes } = splitCompleteLines(slice);
+      if (prev.emittedTrailingLine !== null && lines.length > 0 && lines[0] === prev.emittedTrailingLine) {
+        lines.shift();
+      }
       const completeSlice = slice.subarray(0, completeBytes);
       const cursor: FileCursor = {
         ino: fs.ino,
@@ -175,6 +179,7 @@ export class IncrementalFileTailer {
         headAnchor: nextHeadAnchor(prev.headAnchor, completeSlice),
         tailAnchor: completeBytes > 0 ? nextTailAnchor(prev.tailAnchor, completeSlice) : prev.tailAnchor,
         remainder,
+        emittedTrailingLine: completeBytes > 0 ? null : prev.emittedTrailingLine,
       };
       return { cursor, lines };
     } catch {
@@ -223,6 +228,16 @@ export class IncrementalFileTailer {
       const { lines, remainder, completeBytes } = splitCompleteLines(usable);
       const completeSlice = usable.subarray(0, completeBytes);
       const headRaw = readExact(fd, Math.min(ANCHOR_BYTES, fs.size), 0) ?? Buffer.alloc(0);
+      const finalLines = [...lines];
+      let emittedTrailingLine: string | null = null;
+      if (includeTrailing && remainder.length > 0) {
+        const tailStr = remainder.toString('utf-8').trim();
+        if (tailStr) {
+          finalLines.push(tailStr);
+          emittedTrailingLine = tailStr;
+        }
+      }
+
       const cursor: FileCursor = {
         ino: fs.ino,
         size: fs.size,
@@ -231,14 +246,9 @@ export class IncrementalFileTailer {
         headAnchor: headRaw,
         tailAnchor: completeBytes > 0 ? nextTailAnchor(Buffer.alloc(0), completeSlice) : Buffer.alloc(0),
         remainder,
+        emittedTrailingLine,
       };
       this.setCursor(filePath, cursor);
-
-      const finalLines = [...lines];
-      if (includeTrailing && remainder.length > 0) {
-        const tailStr = remainder.toString('utf-8').trim();
-        if (tailStr) finalLines.push(tailStr);
-      }
 
       return { mode: 'reset', lines: finalLines, size: fs.size, ino: fs.ino, mtimeMs: fs.mtimeMs };
     } catch {

@@ -446,6 +446,7 @@ export function computeQuotaAttribution(
   },
 ): QuotaAttributionResponse {
   const nowMs = opts.nowMs ?? Date.now();
+  const effectiveEndMs = Math.min(nowMs, opts.resetAtMs);
   const windowHours = Math.max(1, Math.min(720, opts.windowHours));
   const windowStartMs = opts.resetAtMs - windowHours * 3600_000 - 60_000;
   const remainingPct = Math.max(0, Math.min(100, opts.remainingPct));
@@ -464,7 +465,7 @@ export function computeQuotaAttribution(
     const rootConv = convById.get(conv.rootConversationId) ?? conv;
 
     for (const entry of stats.turnLedger) {
-      if (entry.tsMs < windowStartMs || entry.tsMs > nowMs) continue;
+      if (entry.tsMs < windowStartMs || entry.tsMs > effectiveEndMs) continue;
       const mInfo = getModelInfo(entry.model);
       if (mInfo.quotaPool !== opts.pool) continue;
       const usd = estimateTokenCostUsd(entry.model, entry.inputTokens, entry.cacheReadTokens, entry.outputTokens);
@@ -604,6 +605,56 @@ export function computeUsageAnalytics(
     return c;
   };
 
+  const getOrCreateBucket = (bk: number): UsageTimelineBucket => {
+    let b = buckets.get(bk);
+    if (!b) {
+      b = {
+        bucketKey: new Date(bk).toISOString(),
+        label: formatBucketLabel(bk, hourly, tzOffsetMin),
+        tsMs: bk,
+        totalNonCachedAndOutput: 0,
+        totalOutput: 0,
+        totalTokens: 0,
+        totalUsd: 0,
+        turns: 0,
+        byFamily: {},
+        byFamilyUsd: {},
+        quotaHits: 0,
+      };
+      buckets.set(bk, b);
+    }
+    return b;
+  };
+
+  const getOrCreateTreeUsage = (rootConv: ConversationSummary): TopSessionUsage => {
+    let tu = treeUsage.get(rootConv.id);
+    if (!tu) {
+      tu = {
+        conversationId: rootConv.id,
+        title: rootConv.title || rootConv.preview || rootConv.id.slice(0, 8),
+        projectName: rootConv.projectName || 'Unassigned',
+        relation: rootConv.relation,
+        latestModel: rootConv.latestModel,
+        hasSwarm: rootConv.hasSwarm,
+        childCount: rootConv.childIds.length + rootConv.sideQuestionIds.length,
+        turns: 0,
+        inputTokens: 0,
+        cacheReadTokens: 0,
+        outputTokens: 0,
+        nonCachedAndOutput: 0,
+        totalTokens: 0,
+        cacheHitPct: 0,
+        estimatedUsd: 0,
+        estimatedUsdGemini: 0,
+        estimatedUsd3p: 0,
+        compactions: 0,
+        quotaHits: 0,
+      };
+      treeUsage.set(rootConv.id, tu);
+    }
+    return tu;
+  };
+
   for (const conv of conversations) {
     const stats = transcripts.get(conv.id);
     if (!stats) continue;
@@ -625,16 +676,13 @@ export function computeUsageAnalytics(
       if (entry.isQuotaError) {
         quotaHits += 1;
         const bk = bucketStartMs(entry.tsMs, hourly, tzOffsetMin);
-        const existingB = buckets.get(bk);
-        if (existingB) existingB.quotaHits += 1;
-        const tu = treeUsage.get(rootConv.id);
-        if (tu) tu.quotaHits += 1;
+        getOrCreateBucket(bk).quotaHits += 1;
+        getOrCreateTreeUsage(rootConv).quotaHits += 1;
       }
 
       if (entry.isCheckpoint) {
         compactions += 1;
-        const tu = treeUsage.get(rootConv.id);
-        if (tu) tu.compactions += 1;
+        getOrCreateTreeUsage(rootConv).compactions += 1;
       }
 
       if (!entry.isCheckpoint && (entry.inputTokens > 0 || entry.cacheReadTokens > 0 || entry.outputTokens > 0)) {
@@ -698,13 +746,15 @@ export function computeUsageAnalytics(
       if (mInfo.quotaPool === '3p') mAgg.estimatedUsd3p += usd;
       else mAgg.estimatedUsdGemini += usd;
 
-      // By Project
-      const pKey = conv.projectId || 'unassigned';
+      // By Project (inherit from root conversation when subagent/worker lacks projectId)
+      const projConv = conv.projectId ? conv : rootConv;
+      const projLabel = projConv.projectName || 'Unassigned';
+      const pKey = projConv.projectId || `name:${projLabel.toLowerCase()}`;
       let pAgg = byProject.get(pKey);
       if (!pAgg) {
         pAgg = {
           key: pKey,
-          label: conv.projectName || 'Unassigned',
+          label: projLabel,
           color: getProjectColor(pKey),
           turns: 0,
           inputTokens: 0,
@@ -773,23 +823,7 @@ export function computeUsageAnalytics(
 
       // Timeline bucket (local timezone)
       const bk = bucketStartMs(entry.tsMs, hourly, tzOffsetMin);
-      let b = buckets.get(bk);
-      if (!b) {
-        b = {
-          bucketKey: new Date(bk).toISOString(),
-          label: formatBucketLabel(bk, hourly, tzOffsetMin),
-          tsMs: bk,
-          totalNonCachedAndOutput: 0,
-          totalOutput: 0,
-          totalTokens: 0,
-          totalUsd: 0,
-          turns: 0,
-          byFamily: {},
-          byFamilyUsd: {},
-          quotaHits: 0,
-        };
-        buckets.set(bk, b);
-      }
+      const b = getOrCreateBucket(bk);
       if (!entry.isCheckpoint) b.turns += 1;
       b.totalNonCachedAndOutput += nco;
       b.totalOutput += entry.outputTokens;
@@ -799,31 +833,7 @@ export function computeUsageAnalytics(
       b.byFamilyUsd[mInfo.familyKey] = (b.byFamilyUsd[mInfo.familyKey] ?? 0) + usd;
 
       // Tree rollup
-      let tu = treeUsage.get(rootConv.id);
-      if (!tu) {
-        tu = {
-          conversationId: rootConv.id,
-          title: rootConv.title || rootConv.preview || rootConv.id.slice(0, 8),
-          projectName: rootConv.projectName || 'Unassigned',
-          relation: rootConv.relation,
-          latestModel: rootConv.latestModel,
-          hasSwarm: rootConv.hasSwarm,
-          childCount: rootConv.childIds.length + rootConv.sideQuestionIds.length,
-          turns: 0,
-          inputTokens: 0,
-          cacheReadTokens: 0,
-          outputTokens: 0,
-          nonCachedAndOutput: 0,
-          totalTokens: 0,
-          cacheHitPct: 0,
-          estimatedUsd: 0,
-          estimatedUsdGemini: 0,
-          estimatedUsd3p: 0,
-          compactions: 0,
-          quotaHits: 0,
-        };
-        treeUsage.set(rootConv.id, tu);
-      }
+      const tu = getOrCreateTreeUsage(rootConv);
       if (!entry.isCheckpoint) {
         tu.turns += 1;
         const th = treeHitTotals.get(rootConv.id) ?? { inp: 0, cr: 0 };

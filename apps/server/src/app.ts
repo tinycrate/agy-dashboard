@@ -17,6 +17,17 @@ import { DashboardState } from './poller.js';
 
 const execFileAsync = promisify(execFile);
 const STATIC_ASSET_EXT_RE = /\.(?:js|mjs|css|map|png|jpe?g|webp|gif|svg|ico|woff2?|json)$/i;
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function parseOptionalInt(raw?: string): number | undefined {
+  if (raw === undefined || raw.trim() === '') return undefined;
+  const n = Number.parseInt(raw, 10);
+  return Number.isFinite(n) ? n : undefined;
+}
+
+function hasValidActionHeader(headers: Record<string, string | string[] | undefined>): boolean {
+  return headers['x-agy-action'] === '1';
+}
 
 /**
  * Bug #18 fix: Do NOT emit <base href="..."> (which breaks nested SVG fragment url(#...)
@@ -30,7 +41,8 @@ export function injectBasePathIntoHtml(html: string, basePath: string): string {
   let out = html
     .replace(/(src|href)=(["'])\.\/assets\//gi, `$1=$2${assetPrefix}`)
     .replace(/(src|href)=(["'])\/assets\//gi, `$1=$2${assetPrefix}`);
-  const script = `<script>window.__AGY_BASE_PATH__=${JSON.stringify(basePath)};</script>`;
+  const safeBasePathJson = JSON.stringify(basePath).replace(/</g, '\\u003c');
+  const script = `<script>window.__AGY_BASE_PATH__=${safeBasePathJson};</script>`;
   if (/<head[^>]*>/i.test(out)) {
     out = out.replace(/<head[^>]*>/i, (m) => `${m}${script}`);
   } else if (out.includes('</head>')) {
@@ -50,6 +62,11 @@ export async function buildApp(config: AppConfig, opts?: { startPoller?: boolean
   const app = Fastify({ logger: false });
   const state = new DashboardState(config);
   const bp = config.basePath;
+  const sseTeardowns = new Set<() => void>();
+
+  app.addHook('onSend', async (_req, reply) => {
+    reply.header('X-Content-Type-Options', 'nosniff');
+  });
 
   // Initial synchronous scan so first HTTP request has live data
   state.refresh();
@@ -71,11 +88,13 @@ export async function buildApp(config: AppConfig, opts?: { startPoller?: boolean
 
   // SSE Live Stream
   app.get(p('/api/stream'), async (req, reply) => {
+    reply.hijack();
     reply.raw.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
       'Cache-Control': 'no-cache, no-transform',
       Connection: 'keep-alive',
       'X-Accel-Buffering': 'no',
+      'X-Content-Type-Options': 'nosniff',
     });
 
     const sendEvent = (ev: SSEEvent) => {
@@ -95,12 +114,20 @@ export async function buildApp(config: AppConfig, opts?: { startPoller?: boolean
     }, 20_000);
     heartbeat.unref?.();
 
-    req.raw.on('close', () => {
+    let tornDown = false;
+    const teardown = () => {
+      if (tornDown) return;
+      tornDown = true;
+      sseTeardowns.delete(teardown);
       clearInterval(heartbeat);
       unsubscribe();
-    });
+      if (!reply.raw.writableEnded) {
+        reply.raw.end();
+      }
+    };
+    sseTeardowns.add(teardown);
 
-    return reply;
+    req.raw.on('close', teardown);
   });
 
   // Pulse (FR #1: page-wide range filter)
@@ -147,16 +174,22 @@ export async function buildApp(config: AppConfig, opts?: { startPoller?: boolean
     };
   }>(p('/api/conversations/:id/steps'), async (req, reply) => {
     const q = req.query;
+    const stepIndex = parseOptionalInt(q.stepIndex);
+    if (q.full === 'true' && stepIndex !== undefined) {
+      const fullRes = await state.inspector.getFullStep(req.params.id, stepIndex);
+      if (!fullRes) return reply.code(400).send({ error: 'Invalid conversation ID' });
+      return fullRes;
+    }
     const res = state.inspector.getSteps(req.params.id, {
-      offset: q.offset !== undefined ? Number.parseInt(q.offset, 10) : undefined,
-      limit: q.limit !== undefined ? Number.parseInt(q.limit, 10) : undefined,
+      offset: parseOptionalInt(q.offset),
+      limit: parseOptionalInt(q.limit),
       type: q.type,
       search: q.search,
       errorsOnly: q.errorsOnly === 'true' || q.errorsOnly === '1',
       order: q.order === 'desc' ? 'desc' : 'asc',
       includeMinimap: q.includeMinimap === 'true' || q.includeMinimap === '1',
-      stepIndex: q.stepIndex !== undefined ? Number.parseInt(q.stepIndex, 10) : undefined,
-      full: q.full === 'true',
+      stepIndex,
+      full: false,
     });
     if (!res) return reply.code(400).send({ error: 'Invalid conversation ID' });
     return res;
@@ -178,7 +211,7 @@ export async function buildApp(config: AppConfig, opts?: { startPoller?: boolean
     Params: { id: string; name: string };
     Querystring: { tailBytes?: string };
   }>(p('/api/conversations/:id/tasks/:name'), async (req, reply) => {
-    const tailBytes = req.query.tailBytes ? Number.parseInt(req.query.tailBytes, 10) : 65_536;
+    const tailBytes = parseOptionalInt(req.query.tailBytes) ?? 65_536;
     const res = state.inspector.readTaskLog(req.params.id, req.params.name, tailBytes);
     if (!res) return reply.code(404).send({ error: 'Task log not found' });
     return res;
@@ -206,10 +239,10 @@ export async function buildApp(config: AppConfig, opts?: { startPoller?: boolean
     return { conversationId: req.params.id, path: rel, content: res.content };
   });
 
-  // Safe Brain Media endpoint
+  // Safe Brain Media endpoint (images only)
   app.get<{ Querystring: { path?: string } }>(p('/api/media'), async (req, reply) => {
     const target = req.query.path ?? '';
-    const safe = state.inspector.resolveSafeBrainFile(target);
+    const safe = state.inspector.resolveSafeBrainImage(target);
     if (!safe) return reply.code(404).send({ error: 'Media not found or forbidden' });
     reply.header('Content-Type', safe.contentType);
     reply.header('Cache-Control', 'private, max-age=300');
@@ -237,8 +270,8 @@ export async function buildApp(config: AppConfig, opts?: { startPoller?: boolean
       channel: q.channel,
       agent: q.agent,
       q: q.q,
-      limit: q.limit ? Number.parseInt(q.limit, 10) : undefined,
-      beforeSeq: q.beforeSeq ? Number.parseInt(q.beforeSeq, 10) : undefined,
+      limit: parseOptionalInt(q.limit),
+      beforeSeq: parseOptionalInt(q.beforeSeq),
     });
     if (!res) return reply.code(404).send({ error: 'Swarm not found' });
     return res;
@@ -274,23 +307,36 @@ export async function buildApp(config: AppConfig, opts?: { startPoller?: boolean
   // FR #11: Unified Models Catalog & Pricing
   app.get(p('/api/models'), async () => state.getModelsCatalog());
 
-  app.post(p('/api/models/refresh'), async () => {
+  app.post(p('/api/models/refresh'), async (req, reply) => {
+    if (!hasValidActionHeader(req.headers)) {
+      return reply.code(403).send({ error: 'Missing required X-Agy-Action header' });
+    }
     const res = await state.modelCatalog.refreshFromRemote();
     state.notifyStateChange();
     return { ...res, catalog: state.getModelsCatalog() };
   });
 
   app.put<{ Body: { key?: string; patch?: ModelOverridePatch } }>(p('/api/models/overrides'), async (req, reply) => {
+    if (!hasValidActionHeader(req.headers)) {
+      return reply.code(403).send({ error: 'Missing required X-Agy-Action header' });
+    }
     const body = req.body ?? {};
     if (!body.key || typeof body.key !== 'string' || !body.patch || typeof body.patch !== 'object') {
       return reply.code(400).send({ error: 'key and patch are required' });
     }
-    const res = state.modelCatalog.saveOverride(body.key, body.patch);
+    const trimmedKey = body.key.trim();
+    if (!trimmedKey || FORBIDDEN_KEYS.has(trimmedKey.toLowerCase())) {
+      return reply.code(400).send({ error: 'Invalid model key' });
+    }
+    const res = state.modelCatalog.saveOverride(trimmedKey, body.patch);
     state.notifyStateChange();
     return { ...res, catalog: state.getModelsCatalog() };
   });
 
-  app.delete<{ Params: { key: string } }>(p('/api/models/overrides/:key'), async (req) => {
+  app.delete<{ Params: { key: string } }>(p('/api/models/overrides/:key'), async (req, reply) => {
+    if (!hasValidActionHeader(req.headers)) {
+      return reply.code(403).send({ error: 'Missing required X-Agy-Action header' });
+    }
     const res = state.modelCatalog.deleteOverride(req.params.key);
     state.notifyStateChange();
     return { ...res, catalog: state.getModelsCatalog() };
@@ -326,7 +372,10 @@ export async function buildApp(config: AppConfig, opts?: { startPoller?: boolean
     };
   });
 
-  app.post(p('/api/usage-snapshot/sync'), async (_req, reply) => {
+  app.post(p('/api/usage-snapshot/sync'), async (req, reply) => {
+    if (!hasValidActionHeader(req.headers)) {
+      return reply.code(403).send({ error: 'Missing required X-Agy-Action header' });
+    }
     if (!config.enableAgyUsageCli) {
       return reply.code(403).send({
         error: 'Opt-in CLI sync is disabled. Set ENABLE_AGY_USAGE_CLI=true in host mode to enable.',
@@ -366,16 +415,24 @@ export async function buildApp(config: AppConfig, opts?: { startPoller?: boolean
       prefix: bp ? `${bp}/` : '/',
       index: false,
       wildcard: false,
+      globIgnore: ['index.html'],
+      setHeaders: (res, filePath) => {
+        if (filePath.includes('/assets/') || filePath.includes('\\assets\\')) {
+          res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+        }
+      },
     });
 
-    app.get(bp || '/', async (_req, reply) => {
+    const sendIndex = (_req: unknown, reply: { header: (k: string, v: string) => unknown; type: (t: string) => { send: (v: string) => unknown } }) => {
+      reply.header('Cache-Control', 'no-cache');
       return reply.type('text/html; charset=utf-8').send(injectedHtml);
-    });
+    };
+
+    app.get(bp || '/', sendIndex);
     if (bp) {
-      app.get(`${bp}/`, async (_req, reply) => {
-        return reply.type('text/html; charset=utf-8').send(injectedHtml);
-      });
+      app.get(`${bp}/`, sendIndex);
     }
+    app.get(`${bp}/index.html`, sendIndex);
 
     app.setNotFoundHandler(async (req, reply) => {
       const urlPath = req.url.split('?')[0] ?? '';
@@ -386,7 +443,13 @@ export async function buildApp(config: AppConfig, opts?: { startPoller?: boolean
       if (urlPath.includes('/assets/') || STATIC_ASSET_EXT_RE.test(urlPath)) {
         return reply.code(404).send({ error: 'Static asset not found' });
       }
-      return reply.type('text/html; charset=utf-8').send(injectedHtml);
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        return reply.code(404).send({ error: 'Not found' });
+      }
+      if (bp && urlPath !== bp && !urlPath.startsWith(`${bp}/`)) {
+        return reply.code(404).send({ error: 'Not found' });
+      }
+      return sendIndex(req, reply);
     });
   } else {
     app.get(bp || '/', async () => ({
@@ -397,6 +460,9 @@ export async function buildApp(config: AppConfig, opts?: { startPoller?: boolean
   }
 
   app.addHook('onClose', async () => {
+    for (const teardown of [...sseTeardowns]) {
+      teardown();
+    }
     state.stop();
   });
 

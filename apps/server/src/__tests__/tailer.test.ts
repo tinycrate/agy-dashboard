@@ -75,4 +75,36 @@ describe('IncrementalFileTailer', () => {
     expect(rRot.mode).toBe('reset');
     expect(rRot.lines).toEqual(['rotated-a', 'rotated-b']);
   });
+
+  it('does not double-emit a complete trailing line when newline and next line are appended', () => {
+    const dir = makeTmp();
+    const file = join(dir, 'trailing-complete.jsonl');
+    writeFileSync(file, '{"seq":1}');
+
+    const t = new IncrementalFileTailer();
+    const r1 = t.readDelta(file, { includeTrailing: true });
+    expect(r1.mode).toBe('reset');
+    expect(r1.lines).toEqual(['{"seq":1}']);
+
+    appendFileSync(file, '\n{"seq":2}\n');
+    const r2 = t.readDelta(file, { includeTrailing: true });
+    expect(r2.mode).toBe('append');
+    expect(r2.lines).toEqual(['{"seq":2}']);
+  });
+
+  it('emits a partial line once completed before newline even when includeTrailing is enabled', () => {
+    const dir = makeTmp();
+    const file = join(dir, 'trailing-partial.jsonl');
+    writeFileSync(file, '{"seq":1');
+
+    const t = new IncrementalFileTailer();
+    const r1 = t.readDelta(file, { includeTrailing: false });
+    expect(r1.mode).toBe('reset');
+    expect(r1.lines).toEqual([]);
+
+    appendFileSync(file, '}\n{"seq":2}\n');
+    const r2 = t.readDelta(file, { includeTrailing: false });
+    expect(r2.mode).toBe('append');
+    expect(r2.lines).toEqual(['{"seq":1}', '{"seq":2}']);
+  });
 });

@@ -4,7 +4,7 @@ import {
   setActiveModelCatalog,
   setModelOverrides,
 } from '@agy-dashboard/shared';
-import { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { apiFetchSWR, apiMutate, getCached, invalidateCachePrefix } from './api';
 
 const LOCAL_OVERRIDES_KEY = 'agy-model-overrides-v1';
@@ -61,12 +61,17 @@ export function useModelCatalogProvider(streamVersion: number): ModelCatalogCont
   });
   const [version, setVersion] = useState(0);
   const [refreshing, setRefreshing] = useState(false);
+  const hasLoadedRef = useRef(Boolean(catalog));
+  const streamVersionRef = useRef(streamVersion);
+  streamVersionRef.current = streamVersion;
 
   useEffect(() => {
+    if (hasLoadedRef.current) return;
     let active = true;
-    apiFetchSWR<ModelsCatalogResponse>('/api/models', streamVersion)
+    apiFetchSWR<ModelsCatalogResponse>('/api/models', streamVersionRef.current)
       .then((res) => {
         if (!active) return;
+        hasLoadedRef.current = true;
         syncCatalogState(res);
         setCatalog({ ...res, overrides: { ...res.overrides, ...readLocalOverrides() } });
         setVersion((v) => v + 1);
@@ -75,7 +80,7 @@ export function useModelCatalogProvider(streamVersion: number): ModelCatalogCont
     return () => {
       active = false;
     };
-  }, [streamVersion]);
+  }, []);
 
   const refreshFromRemote = useCallback(async () => {
     setRefreshing(true);
@@ -150,7 +155,10 @@ export function useModelCatalogProvider(streamVersion: number): ModelCatalogCont
     setVersion((v) => v + 1);
   }, [catalog]);
 
-  return { catalog, version, refreshing, refreshFromRemote, saveOverride, deleteOverride };
+  return useMemo(
+    () => ({ catalog, version, refreshing, refreshFromRemote, saveOverride, deleteOverride }),
+    [catalog, version, refreshing, refreshFromRemote, saveOverride, deleteOverride],
+  );
 }
 
 export function useModelCatalog(): ModelCatalogContextValue {

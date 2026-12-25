@@ -18,7 +18,7 @@ afterEach(() => {
 describe('InspectorReader pairing, order=desc, errorsOnly & minimap (Bug #13, FR #10)', () => {
   it('pairs tool calls in ascending order BEFORE reversing for order=desc and returns chronological minimap', () => {
     const appData = makeTmp();
-    const cid = 'conv-12345678';
+    const cid = '11111111-2222-3333-4444-555555555555';
     const logsDir = join(appData, 'brain', cid, '.system_generated', 'logs');
     mkdirSync(logsDir, { recursive: true });
 
@@ -65,5 +65,38 @@ describe('InspectorReader pairing, order=desc, errorsOnly & minimap (Bug #13, FR
 
     const errs = reader.getSteps(cid, { order: 'desc', errorsOnly: true })!;
     expect(errs.steps.map((s) => s.stepIndex)).toEqual([3]);
+  });
+
+  it('streams transcript_full.jsonl via getFullStep and restricts resolveSafeBrainImage to images', async () => {
+    const appData = makeTmp();
+    const cid = '22222222-3333-4444-5555-666666666666';
+    const logsDir = join(appData, 'brain', cid, '.system_generated', 'logs');
+    mkdirSync(logsDir, { recursive: true });
+    writeFileSync(
+      join(logsDir, 'transcript_full.jsonl'),
+      [
+        JSON.stringify({ step_index: 0, type: 'USER_INPUT', status: 'DONE', content: 'first' }),
+        JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'full-match-body', thinking: 'deep thought' }),
+      ].join('\n') + '\n',
+    );
+    const mdPath = join(appData, 'brain', cid, 'notes.md');
+    const pngPath = join(appData, 'brain', cid, 'shot.png');
+    writeFileSync(mdPath, '# secret note');
+    writeFileSync(pngPath, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+
+    const reader = new InspectorReader(appData);
+    const full = await reader.getFullStep(cid, 1);
+    expect(full?.isFull).toBe(true);
+    expect(full?.steps).toHaveLength(1);
+    expect(full?.steps[0]?.content).toBe('full-match-body');
+    expect(full?.steps[0]?.thinking).toBe('deep thought');
+
+    const miss = await reader.getFullStep(cid, 999);
+    expect(miss?.steps).toEqual([]);
+
+    expect(reader.resolveSafeBrainFile(mdPath)).not.toBeNull();
+    expect(reader.resolveSafeBrainImage(mdPath)).toBeNull();
+    expect(reader.resolveSafeBrainImage(pngPath)?.contentType).toBe('image/png');
+    expect(reader.getSteps('not-a-uuid', { limit: 10 })).toBeNull();
   });
 });

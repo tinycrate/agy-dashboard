@@ -21,6 +21,7 @@ const CHANNEL_TAG_RE = /^\[#([A-Za-z0-9_-]+)\]\s*/;
 const SCREENSHOT_RE = /^Screenshot:\s*(\/[^\s|]+)\s*(?:\|\s*(.*))?$/gm;
 const STUCK_MS = 10 * 60 * 1000;
 const STEP_ERROR_SETTLE_MS = 60 * 1000;
+const MAX_BOARD_MESSAGES = 5000;
 
 interface RawMemberEntry {
   conversation_id?: string;
@@ -45,6 +46,13 @@ interface RawMembersFile {
 interface CachedBoard {
   messages: SwarmBoardMessage[];
   channels: Set<string>;
+  headSeq: number;
+  lastMessageAt: string | null;
+  mentionEdges: SwarmMentionEdge[];
+  screenshots: SwarmScreenshot[];
+  derivedValid: boolean;
+  derivedRosterKey: string;
+  derivedBasePath: string;
 }
 
 function parseBoardLine(raw: string): SwarmBoardMessage | null {
@@ -139,6 +147,8 @@ export class SwarmReader {
 
     const brainDir = join(this.appDataDir, 'brain');
     if (!existsSync(brainDir)) {
+      this.boardCache.clear();
+      this.boardTailer.clear();
       return { summaries, details, boards, workerToSwarm };
     }
 
@@ -150,6 +160,8 @@ export class SwarmReader {
       return { summaries, details, boards, workerToSwarm };
     }
 
+    const seenBoardPaths = new Set<string>();
+
     for (const entry of entries) {
       if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
       const swarmDir = join(brainDir, entry.name, '.system_generated', 'swarm');
@@ -159,6 +171,7 @@ export class SwarmReader {
       const membersPath = join(swarmDir, 'members.json');
       const planPath = join(swarmDir, 'plan.json');
       const boardPath = join(swarmDir, 'board.jsonl');
+      seenBoardPaths.add(boardPath);
 
       let swarmId = entry.name;
       let createdAt: string | null = null;
@@ -207,22 +220,37 @@ export class SwarmReader {
       const delta = this.boardTailer.readDelta(boardPath, { includeTrailing: true });
       let cached = this.boardCache.get(boardPath);
       if (!cached || delta.mode === 'reset') {
-        cached = { messages: [], channels: new Set(['main']) };
+        cached = {
+          messages: [],
+          channels: new Set(['main']),
+          headSeq: 0,
+          lastMessageAt: null,
+          mentionEdges: [],
+          screenshots: [],
+          derivedValid: false,
+          derivedRosterKey: '',
+          derivedBasePath: '',
+        };
         this.boardCache.set(boardPath, cached);
       }
       if (delta.mode === 'append' || delta.mode === 'reset') {
         for (const line of delta.lines) {
           const parsed = parseBoardLine(line);
           if (!parsed) continue;
-          if (parsed.seq === 0) parsed.seq = cached.messages.length + 1;
+          if (parsed.seq === 0) parsed.seq = cached.headSeq + 1;
+          cached.headSeq = Math.max(cached.headSeq, parsed.seq);
+          cached.lastMessageAt = normalizeUtcIso(parsed.time) ?? cached.lastMessageAt;
           cached.messages.push(parsed);
           cached.channels.add(parsed.channel);
         }
+        if (cached.messages.length > MAX_BOARD_MESSAGES) {
+          cached.messages.splice(0, cached.messages.length - MAX_BOARD_MESSAGES);
+        }
+        cached.derivedValid = false;
       }
 
-      const headSeq = cached.messages.length > 0 ? cached.messages[cached.messages.length - 1]!.seq : 0;
-      const lastMessageAt =
-        cached.messages.length > 0 ? normalizeUtcIso(cached.messages[cached.messages.length - 1]!.time) : null;
+      const headSeq = cached.headSeq;
+      const lastMessageAt = cached.lastMessageAt;
       const title = rawMembers.title || plan?.goal.title || `Swarm ${swarmId.slice(0, 8)}`;
 
       const memberEntries = Object.entries(rawMembers.members ?? {});
@@ -323,47 +351,57 @@ export class SwarmReader {
         });
       }
 
-      // Mention edges + screenshots
-      const edgeCounts = new Map<string, number>();
-      const screenshots: SwarmScreenshot[] = [];
-      for (const msg of cached.messages) {
-        const from = msg.agent.toLowerCase();
-        for (const to of msg.mentions) {
-          if (to === 'all') {
-            for (const target of rosterNames) {
-              if (target === from) continue;
-              const k = `${from}\0${target}`;
+      // Mention edges + screenshots (cached until board/roster/basePath changes)
+      const rosterKey = [...rosterNames].sort().join(',');
+      if (!cached.derivedValid || cached.derivedRosterKey !== rosterKey || cached.derivedBasePath !== basePathPrefix) {
+        const edgeCounts = new Map<string, number>();
+        const screenshots: SwarmScreenshot[] = [];
+        for (const msg of cached.messages) {
+          const from = msg.agent.toLowerCase();
+          for (const to of msg.mentions) {
+            if (to === 'all') {
+              for (const target of rosterNames) {
+                if (target === from) continue;
+                const k = `${from}\0${target}`;
+                edgeCounts.set(k, (edgeCounts.get(k) ?? 0) + 1);
+              }
+            } else if (rosterNames.has(to) && to !== from) {
+              const k = `${from}\0${to}`;
               edgeCounts.set(k, (edgeCounts.get(k) ?? 0) + 1);
             }
-          } else if (rosterNames.has(to) && to !== from) {
-            const k = `${from}\0${to}`;
-            edgeCounts.set(k, (edgeCounts.get(k) ?? 0) + 1);
+          }
+
+          SCREENSHOT_RE.lastIndex = 0;
+          let sm: RegExpExecArray | null;
+          while ((sm = SCREENSHOT_RE.exec(msg.text)) !== null) {
+            const absPath = sm[1]!;
+            if (this.isSafeBrainImage(absPath)) {
+              screenshots.push({
+                seq: msg.seq,
+                agent: msg.agent,
+                time: normalizeUtcIso(msg.time) || '',
+                path: absPath,
+                caption: (sm[2] || '').trim() || `Screenshot #${msg.seq}`,
+                url: `${basePathPrefix}/api/media?path=${encodeURIComponent(absPath)}`,
+              });
+            }
           }
         }
 
-        SCREENSHOT_RE.lastIndex = 0;
-        let sm: RegExpExecArray | null;
-        while ((sm = SCREENSHOT_RE.exec(msg.text)) !== null) {
-          const absPath = sm[1]!;
-          if (this.isSafeBrainImage(absPath)) {
-            screenshots.push({
-              seq: msg.seq,
-              agent: msg.agent,
-              time: normalizeUtcIso(msg.time) || '',
-              path: absPath,
-              caption: (sm[2] || '').trim() || `Screenshot #${msg.seq}`,
-              url: `${basePathPrefix}/api/media?path=${encodeURIComponent(absPath)}`,
-            });
-          }
-        }
+        cached.mentionEdges = [...edgeCounts.entries()]
+          .map(([k, count]) => {
+            const [from, to] = k.split('\0');
+            return { from: from!, to: to!, count };
+          })
+          .sort((a, b) => b.count - a.count);
+        cached.screenshots = screenshots;
+        cached.derivedValid = true;
+        cached.derivedRosterKey = rosterKey;
+        cached.derivedBasePath = basePathPrefix;
       }
 
-      const mentionEdges: SwarmMentionEdge[] = [...edgeCounts.entries()]
-        .map(([k, count]) => {
-          const [from, to] = k.split('\0');
-          return { from: from!, to: to!, count };
-        })
-        .sort((a, b) => b.count - a.count);
+      const mentionEdges = cached.mentionEdges;
+      const screenshots = cached.screenshots;
 
       const summary: SwarmSummary = {
         id: swarmId,
@@ -398,6 +436,13 @@ export class SwarmReader {
       details.set(entry.name, detail);
       boards.set(swarmId, cached.messages);
       boards.set(entry.name, cached.messages);
+    }
+
+    for (const bp of this.boardCache.keys()) {
+      if (!seenBoardPaths.has(bp)) {
+        this.boardCache.delete(bp);
+        this.boardTailer.delete(bp);
+      }
     }
 
     summaries.sort((a, b) => (b.lastMessageAt || b.createdAt || '').localeCompare(a.lastMessageAt || a.createdAt || ''));

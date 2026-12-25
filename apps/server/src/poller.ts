@@ -38,7 +38,7 @@ import { InspectorReader } from './readers/inspectorReader.js';
 import { ModelCatalogManager } from './readers/modelCatalog.js';
 import { readAllAnnotations, readAllProjects, readAllSubagentMetas } from './readers/subagentReader.js';
 import { SwarmReader } from './readers/swarmReader.js';
-import { TranscriptIndexer } from './readers/transcriptIndex.js';
+import { TranscriptIndexer, type TranscriptStats } from './readers/transcriptIndex.js';
 import { WalSnapshotReader } from './readers/walSnapshot.js';
 
 const PULSE_RANGE_MS: Record<PulseRange, number | null> = {
@@ -156,9 +156,10 @@ export class DashboardState {
       }
     }
 
-    // Update all transcript indexes
+    // Update all transcript indexes and reuse in second pass
+    const statsById = new Map<string, TranscriptStats>();
     for (const cid of allIds) {
-      this.transcriptIndexer.getStats(cid);
+      statsById.set(cid, this.transcriptIndexer.getStats(cid));
     }
 
     // Read swarms (also updates worker transcripts)
@@ -166,6 +167,9 @@ export class DashboardState {
     this.swarmSummaries = swarmResult.summaries;
     this.swarmDetails = swarmResult.details;
     this.swarmBoards = swarmResult.boards;
+
+    // Prune deleted conversations from transcript index cache
+    this.transcriptIndexer.prune(allIds);
 
     // Build side_question parent lookup from annotations
     const sideParentById = new Map<string, string>();
@@ -184,7 +188,7 @@ export class DashboardState {
       const row = rowById.get(cid);
       const ann = annotations.get(cid);
       const sub = subagentMetas.get(cid);
-      const tStats = this.transcriptIndexer.getStats(cid);
+      const tStats = statsById.get(cid) ?? this.transcriptIndexer.getStats(cid);
       const swarmWorker = swarmResult.workerToSwarm.get(cid);
       const ownSwarm = swarmResult.details.get(cid);
       const isCoordinator = ownSwarm?.coordinatorConvId === cid;
@@ -255,8 +259,12 @@ export class DashboardState {
         row?.preview?.slice(0, 60) ||
         `Chat ${cid.slice(0, 8)}`;
 
+      const rowModifiedMs = row?.last_modified_time ? Date.parse(row.last_modified_time) : NaN;
+      const stepModifiedMs = tStats.lastStepAt ? Date.parse(tStats.lastStepAt) : NaN;
       const lastModifiedTime =
-        tStats.lastStepAt && tStats.lastStepAt > (row?.last_modified_time ?? '')
+        tStats.lastStepAt &&
+        Number.isFinite(stepModifiedMs) &&
+        (!Number.isFinite(rowModifiedMs) || stepModifiedMs > rowModifiedMs)
           ? tStats.lastStepAt
           : row?.last_modified_time || tStats.lastStepAt || new Date(0).toISOString();
 
@@ -368,12 +376,18 @@ export class DashboardState {
 
     // Refresh remote control log tail using daemon info
     const daemon = this.healthReader.readDaemon();
+    const updater = this.healthReader.readUpdater(daemon.startedAt, daemon.version);
+    const crashes = this.healthReader.readCrashes(daemon.pid);
     const rc = this.healthReader.getRemoteControlSnapshot(daemon);
+    const updatePending =
+      updater.success === true &&
+      /restart/i.test(updater.message ?? '') &&
+      !updater.appliedByRestart;
 
     // Hash state fingerprint for SSE change detection
     const h = createHash('sha1');
     h.update(
-      `${this.conversations.length}|${this.swarmSummaries.length}|${rc.transport}|${rc.activeMeshSessions}|${rc.quotaErrors.length}|${rc.streamTimeouts.length}`,
+      `${this.conversations.length}|${this.swarmSummaries.length}|${daemon.online ? 1 : 0}|${daemon.pid ?? ''}|${crashes.length}|${updatePending ? 1 : 0}|${rc.transport}|${rc.activeMeshSessions}|${rc.quotaErrors.length}|${rc.streamTimeouts.length}`,
     );
     for (const c of this.conversations.slice(0, 30)) {
       h.update(
@@ -713,16 +727,25 @@ export class DashboardState {
     };
   }
 
+  private getPulseHealth() {
+    const daemon = this.healthReader.readDaemon();
+    const updater = this.healthReader.readUpdater(daemon.startedAt, daemon.version);
+    const crashes = this.healthReader.readCrashes(daemon.pid);
+    const remoteControl = this.healthReader.getRemoteControlSnapshot(daemon);
+    return { daemon, updater, crashes, remoteControl };
+  }
+
   getPulse(range: PulseRange = '7d'): PulseResponse {
     const nowMs = Date.now();
     const span = PULSE_RANGE_MS[range];
     const cutoffMs = span !== null ? nowMs - span : null;
 
-    const health = this.getSystemHealth();
+    const health = this.getPulseHealth();
+    const allStats = this.transcriptIndexer.getAllStats();
     const w5Kpis = this.computeRangeKpis(nowMs - 5 * 3600_000, nowMs);
     const w24Kpis = this.computeRangeKpis(nowMs - 24 * 3600_000, nowMs);
     const wRangeKpis = range === '24h' ? w24Kpis : this.computeRangeKpis(cutoffMs, nowMs);
-    const velocity5h = compute5hVelocityAndRollOff(this.transcriptIndexer.getAllStats(), nowMs);
+    const velocity5h = compute5hVelocityAndRollOff(allStats, nowMs);
 
     const convsInRange = this.conversations.filter((c) => {
       if (c.status === 'RUNNING') return true;
@@ -771,7 +794,8 @@ export class DashboardState {
     const tenMinCutoff = nowMs - 10 * 60_000;
     for (const c of convsInRange) {
       if (c.status !== 'RUNNING') continue;
-      const stats = this.transcriptIndexer.getStats(c.id);
+      const stats = allStats.get(c.id);
+      if (!stats) continue;
       let turns10m = 0;
       for (let i = stats.turnLedger.length - 1; i >= 0; i--) {
         if (stats.turnLedger[i]!.tsMs < tenMinCutoff) break;

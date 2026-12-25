@@ -76,6 +76,11 @@ export function ContextTrajectoryChart({
     return out;
   }, [curve, cacheHitByModel]);
 
+  const effectiveModelFilter =
+    modelFilter !== 'all' && modelsInCurve.some((m) => m.model === modelFilter)
+      ? modelFilter
+      : 'all';
+
   const { points, bridges, checkpoints } = useMemo(() => {
     const lastByModel = new Map<string, { stepIndex: number; tsMs: number; prevCtx: number }>();
     const allBridges: BridgeLine[] = [];
@@ -129,7 +134,7 @@ export function ContextTrajectoryChart({
         }
       }
 
-      const matchesFilter = modelFilter === 'all' || p.model === modelFilter;
+      const matchesFilter = effectiveModelFilter === 'all' || p.model === effectiveModelFilter;
       return {
         ...p,
         modelLabel: getShortModelLabel(p.model),
@@ -149,12 +154,12 @@ export function ContextTrajectoryChart({
     const sliced = enriched.slice(Math.max(0, enriched.length - limit));
     const minStep = sliced[0]?.stepIndex ?? 0;
     const visibleBridges = allBridges.filter(
-      (b) => b.x1 >= minStep && (modelFilter === 'all' || b.model === modelFilter),
+      (b) => b.x1 >= minStep && (effectiveModelFilter === 'all' || b.model === effectiveModelFilter),
     );
     const visibleCps = cps.filter((s) => s >= minStep);
 
     return { points: sliced, bridges: visibleBridges, checkpoints: visibleCps };
-  }, [curve, modelFilter, zoom]);
+  }, [curve, effectiveModelFilter, zoom]);
 
   const showBridgesDefault =
     bridgeMode === 'on' || (bridgeMode === 'auto' && bridges.length > 0 && bridges.length <= 8);
@@ -164,8 +169,8 @@ export function ContextTrajectoryChart({
     if (hoveredStep !== null) {
       return bridges.filter((b) => b.x2 === hoveredStep || b.x1 === hoveredStep);
     }
-    return showBridgesDefault || modelFilter !== 'all' ? bridges : [];
-  }, [bridgeMode, bridges, hoveredStep, showBridgesDefault, modelFilter]);
+    return showBridgesDefault || effectiveModelFilter !== 'all' ? bridges : [];
+  }, [bridgeMode, bridges, hoveredStep, showBridgesDefault, effectiveModelFilter]);
 
   const tightBars = points.length > 100;
 
@@ -187,15 +192,15 @@ export function ContextTrajectoryChart({
             onClick={() => setModelFilter('all')}
             className="px-2 py-0.5 rounded-full text-[11px] font-medium border cursor-pointer"
             style={{
-              background: modelFilter === 'all' ? 'var(--agy-primary-soft)' : 'var(--agy-bg)',
-              borderColor: modelFilter === 'all' ? 'var(--agy-primary)' : 'var(--agy-border)',
-              color: modelFilter === 'all' ? 'var(--agy-primary)' : 'var(--agy-fg-muted)',
+              background: effectiveModelFilter === 'all' ? 'var(--agy-primary-soft)' : 'var(--agy-bg)',
+              borderColor: effectiveModelFilter === 'all' ? 'var(--agy-primary)' : 'var(--agy-border)',
+              color: effectiveModelFilter === 'all' ? 'var(--agy-primary)' : 'var(--agy-fg-muted)',
             }}
           >
             All ({curve.filter((c) => !c.isCheckpoint).length})
           </button>
           {modelsInCurve.map((m) => {
-            const active = modelFilter === m.model;
+            const active = effectiveModelFilter === m.model;
             return (
               <button
                 key={m.model}
@@ -349,8 +354,8 @@ export function ContextTrajectoryChart({
                   { x: b.x2, y: b.y },
                 ]}
                 stroke={b.color}
-                strokeOpacity={hoveredStep !== null || modelFilter !== 'all' ? 0.85 : 0.35}
-                strokeWidth={hoveredStep !== null || modelFilter !== 'all' ? 2 : 1.5}
+                strokeOpacity={hoveredStep !== null || effectiveModelFilter !== 'all' ? 0.85 : 0.35}
+                strokeWidth={hoveredStep !== null || effectiveModelFilter !== 'all' ? 2 : 1.5}
                 strokeDasharray="4 3"
               />
             ))}

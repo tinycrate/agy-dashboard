@@ -143,6 +143,8 @@ export function AnalyticsPage({ streamVersion }: AnalyticsPageProps) {
   const tzOffsetMin = useMemo(() => new Date().getTimezoneOffset(), []);
   const endpoint = `/api/analytics?window=${windowKey}&tzOffsetMin=${tzOffsetMin}`;
   const [data, setData] = useState<UsageAnalyticsResponse | null>(() => getCached<UsageAnalyticsResponse>(endpoint));
+  const [error, setError] = useState<string | null>(null);
+  const [retryCount, setRetryCount] = useState(0);
 
   useEffect(() => {
     const cached = getCached<UsageAnalyticsResponse>(endpoint);
@@ -150,13 +152,18 @@ export function AnalyticsPage({ streamVersion }: AnalyticsPageProps) {
     let active = true;
     apiFetchSWR<UsageAnalyticsResponse>(endpoint, streamVersion + catalogVersion)
       .then((res) => {
-        if (active) setData(res);
+        if (!active) return;
+        setData(res);
+        setError(null);
       })
-      .catch(() => {});
+      .catch((err) => {
+        if (!active) return;
+        setError(String(err));
+      });
     return () => {
       active = false;
     };
-  }, [endpoint, streamVersion, catalogVersion]);
+  }, [endpoint, streamVersion, catalogVersion, retryCount]);
 
   const changeWindow = (next: AnalyticsWindow) => {
     setWindowKey(next);
@@ -213,6 +220,7 @@ export function AnalyticsPage({ streamVersion }: AnalyticsPageProps) {
   const chartData = useMemo(() => {
     if (!data) return [];
     return data.timelineBuckets.map((b) => ({
+      bucketKey: b.bucketKey,
       label: formatLocalBucketLabel(b.bucketKey, hourly),
       quotaHits: b.quotaHits,
       totalOutput: b.totalOutput,
@@ -223,11 +231,20 @@ export function AnalyticsPage({ streamVersion }: AnalyticsPageProps) {
     }));
   }, [data, hourly, metric]);
 
-  const quotaMarkerLabels = useMemo(() => {
+  const quotaMarkerKeys = useMemo(() => {
     return (data?.timelineBuckets ?? [])
       .filter((b) => b.quotaHits > 0)
-      .map((b) => formatLocalBucketLabel(b.bucketKey, hourly));
-  }, [data, hourly]);
+      .map((b) => b.bucketKey);
+  }, [data]);
+
+  const sortedTopSessions = useMemo(() => {
+    if (!data) return [];
+    return [...data.topSessions].sort((a, b) => {
+      const av = a[metric];
+      const bv = b[metric];
+      return bv - av || b.estimatedUsd - a.estimatedUsd || b.nonCachedAndOutput - a.nonCachedAndOutput;
+    });
+  }, [data, metric]);
 
   const originTotal = useMemo(() => {
     if (!data) return 0;
@@ -367,7 +384,27 @@ export function AnalyticsPage({ streamVersion }: AnalyticsPageProps) {
       {subTab === 'quota_calc' && <QuotaCalculatorTab />}
       {subTab === 'models' && <ModelsPricingTab />}
 
-      {(subTab === 'usage' || subTab === 'cache_ttl') && !data && (
+      {(subTab === 'usage' || subTab === 'cache_ttl') && error && !data && (
+        <div
+          className="p-4 rounded-xl border flex flex-wrap items-center justify-between gap-3"
+          style={{ background: 'var(--agy-error-soft)', borderColor: 'var(--agy-error)' }}
+        >
+          <span>Failed to load analytics: {error}</span>
+          <button
+            type="button"
+            onClick={() => {
+              setError(null);
+              setRetryCount((c) => c + 1);
+            }}
+            className="px-3 py-1 rounded-lg border text-[12px] font-medium cursor-pointer"
+            style={{ background: 'var(--agy-card)', borderColor: 'var(--agy-border)', color: 'var(--agy-fg)' }}
+          >
+            Retry
+          </button>
+        </div>
+      )}
+
+      {(subTab === 'usage' || subTab === 'cache_ttl') && !error && !data && (
         <div className="h-64 rounded-xl animate-pulse" style={{ background: 'var(--agy-card)' }} />
       )}
 
@@ -706,7 +743,7 @@ export function AnalyticsPage({ streamVersion }: AnalyticsPageProps) {
                 </h2>
                 <MetricQuickToggle metric={metric} onChange={changeMetric} />
               </div>
-              {quotaMarkerLabels.length > 0 && (
+              {quotaMarkerKeys.length > 0 && (
                 <span className="inline-flex items-center gap-1 text-[11.5px]" style={{ color: 'var(--agy-error)' }}>
                   <AlertTriangle className="w-3.5 h-3.5" /> Red lines mark 429 / quota hits
                 </span>
@@ -747,7 +784,12 @@ export function AnalyticsPage({ streamVersion }: AnalyticsPageProps) {
                 <ResponsiveContainer width="100%" height="100%">
                   <BarChart data={chartData} margin={{ top: 10, right: 12, left: 0, bottom: 0 }}>
                     <CartesianGrid stroke="var(--agy-border)" strokeDasharray="3 3" vertical={false} />
-                    <XAxis dataKey="label" tick={{ fill: 'var(--agy-fg-faint)', fontSize: 11 }} tickLine={false} />
+                    <XAxis
+                      dataKey="bucketKey"
+                      tickFormatter={(k) => formatLocalBucketLabel(String(k), hourly)}
+                      tick={{ fill: 'var(--agy-fg-faint)', fontSize: 11 }}
+                      tickLine={false}
+                    />
                     <YAxis
                       tickFormatter={(v) => formatMetric(v, metric)}
                       tick={{ fill: 'var(--agy-fg-faint)', fontSize: 11 }}
@@ -766,7 +808,9 @@ export function AnalyticsPage({ streamVersion }: AnalyticsPageProps) {
                         return (
                           <div style={{ ...CHART_TOOLTIP_CONTENT_STYLE, padding: '8px 10px', minWidth: 190, maxWidth: 280 }}>
                             <div className="flex items-center justify-between gap-3 mb-1.5 pb-1 border-b" style={{ borderColor: 'var(--agy-border)' }}>
-                              <span className="font-semibold" style={{ color: 'var(--agy-fg)' }}>{label}</span>
+                              <span className="font-semibold" style={{ color: 'var(--agy-fg)' }}>
+                                {formatLocalBucketLabel(String(label), hourly)}
+                              </span>
                               {row?.quotaHits ? (
                                 <span className="px-1.5 py-0.5 rounded text-[10px] font-medium" style={{ background: 'var(--agy-error-soft)', color: 'var(--agy-error)' }}>
                                   {row.quotaHits}× 429
@@ -798,8 +842,8 @@ export function AnalyticsPage({ streamVersion }: AnalyticsPageProps) {
                         );
                       }}
                     />
-                    {quotaMarkerLabels.map((lbl) => (
-                      <ReferenceLine key={lbl} x={lbl} stroke="var(--agy-error)" strokeWidth={2} strokeDasharray="3 3" />
+                    {quotaMarkerKeys.map((bk) => (
+                      <ReferenceLine key={bk} x={bk} stroke="var(--agy-error)" strokeWidth={2} strokeDasharray="3 3" />
                     ))}
                     {metric === 'nonCachedAndOutput' || metric === 'estimatedUsd'
                       ? data.families.map((fam) => (
@@ -888,7 +932,7 @@ export function AnalyticsPage({ streamVersion }: AnalyticsPageProps) {
                     </tr>
                   </thead>
                   <tbody className="divide-y" style={{ borderColor: 'var(--agy-border)' }}>
-                    {data.topSessions.map((s) => (
+                    {sortedTopSessions.map((s) => (
                       <tr key={s.conversationId} className="text-[12.5px]">
                         <td className="py-2 px-2">
                           <Link to={`/sessions/${s.conversationId}`} className="font-medium hover:underline" style={{ color: 'var(--agy-primary)' }}>

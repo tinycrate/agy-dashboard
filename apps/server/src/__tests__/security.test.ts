@@ -47,14 +47,15 @@ describe('Security boundaries', () => {
 
   it('blocks path traversal and sensitive files on media/artifact endpoints', () => {
     const appData = makeTmp();
-    mkdirSync(join(appData, 'brain', 'conv-12345678'), { recursive: true });
+    const cid = '11111111-2222-3333-4444-555555555555';
+    mkdirSync(join(appData, 'brain', cid), { recursive: true });
     writeFileSync(join(appData, 'antigravity-oauth-token'), 'TOP-SECRET-OAUTH');
-    writeFileSync(join(appData, 'brain', 'conv-12345678', 'ok.md'), '# hello');
+    writeFileSync(join(appData, 'brain', cid, 'ok.md'), '# hello');
 
     const insp = new InspectorReader(appData);
     expect(insp.resolveSafeBrainFile(join(appData, 'antigravity-oauth-token'))).toBeNull();
-    expect(insp.resolveSafeBrainFile(join(appData, 'brain', 'conv-12345678', '..', '..', 'antigravity-oauth-token'))).toBeNull();
-    expect(insp.readArtifactContent('conv-12345678', '../../antigravity-oauth-token')).toBeNull();
-    expect(insp.readArtifactContent('conv-12345678', 'ok.md')?.content).toBe('# hello');
+    expect(insp.resolveSafeBrainFile(join(appData, 'brain', cid, '..', '..', 'antigravity-oauth-token'))).toBeNull();
+    expect(insp.readArtifactContent(cid, '../../antigravity-oauth-token')).toBeNull();
+    expect(insp.readArtifactContent(cid, 'ok.md')?.content).toBe('# hello');
   });
 });

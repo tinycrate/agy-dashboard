@@ -253,4 +253,35 @@ describe('computeUsageAnalytics, Cache TTL, Velocity & Quota Attribution', () =>
       peakHourUsd: 0,
     });
   });
+
+  it('records early quotaHits/compactions before any token turn and caps past-reset attribution', () => {
+    const now = Date.parse('2026-12-24T12:00:00Z');
+    const convs = [makeConv('c1', 'main', null, 'c1')];
+    const tr = new Map<string, TranscriptStats>();
+    tr.set('c1', {
+      turnLedger: [
+        { stepIndex: 0, tsMs: now - 3 * 3600_000, model: 'gemini-4-neon-high', inputTokens: 0, cacheReadTokens: 0, outputTokens: 0, isCheckpoint: false, isQuotaError: true },
+        { stepIndex: 1, tsMs: now - 2 * 3600_000, model: 'gemini-4-neon-high', inputTokens: 0, cacheReadTokens: 0, outputTokens: 0, isCheckpoint: true, isQuotaError: false },
+        { stepIndex: 2, tsMs: now - 30 * 60_000, model: 'gemini-4-neon-high', inputTokens: 100_000, cacheReadTokens: 0, outputTokens: 10_000, isCheckpoint: false, isQuotaError: false },
+      ],
+      quotaHits: [],
+    } as unknown as TranscriptStats);
+
+    const allWin = computeUsageAnalytics(convs, tr, 'all', now);
+    expect(allWin.kpis.quotaHits).toBe(1);
+    expect(allWin.kpis.compactions).toBe(1);
+    expect(allWin.timelineBuckets.reduce((s, b) => s + b.quotaHits, 0)).toBe(1);
+    expect(allWin.topSessions[0]?.quotaHits).toBe(1);
+    expect(allWin.topSessions[0]?.compactions).toBe(1);
+
+    // resetAtMs in the past (1h ago) must exclude the turn from 30m ago
+    const attrPast = computeQuotaAttribution(convs, tr, {
+      pool: 'gemini',
+      windowHours: 5,
+      resetAtMs: now - 3600_000,
+      remainingPct: 50,
+      nowMs: now,
+    });
+    expect(attrPast.localUsd).toBe(0);
+  });
 });

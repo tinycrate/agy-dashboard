@@ -119,11 +119,15 @@ export function setActiveModelCatalog(entries: ModelCatalogEntry[]): void {
   catalogVersion += 1;
 }
 
+const FORBIDDEN_OVERRIDE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 export function setModelOverrides(overrides: Record<string, ModelOverridePatch>): void {
   activeOverrides = {};
   for (const [k, v] of Object.entries(overrides)) {
-    if (k && v && typeof v === 'object') {
-      activeOverrides[k.trim().toLowerCase()] = { ...v };
+    const norm = k.trim().toLowerCase();
+    if (!norm || FORBIDDEN_OVERRIDE_KEYS.has(norm)) continue;
+    if (v && typeof v === 'object') {
+      activeOverrides[norm] = { ...v };
     }
   }
   catalogVersion += 1;
@@ -334,12 +338,12 @@ export function normalizeUtcIso(raw: string | null | undefined): string | null {
   if (!raw || typeof raw !== 'string') return null;
   let s = raw.trim();
   if (!s) return null;
-  // "YYYY-MM-DD HH:MM:SS(.frac)" without timezone designator -> UTC
-  if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?$/.test(s)) {
+  // "YYYY-MM-DD HH:MM(:SS(.frac))" without timezone designator -> UTC
+  if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/.test(s)) {
     s = `${s.replace(' ', 'T')}Z`;
-  } else if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?$/.test(s)) {
+  } else if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/.test(s)) {
     s = `${s}Z`;
-  } else if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})$/i.test(s)) {
+  } else if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})$/i.test(s)) {
     s = s.replace(' ', 'T');
   }
   const ms = Date.parse(s);

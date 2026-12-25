@@ -10,6 +10,7 @@ import { type ClipboardEvent, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { apiFetch, apiMutate } from '../lib/api';
 import { formatDurationMs, formatShortDateTime, formatUsd } from '../lib/format';
+import { useModelCatalog } from '../lib/modelCatalog';
 import { ModelBadge } from './ModelBadge';
 
 const STORAGE_KEY = 'agy-quota-calc-v2';
@@ -84,6 +85,7 @@ function loadSavedState(): PersistedState {
 }
 
 export function QuotaCalculatorTab() {
+  const { version: catalogVersion } = useModelCatalog();
   const [initial] = useState<PersistedState>(loadSavedState);
   const [form, setForm] = useState<CalcInputState>({
     pool: initial.pool,
@@ -91,6 +93,7 @@ export function QuotaCalculatorTab() {
     remainingPct: initial.remainingPct,
     resetAtIso: initial.resetAtIso,
   });
+  const [remainingPctDraft, setRemainingPctDraft] = useState<string>(String(initial.remainingPct));
   const [parsedBuckets, setParsedBuckets] = useState<ParsedQuotaBucket[]>(initial.parsedBuckets);
   const [pasteBox, setPasteBox] = useState('');
   const [pasteNote, setPasteNote] = useState<string | null>(null);
@@ -125,7 +128,7 @@ export function QuotaCalculatorTab() {
       .then(setResult)
       .catch(() => {});
     return () => ctrl.abort();
-  }, [form]);
+  }, [form, catalogVersion]);
 
   const selectBucket = (b: ParsedQuotaBucket) => {
     setForm({
@@ -134,6 +137,7 @@ export function QuotaCalculatorTab() {
       remainingPct: b.remainingPct,
       resetAtIso: b.resetAt ?? defaultResetIso(b.windowHours),
     });
+    setRemainingPctDraft(String(b.remainingPct));
   };
 
   const applyParsedText = (rawText: string, sourceLabel = 'pasted output'): boolean => {
@@ -377,8 +381,16 @@ export function QuotaCalculatorTab() {
               min={0}
               max={100}
               step={0.1}
-              value={form.remainingPct}
-              onChange={(e) => setForm((p) => ({ ...p, remainingPct: Math.max(0, Math.min(100, Number(e.target.value) || 0)) }))}
+              value={remainingPctDraft}
+              onChange={(e) => {
+                const raw = e.target.value;
+                setRemainingPctDraft(raw);
+                const parsed = Number.parseFloat(raw);
+                if (Number.isFinite(parsed)) {
+                  setForm((p) => ({ ...p, remainingPct: Math.max(0, Math.min(100, parsed)) }));
+                }
+              }}
+              onBlur={() => setRemainingPctDraft(String(form.remainingPct))}
               className="w-full px-2.5 py-1.5 rounded-lg border text-[12.5px] tabular-nums"
               style={{ background: 'var(--agy-bg)', borderColor: 'var(--agy-border)', color: 'var(--agy-fg)' }}
             />
