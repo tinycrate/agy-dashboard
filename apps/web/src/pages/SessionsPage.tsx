@@ -2919,8 +2919,8 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                                           className="inline-flex items-center gap-1 list-none [&::-webkit-details-marker]:hidden cursor-pointer px-2 py-0.5 rounded border font-mono max-w-full transition-colors hover:opacity-90"
                                           style={{ background: 'var(--agy-elevated)', borderColor: 'var(--agy-border)', color: 'var(--agy-fg-2)' }}
                                         >
-                                          <ChevronRight className="w-3 h-3 shrink-0 transition-transform group-open:rotate-90" style={{ color: 'var(--agy-fg-muted)' }} aria-hidden="true" />
                                           <span className="truncate">{tc.name}</span>
+                                          <ChevronDown className="w-3 h-3 shrink-0 transition-transform group-open:rotate-180" style={{ color: 'var(--agy-fg-muted)' }} aria-hidden="true" />
                                         </summary>
                                         <pre className="mt-1 p-2 rounded min-w-0 max-w-full overflow-x-auto whitespace-pre-wrap [overflow-wrap:anywhere] text-[11px]" style={{ background: 'var(--agy-bg)' }}>
                                           {JSON.stringify(tc.args, null, 2)}
@@ -2958,6 +2958,9 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                                   const linkKey = `sent-${s.seq}-${i}`;
                                   links.push(
                                     <div key={linkKey} className="inline-flex items-center gap-2 flex-wrap px-2 py-1 rounded-md border text-[11px]" style={{ background: 'var(--agy-bg)', borderColor: 'var(--agy-border)' }}>
+                                      <span className="font-mono text-[10px] px-1.5 py-0.2 rounded" style={{ background: 'var(--agy-elevated)', color: 'var(--agy-fg-muted)' }}>
+                                        send_message
+                                      </span>
                                       <Link
                                         to={`/sessions/${recipientId}`}
                                         onClick={() => stampCurrentTimelineStepInHistory(s.stepIndex, s.undone)}
@@ -2996,10 +2999,13 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                                       key={`spawn-${s.seq}`}
                                       to={`/sessions/${childId}`}
                                       onClick={() => stampCurrentTimelineStepInHistory(s.stepIndex, s.undone)}
-                                      className="inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] font-medium hover:underline"
+                                      className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md border text-[11px] font-medium hover:underline"
                                       style={{ background: 'var(--agy-bg)', borderColor: 'var(--agy-border)', color: 'var(--agy-primary)' }}
                                     >
-                                      Spawned {formatPeerLabel(childId)} ↗
+                                      <span className="font-mono text-[10px] px-1.5 py-0.2 rounded font-normal" style={{ background: 'var(--agy-elevated)', color: 'var(--agy-fg-muted)' }}>
+                                        invoke_subagent
+                                      </span>
+                                      <span>Spawned {formatPeerLabel(childId)} ↗</span>
                                     </Link>,
                                   );
                                 }
@@ -3009,6 +3015,9 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                                   const linkKey = `recv-${s.seq}`;
                                   links.push(
                                     <div key={linkKey} className="inline-flex items-center gap-2 flex-wrap px-2 py-1 rounded-md border text-[11px]" style={{ background: 'var(--agy-bg)', borderColor: 'var(--agy-border)' }}>
+                                      <span className="font-mono text-[10px] px-1.5 py-0.2 rounded" style={{ background: 'var(--agy-elevated)', color: 'var(--agy-fg-muted)' }}>
+                                        message
+                                      </span>
                                       <Link
                                         to={`/sessions/${meta.sender}`}
                                         onClick={() => stampCurrentTimelineStepInHistory(s.stepIndex, s.undone)}
