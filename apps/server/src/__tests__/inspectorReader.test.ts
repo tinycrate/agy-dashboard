@@ -600,4 +600,27 @@ describe('InspectorReader pairing, order=desc, errorsOnly & minimap (Bug #13, FR
     expect(res.steps).toHaveLength(1);
     expect(res.steps[0]!.content).toBe('target after corrupt');
   });
+
+  it('supports searching timeline steps by step number (#num, step num, and bare num prioritized first)', () => {
+    const appData = makeTmp();
+    const cid = '66666666-7777-8888-9999-aaaaaaaaaaaa';
+    const logsDir = join(appData, 'brain', cid, '.system_generated', 'logs');
+    mkdirSync(logsDir, { recursive: true });
+    writeFileSync(
+      join(logsDir, 'transcript.jsonl'),
+      [
+        JSON.stringify({ step_index: 5, type: 'USER_INPUT', status: 'DONE', content: 'mentions 42 in text' }),
+        JSON.stringify({ step_index: 42, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'answer without digits' }),
+        JSON.stringify({ step_index: 142, type: 'GENERIC', status: 'DONE', content: 'another 42 output' }),
+      ].join('\n') + '\n',
+    );
+    const reader = new InspectorReader(appData);
+
+    // Explicit #42 and "step 42" return only exact stepIndex 42
+    expect(reader.getSteps(cid, { search: '#42', order: 'desc' })!.steps.map((s) => s.stepIndex)).toEqual([42]);
+    expect(reader.getSteps(cid, { search: 'step 42', order: 'asc' })!.steps.map((s) => s.stepIndex)).toEqual([42]);
+
+    // Bare "42" prioritizes stepIndex 42 first, followed by text matches containing "42"
+    expect(reader.getSteps(cid, { search: '42', order: 'desc' })!.steps.map((s) => s.stepIndex)).toEqual([42, 142, 5]);
+  });
 });

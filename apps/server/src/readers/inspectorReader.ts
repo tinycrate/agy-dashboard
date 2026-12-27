@@ -1483,6 +1483,12 @@ export class InspectorReader {
 
     const typeFilter = opts.type?.trim().toUpperCase() || '';
     const searchLower = opts.search?.trim().toLowerCase() || '';
+    const exactStepMatch = searchLower ? /^(?:#(\d+)|step\s*#?(\d+))$/.exec(searchLower) : null;
+    const exactStepNum = exactStepMatch
+      ? Number.parseInt(exactStepMatch[1] ?? exactStepMatch[2]!, 10)
+      : null;
+    const bareStepNum =
+      exactStepNum === null && /^\d+$/.test(searchLower) ? Number.parseInt(searchLower, 10) : null;
     const errorsOnly = Boolean(opts.errorsOnly);
     const includeNonZeroExits = opts.includeNonZeroExits !== false;
 
@@ -1504,14 +1510,29 @@ export class InspectorReader {
         if (includeNonZeroExits ? !isStepError(s) : !isExecutionError(s)) return false;
       }
       if (searchLower) {
-        const hay = searchTextBySeq.get(s.seq) ?? '';
-        if (!hay.includes(searchLower)) return false;
+        if (exactStepNum !== null) {
+          if (s.stepIndex !== exactStepNum) return false;
+        } else if (bareStepNum !== null) {
+          if (s.stepIndex !== bareStepNum) {
+            const hay = searchTextBySeq.get(s.seq) ?? '';
+            if (!hay.includes(searchLower)) return false;
+          }
+        } else {
+          const hay = searchTextBySeq.get(s.seq) ?? '';
+          if (!hay.includes(searchLower)) return false;
+        }
       }
       return true;
     });
 
     const order: 'asc' | 'desc' = opts.order === 'desc' ? 'desc' : 'asc';
-    const ordered = order === 'desc' ? [...filtered].reverse() : filtered;
+    let ordered = order === 'desc' ? [...filtered].reverse() : filtered;
+    if (bareStepNum !== null && ordered.length > 1) {
+      const exactHits = ordered.filter((s) => s.stepIndex === bareStepNum);
+      if (exactHits.length > 0 && exactHits.length < ordered.length) {
+        ordered = [...exactHits, ...ordered.filter((s) => s.stepIndex !== bareStepNum)];
+      }
+    }
 
     const limit = Math.max(1, Math.min(200, opts.limit ?? 80));
     const defaultOffset = order === 'desc' ? 0 : Math.max(0, ordered.length - limit);

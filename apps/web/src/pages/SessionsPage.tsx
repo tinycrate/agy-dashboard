@@ -2566,8 +2566,9 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                             setJumpRequest(null);
                             autoLoadUnlockAtRef.current = Date.now() + 350;
                           }}
-                          placeholder="Search steps…"
-                          className="px-2 py-1 rounded-md text-[11.5px] border w-36"
+                          placeholder="Search steps or #num…"
+                          title="Search step text, or enter a step number (e.g. 42 or #42)"
+                          className="px-2 py-1 rounded-md text-[11.5px] border w-40"
                           style={{ background: 'var(--agy-card)', borderColor: 'var(--agy-border)', color: 'var(--agy-fg)' }}
                         />
                         {undoneCount > 0 && (

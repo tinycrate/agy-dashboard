@@ -21,30 +21,33 @@ export function StatusDot({ status, label }: StatusDotProps) {
   const pulse = status === 'running' || status === 'working' || status === 'reconnecting';
   return (
     <span className="inline-flex items-center gap-1.5 shrink-0" title={label || status}>
-      {status === 'killed' ? (
-        <svg
-          width="10"
-          height="10"
-          viewBox="0 0 10 10"
-          aria-hidden="true"
-          className="shrink-0"
-        >
-          <circle
-            cx="5"
-            cy="5"
-            r="3.5"
-            fill="none"
-            stroke="var(--agy-fg-faint)"
-            strokeWidth="1.4"
-            strokeDasharray="1.8 1.5"
+      <span className="w-2.5 h-2.5 inline-flex items-center justify-center shrink-0">
+        {status === 'killed' ? (
+          <svg
+            width="10"
+            height="10"
+            viewBox="0 0 10 10"
+            aria-hidden="true"
+            className="block"
+          >
+            <circle
+              cx="5"
+              cy="5"
+              r="3.6"
+              pathLength={12}
+              fill="none"
+              stroke="var(--agy-fg-faint)"
+              strokeWidth="1.4"
+              strokeDasharray="1.1 0.9"
+            />
+          </svg>
+        ) : (
+          <span
+            className={`w-2 h-2 rounded-full block ${pulse ? 'agy-pulse-dot' : ''}`}
+            style={{ background: COLOR_MAP[status] }}
           />
-        </svg>
-      ) : (
-        <span
-          className={`w-2 h-2 rounded-full inline-block ${pulse ? 'agy-pulse-dot' : ''}`}
-          style={{ background: COLOR_MAP[status] }}
-        />
-      )}
+        )}
+      </span>
       {label && <span className="text-[11.5px] capitalize" style={{ color: 'var(--agy-fg-muted)' }}>{label}</span>}
     </span>
   );
