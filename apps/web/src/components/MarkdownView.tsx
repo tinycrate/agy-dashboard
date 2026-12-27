@@ -1,6 +1,7 @@
 import DOMPurify from 'dompurify';
 import { marked } from 'marked';
 import { memo, useMemo } from 'react';
+import { escapeUnknownXmlTags } from '../lib/markdownHelpers';
 
 interface MarkdownViewProps {
   content: string;
@@ -31,13 +32,14 @@ export const MarkdownView = memo(function MarkdownView({
   compact = false,
 }: MarkdownViewProps) {
   const html = useMemo(() => {
-    const raw = marked.parse(content, { async: false, gfm: true, breaks: false }) as string;
+    const safeInput = escapeUnknownXmlTags(content);
+    const raw = marked.parse(safeInput, { async: false, gfm: true, breaks: false }) as string;
     return DOMPurify.sanitize(raw, { USE_PROFILES: { html: true } });
   }, [content]);
 
   return (
     <div
-      className={`agy-prose ${compact ? 'agy-prose-compact text-[12.5px] leading-normal' : 'text-[13.5px] leading-relaxed'} break-words`}
+      className={`agy-prose ${compact ? 'agy-prose-compact text-[12px] leading-[1.64]' : 'text-[13px] leading-relaxed'} break-words`}
       // Sanitized strictly through DOMPurify with afterSanitizeAttributes hook above
       dangerouslySetInnerHTML={{ __html: html }}
     />

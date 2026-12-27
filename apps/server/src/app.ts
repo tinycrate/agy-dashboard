@@ -15,6 +15,7 @@ import {
 } from '@agy-dashboard/shared';
 import Fastify, { type FastifyInstance } from 'fastify';
 import type { AppConfig } from './config.js';
+import { CONV_UUID_RE } from './config.js';
 import { DashboardState } from './poller.js';
 
 const execFileAsync = promisify(execFile);
@@ -293,10 +294,57 @@ export async function buildApp(config: AppConfig, opts?: { startPoller?: boolean
     return res;
   });
 
-  app.get<{ Params: { id: string } }>(p('/api/conversations/:id/messages'), async (req, reply) => {
-    const messages = state.inspector.listMessages(req.params.id);
-    if (!messages) return reply.code(400).send({ error: 'Invalid conversation ID' });
-    return { conversationId: req.params.id, messages };
+  app.get<{
+    Params: { id: string };
+    Querystring: {
+      channel?: string;
+      direction?: string;
+      peerId?: string;
+      unreadOnly?: string;
+      includeUndone?: string;
+      includeWork?: string;
+      search?: string;
+      order?: string;
+      offset?: string;
+      limit?: string;
+      focusStep?: string;
+      focusBoardSeq?: string;
+    };
+  }>(p('/api/conversations/:id/messages'), async (req, reply) => {
+    const q = req.query;
+    const swarmCtx = state.getSwarmContextForConversation(req.params.id);
+    const direction = q.direction === 'sent' || q.direction === 'received' ? q.direction : 'all';
+    const order = q.order === 'asc' ? 'asc' : 'desc';
+    const res = state.inspector.listUnifiedMessages(
+      req.params.id,
+      {
+        channel: q.channel,
+        direction,
+        peerId: q.peerId,
+        unreadOnly: q.unreadOnly === 'true' || q.unreadOnly === '1',
+        includeUndone: q.includeUndone === 'true' || q.includeUndone === '1',
+        includeWork: q.includeWork === 'true' || q.includeWork === '1',
+        search: q.search,
+        order,
+        offset: parseOptionalInt(q.offset),
+        limit: parseOptionalInt(q.limit),
+        focusStep: parseOptionalInt(q.focusStep),
+        focusBoardSeq: parseOptionalInt(q.focusBoardSeq),
+      },
+      swarmCtx,
+    );
+    if (!res) return reply.code(400).send({ error: 'Invalid conversation ID' });
+    return res;
+  });
+
+  app.get<{ Params: { id: string; msgId: string } }>(p('/api/conversations/:id/messages/:msgId'), async (req, reply) => {
+    if (!CONV_UUID_RE.test(req.params.id) || req.params.id.includes('..')) {
+      return reply.code(400).send({ error: 'Invalid conversation ID' });
+    }
+    const swarmCtx = state.getSwarmContextForConversation(req.params.id);
+    const res = await state.inspector.getFullMessage(req.params.id, req.params.msgId, swarmCtx);
+    if (!res) return reply.code(404).send({ error: 'Message not found' });
+    return res;
   });
 
   app.get<{ Params: { id: string } }>(p('/api/conversations/:id/artifacts'), async (req, reply) => {

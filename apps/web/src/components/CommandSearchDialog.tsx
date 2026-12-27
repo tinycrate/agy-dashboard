@@ -1,8 +1,11 @@
 import type { SearchResponse } from '@agy-dashboard/shared';
 import { MessageSquare, Search, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { apiFetch } from '../lib/api';
+
+const isPlainLeftClick = (e: React.MouseEvent): boolean =>
+  e.button === 0 && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey;
 import { formatRelativeTime } from '../lib/format';
 import { ModelBadge } from './ModelBadge';
 import { StatusDot } from './StatusDot';
@@ -158,12 +161,16 @@ export function CommandSearchDialog({ open, onClose }: CommandSearchDialogProps)
                 const isSelected = idx === activeIndex;
                 return (
                 <li key={hit.conversationId} id={`search-hit-${hit.conversationId}`} role="option" aria-selected={isSelected}>
-                  <button
-                    type="button"
-                    onClick={() => openHit(hit.conversationId)}
+                  <Link
+                    to={`/sessions/${hit.conversationId}`}
+                    onClick={(e) => {
+                      if (!isPlainLeftClick(e)) return;
+                      ref.current?.close();
+                      onClose();
+                    }}
                     onMouseEnter={() => setActiveIndex(idx)}
-                    className="w-full text-left px-3 py-2.5 rounded-lg transition-colors cursor-pointer"
-                    style={{ background: isSelected ? 'var(--agy-hover)' : 'transparent' }}
+                    className="block w-full text-left px-3 py-2.5 rounded-lg transition-colors cursor-pointer"
+                    style={{ background: isSelected ? 'var(--agy-hover)' : 'transparent', color: 'var(--agy-fg)' }}
                   >
                     <div className="flex items-center justify-between gap-2 mb-1">
                       <span className="flex items-center gap-2 min-w-0 font-medium text-[13px]">
@@ -187,7 +194,7 @@ export function CommandSearchDialog({ open, onClose }: CommandSearchDialogProps)
                         {hit.snippet}
                       </p>
                     )}
-                  </button>
+                  </Link>
                 </li>
                 );
               })}

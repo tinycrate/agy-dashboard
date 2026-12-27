@@ -337,4 +337,143 @@ describe('Fastify API, BASE_PATH asset rewriting & Bug #18 nested routes', () =>
     expect(a3).not.toBe(a1);
     expect(p3).not.toBe(p1);
   });
+
+  it('serves unified messages with filters, swarm enrichment, and lazy full-message expand', async () => {
+    const gemini = makeTmp();
+    const webDist = makeTmp();
+    const snapDir = makeTmp();
+    const coordId = '11111111-1111-4111-8111-111111111111';
+    const workerId = '22222222-2222-4222-8222-222222222222';
+    const swarmDir = join(gemini, 'antigravity-cli', 'brain', coordId, '.system_generated', 'swarm');
+    const logsDir = join(gemini, 'antigravity-cli', 'brain', coordId, '.system_generated', 'logs');
+    const msgDir = join(gemini, 'antigravity-cli', 'brain', coordId, '.system_generated', 'messages');
+    const workerLogsDir = join(gemini, 'antigravity-cli', 'brain', workerId, '.system_generated', 'logs');
+    mkdirSync(swarmDir, { recursive: true });
+    mkdirSync(logsDir, { recursive: true });
+    mkdirSync(msgDir, { recursive: true });
+    mkdirSync(workerLogsDir, { recursive: true });
+    writeFileSync(join(webDist, 'index.html'), '<html><head></head><body>ok</body></html>');
+
+    writeFileSync(
+      join(swarmDir, 'members.json'),
+      JSON.stringify({
+        title: 'Revamp Swarm',
+        members: {
+          coder: { conversation_id: workerId, role: 'Coder' },
+        },
+      }),
+    );
+    writeFileSync(
+      join(swarmDir, 'board.jsonl'),
+      JSON.stringify({
+        seq: 5,
+        agent: 'coder',
+        text: 'API routes are ready for review',
+        time: '2026-12-27T08:10:00Z',
+        channel: 'main',
+      }) + '\n',
+    );
+    writeFileSync(
+      join(msgDir, 'swarm-msg-5.json'),
+      JSON.stringify({
+        id: 'swarm-msg-5',
+        sender: 'system',
+        recipient: coordId,
+        timestamp: '2026-12-27T08:10:00.555Z',
+        content: '[swarm] new board message #5',
+      }),
+    );
+
+    const fullReply = `Complete answer: ${'X'.repeat(2400)}`;
+    writeFileSync(
+      join(logsDir, 'transcript.jsonl'),
+      [
+        JSON.stringify({
+          step_index: 0,
+          type: 'USER_INPUT',
+          status: 'DONE',
+          created_at: '2026-12-27T08:09:00Z',
+          content: '<USER_REQUEST>Ship messages API</USER_REQUEST>',
+        }),
+        JSON.stringify({
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: '2026-12-27T08:11:00Z',
+          content: fullReply.slice(0, 500),
+          truncated_fields: ['content'],
+        }),
+      ].join('\n') + '\n',
+    );
+    writeFileSync(
+      join(logsDir, 'transcript_full.jsonl'),
+      [
+        JSON.stringify({
+          step_index: 0,
+          type: 'USER_INPUT',
+          status: 'DONE',
+          created_at: '2026-12-27T08:09:00Z',
+          content: '<USER_REQUEST>Ship messages API</USER_REQUEST>',
+        }),
+        JSON.stringify({
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: '2026-12-27T08:11:00Z',
+          content: fullReply,
+        }),
+      ].join('\n') + '\n',
+    );
+
+    const config = loadConfig({
+      GEMINI_DIR: gemini,
+      WEB_DIST_DIR: webDist,
+      SNAP_TMP_DIR: snapDir,
+      POLL_INTERVAL_MS: '60000',
+    });
+    const { app } = await buildApp(config, { startPoller: false });
+    try {
+      // Coordinator sees enriched swarm board message #5 and truncated reply
+      const allRes = await app.inject({ method: 'GET', url: `/api/conversations/${coordId}/messages?order=asc` });
+      expect(allRes.statusCode).toBe(200);
+      const body = allRes.json() as {
+        total: number;
+        counts: { all: number; conversations: number; peer: number; user_agent: number };
+        peers: Array<{ peerId: string; label?: string | null }>;
+        messages: Array<{ id: string; kind: string; content: string; peerId: string | null; peerName?: string | null; truncated: boolean }>;
+      };
+      expect(body.counts.all).toBe(3);
+      expect(body.counts.conversations).toBe(3);
+      expect(body.counts.user_agent).toBe(2);
+      expect(body.counts.peer).toBe(1);
+      const boardMsg = body.messages.find((m) => m.id === 'swarm-msg-5')!;
+      expect(boardMsg.kind).toBe('swarm_board_message');
+      expect(boardMsg.peerId).toBe(workerId);
+      expect(boardMsg.peerName).toBe('coder');
+      expect(boardMsg.content).toBe('API routes are ready for review');
+
+      // Filter by direction=sent
+      const sentRes = await app.inject({ method: 'GET', url: `/api/conversations/${coordId}/messages?direction=sent` });
+      expect(sentRes.statusCode).toBe(200);
+      expect((sentRes.json() as { total: number }).total).toBe(1);
+
+      // Lazy full-message expand from transcript_full.jsonl (URL-encoded colons)
+      const fullRes = await app.inject({ method: 'GET', url: `/api/conversations/${coordId}/messages/step%3A1` });
+      expect(fullRes.statusCode).toBe(200);
+      expect(fullRes.json()).toEqual({
+        conversationId: coordId,
+        id: 'step:1',
+        content: fullReply,
+        truncated: false,
+      });
+
+      // Unknown msgId -> 404, invalid convId -> 400
+      const missingRes = await app.inject({ method: 'GET', url: `/api/conversations/${coordId}/messages/does-not-exist` });
+      expect(missingRes.statusCode).toBe(404);
+      const badConvRes = await app.inject({ method: 'GET', url: '/api/conversations/not-a-uuid/messages/step:1' });
+      expect(badConvRes.statusCode).toBe(400);
+    } finally {
+      await app.close();
+    }
+  });
 });

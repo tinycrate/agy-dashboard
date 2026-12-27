@@ -63,7 +63,7 @@ export function ContextGauge({
             <span>Previous turn summarized · next turn will establish fresh cached prefix</span>
             <span className="inline-flex items-center gap-1.5 shrink-0">
               {cacheHitByModel && cacheHitByModel.length > 0 ? (
-                <CacheHitPopover items={cacheHitByModel}>
+                <CacheHitPopover items={cacheHitByModel} title="Cache Hit · This Session">
                   <span>Session Hit {metrics.cacheHitPct.toFixed(0)}%</span>
                 </CacheHitPopover>
               ) : (
@@ -162,7 +162,7 @@ export function ContextGauge({
           </span>
           <span className="inline-flex items-center gap-1.5 shrink-0">
             {cacheHitByModel && cacheHitByModel.length > 0 ? (
-              <CacheHitPopover items={cacheHitByModel}>
+              <CacheHitPopover items={cacheHitByModel} title="Cache Hit · This Session">
                 <span style={{ color: 'var(--agy-fg-muted)' }}>Session Hit {metrics.cacheHitPct.toFixed(0)}%</span>
               </CacheHitPopover>
             ) : (

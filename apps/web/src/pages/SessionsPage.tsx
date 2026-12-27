@@ -1,5 +1,4 @@
 import type {
-  AgentMessageItem,
   BrainArtifact,
   ChildConversationSummary,
   ContextCompositionCategoryKey,
@@ -35,7 +34,7 @@ import {
 } from 'lucide-react';
 import { Fragment, type MouseEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
-import { CacheHitPopover } from '../components/CacheHitPopover';
+import { CacheHitPopover, type CacheHitSection } from '../components/CacheHitPopover';
 import { CacheTtlTab } from '../components/CacheTtlTab';
 import { ContextBrowserTab } from '../components/ContextBrowserTab';
 import { ContextCompositionBar } from '../components/ContextCompositionBar';
@@ -43,6 +42,7 @@ import { ContextGauge } from '../components/ContextGauge';
 import { ContextTrajectoryChart } from '../components/ContextTrajectoryChart';
 import { LightboxDialog } from '../components/LightboxDialog';
 import { MarkdownView } from '../components/MarkdownView';
+import { MessagesTab } from '../components/MessagesTab';
 import { MiniTrajectorySparkline } from '../components/MiniTrajectorySparkline';
 import { ModelBadge } from '../components/ModelBadge';
 import { SessionGanttChart } from '../components/SessionGanttChart';
@@ -62,6 +62,7 @@ import {
 } from '../lib/format';
 import { copyTextToClipboard } from '../lib/markdownHelpers';
 import { useDelayedFlag } from '../lib/useDelayedFlag';
+import { useResizableSidebar } from '../lib/useResizableSidebar';
 
 interface SessionsPageProps {
   streamVersion: number;
@@ -297,6 +298,16 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
     const s = searchParams.get('step');
     return s !== null && /^\d+$/.test(s) ? Number.parseInt(s, 10) : null;
   });
+  const [msgFocusStep, setMsgFocusStep] = useState<number | null>(() => {
+    const t = searchParams.get('tab');
+    const ms = searchParams.get('msgStep') ?? (t === 'messages' ? searchParams.get('step') : null);
+    return ms !== null && /^\d+$/.test(ms) ? Number.parseInt(ms, 10) : null;
+  });
+  const [msgFocusBoardSeq, setMsgFocusBoardSeq] = useState<number | null>(() => {
+    const bs = searchParams.get('boardSeq');
+    return bs !== null && /^\d+$/.test(bs) ? Number.parseInt(bs, 10) : null;
+  });
+  const [msgFocusToken, setMsgFocusToken] = useState(0);
   const [highlightedSeq, setHighlightedSeq] = useState<number | null>(null);
   const [jumpFlash, setJumpFlash] = useState<{ seq: number; token: number } | null>(null);
   const [expandedStepFull, setExpandedStepFull] = useState<Record<number, string>>({});
@@ -305,6 +316,12 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
   const [isDesktopViewport, setIsDesktopViewport] = useState(
     () => (typeof window !== 'undefined' ? window.innerWidth >= 768 : true),
   );
+  const {
+    paneRef: sidebarPaneRef,
+    width: sidebarWidth,
+    isDragging: isResizingSidebar,
+    handleProps: sidebarResizeHandleProps,
+  } = useResizableSidebar({ storageKey: 'agy-sessions-sidebar-w' });
 
   // A1 & B1 Overview states
   const [ttlScope, setTtlScope] = useState<'self' | 'tree'>('self');
@@ -327,7 +344,6 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
 
   const [tasks, setTasks] = useState<TaskLogSummary[] | null>(null);
   const [selectedTask, setSelectedTask] = useState<TaskLogContentResponse | null>(null);
-  const [messages, setMessages] = useState<AgentMessageItem[] | null>(null);
   const [artifacts, setArtifacts] = useState<BrainArtifact[] | null>(null);
   const [selectedMd, setSelectedMd] = useState<{ relPath: string; name: string; content: string } | null>(null);
   const [lightbox, setLightbox] = useState<{ src: string; caption: string } | null>(null);
@@ -680,9 +696,6 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
       const nextTasksCached = selectedId
         ? getCached<{ tasks: TaskLogSummary[] }>(`/api/conversations/${selectedId}/tasks`)
         : null;
-      const nextMessagesCached = selectedId
-        ? getCached<{ messages: AgentMessageItem[] }>(`/api/conversations/${selectedId}/messages`)
-        : null;
       const nextArtifactsCached = selectedId
         ? getCached<{ artifacts: BrainArtifact[] }>(`/api/conversations/${selectedId}/artifacts`)
         : null;
@@ -753,7 +766,6 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
       lastContextBrowserFetchRef.current = null;
       setTasks(nextTasksCached ? nextTasksCached.tasks : null);
       setSelectedTask(null);
-      setMessages(nextMessagesCached ? nextMessagesCached.messages : null);
       setArtifacts(nextArtifactsCached ? nextArtifactsCached.artifacts : null);
       setSelectedMd(null);
       setErrorsOpen(false);
@@ -776,6 +788,15 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
       setTab(paramTab);
     } else {
       setTab('overview');
+    }
+    const rawMsgStep = searchParams.get('msgStep') ?? (paramTab === 'messages' ? searchParams.get('step') : null);
+    const msgStepNum = rawMsgStep !== null && /^\d+$/.test(rawMsgStep) ? Number.parseInt(rawMsgStep, 10) : null;
+    const rawBoardSeq = searchParams.get('boardSeq');
+    const boardSeqNum = rawBoardSeq !== null && /^\d+$/.test(rawBoardSeq) ? Number.parseInt(rawBoardSeq, 10) : null;
+    if (convChanged || msgStepNum !== null || boardSeqNum !== null) {
+      setMsgFocusStep(msgStepNum);
+      setMsgFocusBoardSeq(boardSeqNum);
+      if (msgStepNum !== null || boardSeqNum !== null) setMsgFocusToken((t) => t + 1);
     }
     const pStep = searchParams.get('step');
     const stepNum = pStep !== null && /^\d+$/.test(pStep) ? Number.parseInt(pStep, 10) : null;
@@ -1338,17 +1359,6 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
         .catch(() => {
           if (active) setTasks((prev) => prev ?? []);
         });
-    } else if (tab === 'messages' && (!messages || liveRefreshTick > 0)) {
-      const path = `/api/conversations/${selectedId}/messages`;
-      const cached = getCached<{ messages: AgentMessageItem[] }>(path);
-      if (cached && !messages) setMessages(cached.messages);
-      apiFetchSWR<{ messages: AgentMessageItem[] }>(path, ver, { force: liveRefreshTick > 0 })
-        .then((res) => {
-          if (active) setMessages(res.messages);
-        })
-        .catch(() => {
-          if (active) setMessages((prev) => prev ?? []);
-        });
     } else if (tab === 'artifacts' && (!artifacts || liveRefreshTick > 0)) {
       const path = `/api/conversations/${selectedId}/artifacts`;
       const cached = getCached<{ artifacts: BrainArtifact[] }>(path);
@@ -1364,7 +1374,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
     return () => {
       active = false;
     };
-  }, [selectedId, tab, tasks === null, messages === null, artifacts === null, liveRefreshTick]);
+  }, [selectedId, tab, tasks === null, artifacts === null, liveRefreshTick]);
 
   // Bottom IntersectionObserver for automatic forward loading
   useEffect(() => {
@@ -1618,6 +1628,8 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
       timestamp?: string,
       snippet?: string,
       originStep?: { stepIndex: number; undone?: boolean },
+      targetTab?: 'timeline' | 'messages',
+      fallbackStep?: number,
     ) => Promise<void>
   >(async () => {});
 
@@ -1628,6 +1640,20 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
   }, []);
   const stableHasKnownPeer = useCallback((convId: string): boolean => byIdRef.current.has(convId), []);
   const stableMinimapJump = useCallback((idx: number, seq?: number) => jumpToStepRef.current(idx, false, seq), []);
+  const stableResolvePeerToMessages = useCallback(
+    (
+      linkKey: string,
+      targetId: string,
+      direction: 'received' | 'sent',
+      peerId: string,
+      timestamp?: string,
+      snippet?: string,
+      fallbackStep?: number,
+    ) => {
+      void resolvePeerMsgRef.current(linkKey, targetId, direction, peerId, timestamp, snippet, undefined, 'messages', fallbackStep);
+    },
+    [],
+  );
   const stableStepBadgeClick = useCallback((e: MouseEvent, step: StepItem) => handleStepBadgeClickRef.current(e, step), []);
   const stableToggleCompactExpand = useCallback((seq: number, expand: boolean) => {
     setExpandedCompactSeqs((prev) => {
@@ -1664,6 +1690,9 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
   }, []);
   const stableStampHistory = useCallback((stepIndex: number, undone?: boolean) => {
     stampHistoryRef.current(stepIndex, undone);
+  }, []);
+  const stableOpenImage = useCallback((src: string, caption: string) => {
+    setLightbox({ src, caption });
   }, []);
   const stableResolvePeerMessage = useCallback(
     (
@@ -1718,9 +1747,6 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
       } else if (nextTab === 'tasks') {
         const cached = getCached<{ tasks: TaskLogSummary[] }>(`/api/conversations/${selectedId}/tasks`);
         if (cached) setTasks(cached.tasks);
-      } else if (nextTab === 'messages') {
-        const cached = getCached<{ messages: AgentMessageItem[] }>(`/api/conversations/${selectedId}/messages`);
-        if (cached) setMessages(cached.messages);
       } else if (nextTab === 'artifacts') {
         const cached = getCached<{ artifacts: BrainArtifact[] }>(`/api/conversations/${selectedId}/artifacts`);
         if (cached) setArtifacts(cached.artifacts);
@@ -1769,6 +1795,8 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
     if (nextTab === 'overview') {
       next.delete('tab');
       next.delete('step');
+      next.delete('msgStep');
+      next.delete('boardSeq');
       next.delete('errorsOnly');
       next.delete('undone');
       next.delete('undoneOnly');
@@ -1779,6 +1807,10 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
         next.delete('errorsOnly');
         next.delete('undone');
         next.delete('undoneOnly');
+      }
+      if (nextTab !== 'messages') {
+        next.delete('msgStep');
+        next.delete('boardSeq');
       }
     }
     pendingSelfLinkKeyRef.current = `${selectedId ?? ''}?${next.toString()}`;
@@ -1804,11 +1836,20 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
     timestamp?: string,
     snippet?: string,
     originStep?: { stepIndex: number; undone?: boolean },
+    targetTab: 'timeline' | 'messages' = 'timeline',
+    fallbackStep?: number,
   ) => {
+    const buildTargetUrl = (stepIdx?: number | null) => {
+      if (targetTab === 'messages') {
+        const s = stepIdx ?? fallbackStep;
+        return `/sessions/${targetId}?tab=messages${s !== undefined && s !== null ? `&msgStep=${s}` : ''}`;
+      }
+      return `/sessions/${targetId}?tab=timeline${stepIdx !== undefined && stepIdx !== null ? `&step=${stepIdx}` : ''}`;
+    };
     if (!UUID_LIKE_RE.test(targetId) || !UUID_LIKE_RE.test(peerId)) {
       if (byId.has(targetId)) {
         if (originStep) stampCurrentTimelineStepInHistory(originStep.stepIndex, originStep.undone);
-        navigate(`/sessions/${targetId}?tab=timeline`);
+        navigate(buildTargetUrl(null));
       } else {
         setActionError('Target session is no longer available.');
       }
@@ -1824,17 +1865,17 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
       );
       if (res.matched && res.stepIndex !== null) {
         if (originStep) stampCurrentTimelineStepInHistory(originStep.stepIndex, originStep.undone);
-        navigate(`/sessions/${targetId}?tab=timeline&step=${res.stepIndex}`);
+        navigate(buildTargetUrl(res.stepIndex));
       } else if (byId.has(targetId)) {
         if (originStep) stampCurrentTimelineStepInHistory(originStep.stepIndex, originStep.undone);
-        navigate(`/sessions/${targetId}?tab=timeline`);
+        navigate(buildTargetUrl(null));
       } else {
         setActionError('Target session is no longer available.');
       }
     } catch {
       if (byId.has(targetId)) {
         if (originStep) stampCurrentTimelineStepInHistory(originStep.stepIndex, originStep.undone);
-        navigate(`/sessions/${targetId}?tab=timeline`);
+        navigate(buildTargetUrl(null));
       } else {
         setActionError('Target session is no longer available.');
       }
@@ -1916,7 +1957,6 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
   const showTimelineSkeleton = useDelayedFlag(tab === 'timeline' && visibleTimelineWindow === null, 120);
   const showTimelineColdLoading = useDelayedFlag(loadingInitial && visibleTimelineWindow !== null, 120);
   const showTasksSkeleton = useDelayedFlag(tab === 'tasks' && tasks === null, 120);
-  const showMessagesSkeleton = useDelayedFlag(tab === 'messages' && messages === null, 120);
   const showArtifactsSkeleton = useDelayedFlag(tab === 'artifacts' && artifacts === null, 120);
   const loadedSeqRange = useMemo(() => {
     if (
@@ -1951,8 +1991,13 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
     <div className="flex flex-col md:flex-row h-full md:h-dvh md:-mb-6">
       {/* Left Conversation Tree Pane */}
       <div
-        className={`${showListOnMobile ? 'flex' : 'hidden'} md:flex flex-col md:w-80 lg:w-96 md:shrink-0 border-r min-h-0 md:h-dvh panel-contain`}
-        style={{ background: 'var(--agy-card)', borderColor: 'var(--agy-border)' }}
+        ref={sidebarPaneRef}
+        className={`${showListOnMobile ? 'flex' : 'hidden'} md:flex flex-col ${sidebarWidth !== null && isDesktopViewport ? '' : 'md:w-80 lg:w-96'} md:shrink-0 border-r min-h-0 md:h-dvh panel-contain`}
+        style={{
+          background: 'var(--agy-card)',
+          borderColor: 'var(--agy-border)',
+          width: isDesktopViewport && sidebarWidth !== null ? `${sidebarWidth}px` : undefined,
+        }}
       >
         <div className="p-3 border-b space-y-2" style={{ borderColor: 'var(--agy-border)' }}>
           <div className="flex items-center justify-between">
@@ -2042,14 +2087,20 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-1.5 min-w-0">
                         <StatusDot status={c.stalled ? 'stuck' : c.status === 'RUNNING' ? 'running' : c.killed ? 'killed' : 'idle'} />
-                        <span
-                          className="text-[13px] font-medium truncate"
-                          style={c.killed ? { color: 'var(--agy-fg-muted)' } : undefined}
+                        <Link
+                          to={`/sessions/${c.id}`}
+                          onClick={(e) => e.stopPropagation()}
+                          className="text-[13px] font-medium truncate hover:underline"
+                          style={c.killed ? { color: 'var(--agy-fg-muted)' } : { color: 'var(--agy-fg)' }}
                         >
                           {c.title}
-                        </span>
+                        </Link>
                       </div>
-                      <span className="text-[10.5px] tabular-nums shrink-0" style={{ color: 'var(--agy-fg-faint)' }}>
+                      <span
+                        className="text-[10.5px] tabular-nums shrink-0"
+                        style={{ color: 'var(--agy-fg-faint)' }}
+                        title={formatShortDateTime(c.lastModifiedTime)}
+                      >
                         {formatRelativeTime(c.lastModifiedTime)}
                       </span>
                     </div>
@@ -2077,16 +2128,67 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                       )}
                       <span className="text-[10.5px] tabular-nums ml-auto inline-flex items-center gap-1" style={{ color: 'var(--agy-fg-faint)' }}>
                         <span>{c.contextMetrics.justCompacted ? 'Compacted' : `${c.contextMetrics.utilizationPct.toFixed(0)}% ctx`}</span>
-                        {c.cumulativeTokens.turns > 0 && (
-                          <>
-                            <span>·</span>
-                            <CacheHitPopover items={c.cacheHitByModel}>
-                              <span style={{ color: hitRateColor(c.contextMetrics.cacheHitPct) }}>
-                                {c.contextMetrics.cacheHitPct.toFixed(0)}% hit
-                              </span>
-                            </CacheHitPopover>
-                          </>
-                        )}
+                        {(c.treeCacheHit || c.cumulativeTokens.turns > 0) && (() => {
+                          if (c.treeCacheHit) {
+                            const tree = c.treeCacheHit;
+                            let selfTurns = 0;
+                            let selfInp = 0;
+                            let selfCr = 0;
+                            for (const m of c.cacheHitByModel) {
+                              selfTurns += m.turns;
+                              selfInp += m.inputTokens;
+                              selfCr += m.cacheReadTokens;
+                            }
+                            const sections: CacheHitSection[] = [];
+                            if (c.cacheHitByModel.length > 0) {
+                              sections.push({
+                                label: 'Parent',
+                                turns: selfTurns,
+                                cacheHitPct: c.contextMetrics.cacheHitPct,
+                                inputTokens: selfInp,
+                                cacheReadTokens: selfCr,
+                                items: c.cacheHitByModel,
+                              });
+                            }
+                            sections.push({
+                              label: `Subagents (${tree.descendantSessionCount})`,
+                              turns: tree.descendantsTurns,
+                              cacheHitPct: tree.descendantsCacheHitPct,
+                              inputTokens: tree.descendantsInputTokens,
+                              cacheReadTokens: tree.descendantsCacheReadTokens,
+                              items: tree.descendantsByModel,
+                            });
+                            return (
+                              <>
+                                <span>·</span>
+                                <CacheHitPopover
+                                  sections={sections}
+                                  title={`Cache Hit · Tree (${tree.sessionCount} sessions)`}
+                                  summary={{
+                                    cacheHitPct: tree.cacheHitPct,
+                                    turns: tree.turns,
+                                    inputTokens: tree.inputTokens,
+                                    cacheReadTokens: tree.cacheReadTokens,
+                                  }}
+                                >
+                                  <span style={{ color: hitRateColor(tree.cacheHitPct) }}>
+                                    {tree.cacheHitPct.toFixed(0)}% tree
+                                  </span>
+                                </CacheHitPopover>
+                              </>
+                            );
+                          }
+                          return (
+                            <>
+                              <span>·</span>
+                              <CacheHitPopover items={c.cacheHitByModel} title="Cache Hit · Session">
+                                <span style={{ color: hitRateColor(c.contextMetrics.cacheHitPct) }}>
+                                  {c.contextMetrics.cacheHitPct.toFixed(0)}% hit
+                                </span>
+                              </CacheHitPopover>
+                            </>
+                          );
+                        })()}
                       </span>
                     </div>
                   </div>
@@ -2096,6 +2198,18 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                   <div className="pl-7 pr-2 pb-1.5 space-y-0.5">
                     {kids.map((k) => {
                       const kSel = k.id === selectedId;
+                      const childTypeLabel =
+                        k.relation === 'side_question'
+                          ? 'side'
+                          : k.relation === 'swarm_worker'
+                            ? 'swarm'
+                            : k.subagentTypeName || 'sub';
+                      const childPopoverTitle =
+                        k.relation === 'side_question'
+                          ? 'Cache Hit · Side Question'
+                          : k.relation === 'swarm_worker'
+                            ? 'Cache Hit · Swarm Worker'
+                            : 'Cache Hit · Subagent';
                       return (
                         <div
                           key={k.id}
@@ -2115,28 +2229,53 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                           <div className="flex items-center justify-between gap-1.5">
                             <span className="flex items-center gap-1.5 min-w-0 text-[12px]">
                               <StatusDot status={k.status === 'RUNNING' ? 'running' : k.killed ? 'killed' : 'idle'} />
-                              <span
-                                className="truncate font-medium"
-                                style={k.killed ? { color: 'var(--agy-fg-muted)' } : undefined}
+                              <Link
+                                to={`/sessions/${k.id}`}
+                                onClick={(e) => e.stopPropagation()}
+                                className="truncate font-medium hover:underline"
+                                style={k.killed ? { color: 'var(--agy-fg-muted)' } : { color: 'var(--agy-fg)' }}
                               >
                                 {k.title}
-                              </span>
+                              </Link>
                             </span>
-                            <span className="text-[10px] tabular-nums shrink-0 inline-flex items-center gap-1" style={{ color: 'var(--agy-fg-faint)' }}>
-                              <span>{k.contextMetrics.justCompacted ? 'cmp' : `${k.contextMetrics.utilizationPct.toFixed(0)}%`}</span>
-                              {k.cumulativeTokens.turns > 0 && (
-                                <CacheHitPopover items={k.cacheHitByModel}>
-                                  <span style={{ color: hitRateColor(k.contextMetrics.cacheHitPct) }}>
-                                    {k.contextMetrics.cacheHitPct.toFixed(0)}%
-                                  </span>
-                                </CacheHitPopover>
-                              )}
+                            <span
+                              className="text-[10px] tabular-nums shrink-0"
+                              style={{ color: 'var(--agy-fg-faint)' }}
+                              title={formatShortDateTime(k.lastModifiedTime)}
+                            >
+                              {formatRelativeTime(k.lastModifiedTime)}
                             </span>
                           </div>
-                          <div className="flex items-center gap-1.5 mt-0.5">
-                            <ModelBadge model={k.latestModel} />
-                            <span className="text-[10px] uppercase" style={{ color: 'var(--agy-fg-faint)' }}>
-                              {k.relation === 'side_question' ? 'side' : k.relation === 'swarm_worker' ? 'swarm' : k.subagentTypeName || 'sub'}
+                          <div className="flex items-center justify-between gap-1.5 mt-0.5">
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <span className="shrink-0">
+                                <ModelBadge model={k.latestModel} />
+                              </span>
+                              <span
+                                className="text-[10px] uppercase truncate"
+                                style={{ color: 'var(--agy-fg-faint)' }}
+                                title={k.subagentTypeName || childTypeLabel}
+                              >
+                                {childTypeLabel}
+                              </span>
+                            </div>
+                            <span className="text-[10px] tabular-nums shrink-0 inline-flex items-center gap-1" style={{ color: 'var(--agy-fg-faint)' }}>
+                              <span title={k.contextMetrics.justCompacted ? 'Compacted' : `${k.contextMetrics.utilizationPct.toFixed(1)}% context`}>
+                                {k.contextMetrics.justCompacted ? 'cmp' : `${k.contextMetrics.utilizationPct.toFixed(0)}%`}
+                              </span>
+                              {k.cumulativeTokens.turns > 0 && (
+                                <>
+                                  <span>·</span>
+                                  <CacheHitPopover items={k.cacheHitByModel} title={childPopoverTitle}>
+                                    <span
+                                      style={{ color: hitRateColor(k.contextMetrics.cacheHitPct) }}
+                                      title={`${k.contextMetrics.cacheHitPct.toFixed(1)}% cache hit`}
+                                    >
+                                      {k.contextMetrics.cacheHitPct.toFixed(0)}%
+                                    </span>
+                                  </CacheHitPopover>
+                                </>
+                              )}
                             </span>
                           </div>
                         </div>
@@ -2148,6 +2287,17 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
             );
           })}
         </div>
+      </div>
+
+      {/* Desktop Sidebar Drag Resize Handle */}
+      <div
+        {...sidebarResizeHandleProps}
+        className="hidden md:flex items-stretch justify-center w-1.5 -ml-[3px] -mr-[3px] z-20 shrink-0 cursor-col-resize select-none group"
+      >
+        <div
+          className={`w-[2px] transition-opacity ${isResizingSidebar ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100'}`}
+          style={{ background: isResizingSidebar ? 'var(--agy-fg-faint)' : 'var(--agy-border-strong)' }}
+        />
       </div>
 
       {/* Right Detail & Inspector Pane */}
@@ -2184,15 +2334,14 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
             <div className={`p-4 md:p-6 max-w-5xl w-full min-w-0 mx-auto space-y-4 inspector-sticky-parent ${showDetailColdLoading ? 'is-revalidating' : ''}`}>
             {/* Mobile back button */}
             <div className="md:hidden">
-              <button
-                type="button"
-                onClick={() => navigate('/sessions')}
+              <Link
+                to="/sessions"
                 className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-[12.5px] font-medium"
                 style={{ background: 'var(--agy-card)', borderColor: 'var(--agy-border)', color: 'var(--agy-fg-2)' }}
               >
                 <ArrowLeft className="w-3.5 h-3.5" />
                 <span>Back to sessions</span>
-              </button>
+              </Link>
             </div>
 
             {/* Header */}
@@ -2566,7 +2715,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                             setJumpRequest(null);
                             autoLoadUnlockAtRef.current = Date.now() + 350;
                           }}
-                          placeholder="Search steps or #num…"
+                          placeholder="Search steps / #42…"
                           title="Search step text, or enter a step number (e.g. 42 or #42)"
                           className="px-2 py-1 rounded-md text-[11.5px] border w-40"
                           style={{ background: 'var(--agy-card)', borderColor: 'var(--agy-border)', color: 'var(--agy-fg)' }}
@@ -3283,6 +3432,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                             onJumpToStep={stableMinimapJump}
                             onLoadFullStep={stableLoadFullStep}
                             onStampHistory={stableStampHistory}
+                            onOpenImage={stableOpenImage}
                             onResolvePeerMessage={stableResolvePeerMessage}
                           />
                         );
@@ -3371,76 +3521,22 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
 
             {/* Tab: Messages */}
             {tab === 'messages' && (
-              <div className="space-y-2 min-h-[200px]">
-                {!messages && (
-                  <div className="space-y-2 min-h-[180px]" aria-label="Loading messages">
-                    {showMessagesSkeleton && (
-                      <>
-                        <div className="h-20 rounded-xl animate-pulse" style={{ background: 'var(--agy-card)' }} />
-                        <div className="h-20 rounded-xl animate-pulse" style={{ background: 'var(--agy-card)' }} />
-                      </>
-                    )}
-                  </div>
-                )}
-                {messages?.length === 0 && (
-                  <div className="p-8 rounded-xl border text-center text-[13px]" style={{ background: 'var(--agy-card)', color: 'var(--agy-fg-faint)' }}>
-                    No inter-agent messages recorded.
-                  </div>
-                )}
-                {messages?.map((m) => {
-                  const senderIsUuid = UUID_LIKE_RE.test(m.sender);
-                  const linkKey = `msg-${m.id}`;
-                  return (
-                  <div key={m.id} className="p-3.5 rounded-xl border space-y-1.5" style={{ background: 'var(--agy-card)' }}>
-                    <div className="flex items-center justify-between gap-2 flex-wrap text-[12px]">
-                      <div className="flex items-center gap-2 flex-wrap">
-                        {senderIsUuid ? (
-                          <button
-                            type="button"
-                            disabled={resolvingLinkKey === linkKey}
-                            title={`Jump to sending step in ${formatPeerLabel(m.sender)}`}
-                            onClick={() =>
-                              void resolveAndJumpToPeerMessage(
-                                linkKey,
-                                m.sender,
-                                'sent',
-                                detail.id,
-                                m.timestamp,
-                                m.content,
-                              )
-                            }
-                            className="font-medium hover:underline cursor-pointer disabled:opacity-60"
-                            style={{ color: 'var(--agy-primary)' }}
-                          >
-                            {resolvingLinkKey === linkKey
-                              ? 'Locating…'
-                              : `${m.title ? `${m.title} · ` : ''}From ${formatPeerLabel(m.sender)} ↗`}
-                          </button>
-                        ) : (
-                          <span className="font-medium">{m.title || `From ${m.sender.slice(0, 8)}`}</span>
-                        )}
-                        {m.undelivered && (
-                          <span className="px-1.5 py-0.5 rounded text-[10px]" style={{ background: 'var(--agy-warning-soft)', color: 'var(--agy-warning)' }}>
-                            undelivered
-                          </span>
-                        )}
-                        {!m.read && !m.undelivered && (
-                          <span className="px-1.5 py-0.5 rounded text-[10px]" style={{ background: 'var(--agy-primary-soft)', color: 'var(--agy-primary)' }}>
-                            unread
-                          </span>
-                        )}
-                      </div>
-                      <span className="text-[11px] tabular-nums" style={{ color: 'var(--agy-fg-faint)' }}>
-                        {formatShortDateTime(m.timestamp)}
-                      </span>
-                    </div>
-                    <pre className="p-2.5 rounded-lg text-[12px] min-w-0 max-w-full overflow-x-auto whitespace-pre-wrap [overflow-wrap:anywhere] max-h-60 overflow-y-auto" style={{ background: 'var(--agy-bg)' }}>
-                      {m.content}
-                    </pre>
-                  </div>
-                  );
-                })}
-              </div>
+              <MessagesTab
+                conversationId={detail.id}
+                swarmId={detail.swarmId}
+                relation={detail.relation}
+                streamVersion={streamVersion}
+                liveRefreshTick={liveRefreshTick}
+                focusStep={msgFocusStep}
+                focusBoardSeq={msgFocusBoardSeq}
+                focusToken={msgFocusToken}
+                resolvingLinkKey={resolvingLinkKey}
+                formatPeerLabel={stableFormatPeerLabel}
+                hasKnownPeer={stableHasKnownPeer}
+                onJumpToLocalStep={stableMinimapJump}
+                onOpenImage={stableOpenImage}
+                onResolveAndJumpToPeerMessage={stableResolvePeerToMessages}
+              />
             )}
 
             {/* Tab: Touched Files */}

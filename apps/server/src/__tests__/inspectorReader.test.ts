@@ -624,3 +624,608 @@ describe('InspectorReader pairing, order=desc, errorsOnly & minimap (Bug #13, FR
     expect(reader.getSteps(cid, { search: '42', order: 'desc' })!.steps.map((s) => s.stepIndex)).toEqual([42, 142, 5]);
   });
 });
+
+describe('InspectorReader unified messages & getFullMessage', () => {
+  const CONV_ID = '11111111-1111-4111-8111-111111111111';
+  const PEER_A = '22222222-2222-4222-8222-222222222222';
+  const PEER_B = '33333333-3333-4333-8333-333333333333';
+  const WORKER_X = '44444444-4444-4444-8444-444444444444';
+
+  function writeJsonl(filePath: string, rows: Record<string, unknown>[]) {
+    writeFileSync(filePath, rows.map((r) => JSON.stringify(r)).join('\n') + '\n');
+  }
+
+  it('merges user/agent prose, outgoing tool calls, batched SYSTEM_MESSAGE, disk dedup, and stubs', () => {
+    const appData = makeTmp();
+    const logsDir = join(appData, 'brain', CONV_ID, '.system_generated', 'logs');
+    const msgDir = join(appData, 'brain', CONV_ID, '.system_generated', 'messages');
+    const undeliveredDir = join(msgDir, 'undelivered');
+    mkdirSync(logsDir, { recursive: true });
+    mkdirSync(undeliveredDir, { recursive: true });
+
+    const longDiskContent = `Full peer report: ${'A'.repeat(2500)}`;
+
+    const compactSteps = [
+      {
+        step_index: 0,
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: '2026-12-27T08:00:00Z',
+        content: '<USER_REQUEST>Build the feature</USER_REQUEST>\n<ADDITIONAL_METADATA>meta info</ADDITIONAL_METADATA>',
+        media: [{ path: '/tmp/shot.png' }],
+      },
+      // Tools-only turn (should NOT emit agent_reply, only send_message + invoke_subagent)
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-27T08:00:05Z',
+        model: 'gemini-4-argon',
+        content: '',
+        tool_calls: [
+          { name: 'send_message', args: { Recipient: JSON.stringify(PEER_A), Message: JSON.stringify('Check tests please') } },
+          {
+            name: 'invoke_subagent',
+            args: {
+              Role: JSON.stringify('Auditor'),
+              TypeName: JSON.stringify('research'),
+              Model: JSON.stringify('gemini-4-hydrogen'),
+              Prompt: JSON.stringify('Audit the module'),
+            },
+          },
+        ],
+        truncated_fields: ['tool_calls'],
+      },
+      {
+        step_index: 2,
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: '2026-12-27T08:00:06Z',
+        content: `Message sent to "${PEER_A}".\nCompleted At: 2026-12-27T08:00:06Z`,
+      },
+      {
+        step_index: 3,
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: '2026-12-27T08:00:07Z',
+        content: `Created the following subagent:\n{\n  "conversationId": "${PEER_B}",\n  "name": "auditor"\n}`,
+      },
+      // Content + tool_calls turn (SHOULD emit agent_reply with hasToolCalls: true)
+      {
+        step_index: 4,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-27T08:00:10Z',
+        model: 'gemini-4-argon',
+        content: 'Working on the audit now.',
+        tool_calls: [{ name: 'read_file', args: { Path: '/tmp/a.ts' } }],
+      },
+      // Rewound/undone step (excluded by default)
+      {
+        step_index: 5,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-27T08:00:11Z',
+        content: 'Rewound draft reply',
+      },
+      {
+        step_index: 5,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-27T08:00:12Z',
+        content: 'Final reply after rewind',
+      },
+      // Batched SYSTEM_MESSAGE containing BOTH a peer message (nanosecond disk match) and a task notice
+      {
+        step_index: 6,
+        type: 'SYSTEM_MESSAGE',
+        status: 'DONE',
+        created_at: '2026-12-27T08:00:21Z',
+        content:
+          `[Message] timestamp=2026-12-27T08:00:20Z sender=${PEER_A} priority=MESSAGE_PRIORITY_HIGH content=Full peer report: truncated...\n\n` +
+          `[Message] timestamp=2026-12-27T08:00:20Z sender=${CONV_ID}/task-7 priority=MESSAGE_PRIORITY_NORMAL content=Task finished ok`,
+        truncated_fields: ['content'],
+      },
+    ];
+    writeJsonl(join(logsDir, 'transcript.jsonl'), compactSteps);
+
+    // Disk message matching peer A with nanosecond timestamp & full untruncated content
+    writeFileSync(
+      join(msgDir, 'disk-peer-a.json'),
+      JSON.stringify({
+        id: 'disk-peer-a',
+        sender: PEER_A,
+        recipient: CONV_ID,
+        priority: 'MESSAGE_PRIORITY_HIGH',
+        timestamp: '2026-12-27T08:00:20.987654321Z',
+        content: longDiskContent,
+        renderDetails: { messageTitle: 'Peer A Report' },
+        sourceMetadata: { conversationId: PEER_A, stepIndex: 42 },
+      }),
+    );
+    // Delivered blank user protobuf stub (MUST be skipped)
+    writeFileSync(
+      join(msgDir, 'stub-delivered.json'),
+      JSON.stringify({
+        id: 'stub-delivered',
+        sender: 'user',
+        recipient: CONV_ID,
+        timestamp: '2026-12-27T08:00:01.000Z',
+        stepPayload: 'base64stub==',
+      }),
+    );
+    // Undelivered blank user protobuf stub (MUST be shown as queued)
+    writeFileSync(
+      join(msgDir, 'stub-queued.json'),
+      JSON.stringify({
+        id: 'stub-queued',
+        sender: 'user',
+        recipient: CONV_ID,
+        timestamp: '2026-12-27T08:00:30.000Z',
+        stepPayload: 'base64queued==',
+      }),
+    );
+    writeFileSync(join(undeliveredDir, 'stub-queued.json'), '{}');
+
+    // Unread system notice only on disk
+    writeFileSync(
+      join(msgDir, 'sys-notice.json'),
+      JSON.stringify({
+        id: 'sys-notice',
+        sender: 'system',
+        recipient: CONV_ID,
+        timestamp: '2026-12-27T08:00:25.000Z',
+        content: '[board] the latest message is #3',
+      }),
+    );
+
+    writeFileSync(
+      join(msgDir, 'read.json'),
+      JSON.stringify({ 'disk-peer-a': true }),
+    );
+
+    const reader = new InspectorReader(appData);
+    const res = reader.listUnifiedMessages(CONV_ID, { order: 'asc' })!;
+
+    // Verify rewound step excluded & delivered stub skipped
+    expect(res.messages.some((m) => m.content.includes('Rewound draft reply'))).toBe(false);
+    expect(res.messages.some((m) => m.id === 'stub-delivered')).toBe(false);
+
+    // Total counts:
+    // user_agent: user_input (step 0) + agent_reply (step 4) + agent_reply (step 5 final) + queued stub = 4
+    // peer: send_message (PEER_A) + invoke_subagent (PEER_B) + disk-peer-a (deduped!) = 3
+    // task: task-7 = 1
+    // system: sys-notice = 1
+    expect(res.counts.all).toBe(9);
+    expect(res.counts.user_agent).toBe(4);
+    expect(res.counts.peer).toBe(3);
+    expect(res.counts.task).toBe(1);
+    expect(res.counts.system).toBe(1);
+    expect(res.counts.conversations).toBe(7); // user_agent + peer
+    expect(res.counts.undelivered).toBe(1); // stub-queued
+    expect(res.counts.unread).toBe(1); // sys-notice (read: false, not undelivered)
+
+    // User input preserves raw envelope (for Raw view + client-side Quoted/Metadata parsing) and keeps mediaCount
+    const userMsg = res.messages.find((m) => m.id === 'step:0')!;
+    expect(userMsg.content).toContain('<USER_REQUEST>Build the feature</USER_REQUEST>');
+    expect(userMsg.content).toContain('<ADDITIONAL_METADATA>meta info</ADDITIONAL_METADATA>');
+    expect(userMsg.mediaCount).toBe(1);
+
+    // Tools-only turn does not emit step:1 agent_reply; content+tool_calls turn emits hasToolCalls: true
+    expect(res.messages.find((m) => m.id === 'step:1')).toBeUndefined();
+    const progressMsg = res.messages.find((m) => m.id === 'step:4')!;
+    expect(progressMsg.kind).toBe('agent_reply');
+    expect(progressMsg.hasToolCalls).toBe(true);
+    expect(progressMsg.model).toBe('gemini-4-argon');
+
+    // Outgoing invoke_subagent extracts spawned conversationId from paired GENERIC result
+    const spawnMsg = res.messages.find((m) => m.kind === 'invoke_subagent')!;
+    expect(spawnMsg.peerId).toBe(PEER_B);
+    expect(spawnMsg.peerName).toBe('Auditor');
+    expect(spawnMsg.title).toBe('Spawned Auditor');
+    expect(spawnMsg.truncated).toBe(true);
+
+    // Deduplicated disk + transcript peer message inherits BOTH disk metadata & local stepIndex/seq + caps preview
+    const peerMsg = res.messages.find((m) => m.id === 'disk-peer-a')!;
+    expect(peerMsg.channel).toBe('peer');
+    expect(peerMsg.direction).toBe('received');
+    expect(peerMsg.peerId).toBe(PEER_A);
+    expect(peerMsg.peerStepIndex).toBe(42);
+    expect(peerMsg.stepIndex).toBe(6);
+    expect(peerMsg.seq).toBe(7);
+    expect(peerMsg.title).toBe('Peer A Report');
+    expect(peerMsg.read).toBe(true);
+    expect(peerMsg.content.length).toBe(2000);
+    expect(peerMsg.contentLength).toBe(longDiskContent.length);
+    expect(peerMsg.truncated).toBe(true);
+
+    // Task notification extracted from the same batched SYSTEM_MESSAGE step
+    const taskMsg = res.messages.find((m) => m.kind === 'task_notification')!;
+    expect(taskMsg.channel).toBe('task');
+    expect(taskMsg.stepIndex).toBe(6);
+
+    // Queued user stub kept with friendly title
+    const queuedMsg = res.messages.find((m) => m.id === 'stub-queued')!;
+    expect(queuedMsg.channel).toBe('user_agent');
+    expect(queuedMsg.undelivered).toBe(true);
+    expect(queuedMsg.title).toBe('Queued user message (pending delivery)');
+
+    // Peer summary includes labels and counts
+    const peerASummary = res.peers.find((p) => p.peerId === PEER_A)!;
+    expect(peerASummary.sentCount).toBe(1);
+    expect(peerASummary.receivedCount).toBe(1);
+    const peerBSummary = res.peers.find((p) => p.peerId === PEER_B)!;
+    expect(peerBSummary.label).toBe('Auditor');
+    expect(peerBSummary.sentCount).toBe(1);
+
+    // Filters: includeUndone=true surfaces rewound reply
+    const withUndone = reader.listUnifiedMessages(CONV_ID, { includeUndone: true })!;
+    expect(withUndone.counts.all).toBe(10);
+    expect(withUndone.messages.some((m) => m.undone && m.content.includes('Rewound draft reply'))).toBe(true);
+
+    // Filters: channel=conversations, direction=sent, peerId, unreadOnly, search, pagination
+    expect(reader.listUnifiedMessages(CONV_ID, { channel: 'conversations' })!.total).toBe(7);
+    expect(reader.listUnifiedMessages(CONV_ID, { channel: 'task,system' })!.total).toBe(2);
+    expect(reader.listUnifiedMessages(CONV_ID, { direction: 'sent' })!.total).toBe(4);
+    expect(reader.listUnifiedMessages(CONV_ID, { peerId: PEER_A })!.total).toBe(2);
+    expect(reader.listUnifiedMessages(CONV_ID, { unreadOnly: true })!.total).toBe(2); // sys-notice + stub-queued
+    expect(reader.listUnifiedMessages(CONV_ID, { search: 'auditor' })!.total).toBe(1);
+    const page = reader.listUnifiedMessages(CONV_ID, { order: 'desc', offset: 1, limit: 2 })!;
+    expect(page.total).toBe(9);
+    expect(page.messages).toHaveLength(2);
+    expect(page.offset).toBe(1);
+    expect(page.limit).toBe(2);
+
+    // Disk cache invalidation when read.json updates
+    const readJsonPath = join(msgDir, 'read.json');
+    const future = new Date(Date.now() + 2000);
+    writeFileSync(readJsonPath, JSON.stringify({ 'disk-peer-a': true, 'sys-notice': true }));
+    utimesSync(readJsonPath, future, future);
+    expect(reader.listUnifiedMessages(CONV_ID, { unreadOnly: true })!.total).toBe(1);
+  });
+
+  it('enriches swarm outgoing tool calls & incoming board notifications and lazily expands full messages', async () => {
+    const appData = makeTmp();
+    const logsDir = join(appData, 'brain', CONV_ID, '.system_generated', 'logs');
+    const msgDir = join(appData, 'brain', CONV_ID, '.system_generated', 'messages');
+    mkdirSync(logsDir, { recursive: true });
+    mkdirSync(msgDir, { recursive: true });
+
+    const fullSendMsg = `Full outgoing brief: ${'B'.repeat(3000)}`;
+    const fullPostMsg = `Full board post: ${'C'.repeat(2800)}`;
+    const fullSwarmBrief = `Full worker brief: ${'D'.repeat(2600)}`;
+
+    const compactSteps = [
+      {
+        step_index: 0,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-27T09:00:00Z',
+        content: '',
+        tool_calls: [
+          { name: 'swarm', args: { action: JSON.stringify('add'), name: JSON.stringify('modeler'), brief: JSON.stringify('truncated brief...') } },
+          { name: 'swarm', args: { action: JSON.stringify('add'), name: JSON.stringify('empty'), brief: JSON.stringify('   ') } },
+          { name: 'post_message', args: { text: JSON.stringify('truncated post...') } },
+          { name: 'send_message', args: { Recipient: JSON.stringify(PEER_A), Message: JSON.stringify('truncated send...') } },
+        ],
+        truncated_fields: ['tool_calls'],
+      },
+      {
+        step_index: 1,
+        type: 'SYSTEM_MESSAGE',
+        status: 'DONE',
+        created_at: '2026-12-27T09:00:10Z',
+        content:
+          '[Message] timestamp=2026-12-27T09:00:09Z sender=system priority=MESSAGE_PRIORITY_HIGH content=[swarm] new board message #12\n\n' +
+          '[Message] timestamp=2026-12-27T09:00:09Z sender=system priority=MESSAGE_PRIORITY_HIGH content=[swarm] new board message #99',
+      },
+    ];
+    const fullSteps = [
+      {
+        step_index: 0,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-27T09:00:00Z',
+        content: '',
+        tool_calls: [
+          { name: 'swarm', args: { action: JSON.stringify('add'), name: JSON.stringify('modeler'), brief: JSON.stringify(fullSwarmBrief) } },
+          { name: 'swarm', args: { action: JSON.stringify('add'), name: JSON.stringify('empty'), brief: JSON.stringify('   ') } },
+          { name: 'post_message', args: { text: JSON.stringify(fullPostMsg) } },
+          { name: 'send_message', args: { Recipient: JSON.stringify(PEER_A), Message: JSON.stringify(fullSendMsg) } },
+        ],
+      },
+      compactSteps[1]!,
+    ];
+    writeJsonl(join(logsDir, 'transcript.jsonl'), compactSteps);
+    writeJsonl(join(logsDir, 'transcript_full.jsonl'), fullSteps);
+
+    writeFileSync(
+      join(msgDir, 'swarm-notif-12.json'),
+      JSON.stringify({
+        id: 'swarm-notif-12',
+        sender: 'system',
+        recipient: CONV_ID,
+        timestamp: '2026-12-27T09:00:09.123456789Z',
+        content: '[swarm] new board message #12',
+        sourceMetadata: { conversationId: WORKER_X, stepIndex: 117 },
+      }),
+    );
+
+    const boardMsg12Text = 'Rigged mesh delivered and verified!';
+    const swarmCtx = {
+      swarmId: 'swarm-1',
+      selfAgentName: 'coordinator',
+      boardMessages: [
+        { seq: 11, agent: 'coordinator', text: 'truncated post...', time: '2026-12-27T09:00:01Z', channel: 'mesh', mentions: [] },
+        { seq: 12, agent: 'modeler', text: boardMsg12Text, time: '2026-12-27T09:00:09Z', channel: 'delivery', mentions: [] },
+      ],
+      boardById: new Map([
+        [12, { seq: 12, agent: 'modeler', text: boardMsg12Text, time: '2026-12-27T09:00:09Z', channel: 'delivery', mentions: [] }],
+      ]),
+      memberConvByName: new Map([['modeler', WORKER_X]]),
+    };
+
+    const reader = new InspectorReader(appData);
+    const res = reader.listUnifiedMessages(CONV_ID, { order: 'asc' }, swarmCtx)!;
+
+    // Empty swarm add brief is skipped
+    expect(res.messages.filter((m) => m.kind === 'swarm_add')).toHaveLength(1);
+    const swarmAdd = res.messages.find((m) => m.kind === 'swarm_add')!;
+    expect(swarmAdd.peerName).toBe('modeler');
+    expect(swarmAdd.peerId).toBe(WORKER_X);
+    expect(swarmAdd.title).toBeNull();
+    expect(swarmAdd.swarmAuthor).toBe('coordinator');
+    expect(swarmAdd.swarmChannel).toBe('general');
+    expect(swarmAdd.truncated).toBe(true);
+
+    const swarmPost = res.messages.find((m) => m.kind === 'swarm_post')!;
+    expect(swarmPost.recipient).toBe('swarm-board');
+    expect(swarmPost.title).toBeNull();
+    expect(swarmPost.swarmAuthor).toBe('coordinator');
+    expect(swarmPost.swarmChannel).toBe('mesh');
+    expect(swarmPost.swarmBoardId).toBe(11);
+    expect(swarmPost.channel).toBe('peer');
+
+    // Enriched board message #12
+    const board12 = res.messages.find((m) => m.swarmBoardId === 12)!;
+    expect(board12.id).toBe('swarm-notif-12');
+    expect(board12.channel).toBe('peer');
+    expect(board12.kind).toBe('swarm_board_message');
+    expect(board12.peerName).toBe('modeler');
+    expect(board12.peerId).toBe(WORKER_X);
+    expect(board12.peerStepIndex).toBe(117);
+    expect(board12.title).toBeNull();
+    expect(board12.swarmAuthor).toBe('modeler');
+    expect(board12.swarmChannel).toBe('delivery');
+    expect(board12.content).toBe(boardMsg12Text);
+    expect(board12.truncated).toBe(false);
+
+    // Missing board message #99 still classified as swarm_board_message with original text
+    const board99 = res.messages.find((m) => m.swarmBoardId === 99)!;
+    expect(board99.channel).toBe('peer');
+    expect(board99.kind).toBe('swarm_board_message');
+    expect(board99.title).toBeNull();
+    expect(board99.swarmChannel).toBe('general');
+    expect(board99.content).toBe('[swarm] new board message #99');
+
+    // Lazy full message expand from transcript_full.jsonl
+    const fullAddRes = await reader.getFullMessage(CONV_ID, 'step:0:tc:0', swarmCtx);
+    expect(fullAddRes?.content).toBe(fullSwarmBrief);
+    expect(fullAddRes?.truncated).toBe(false);
+
+    const fullPostRes = await reader.getFullMessage(CONV_ID, 'step:0:tc:2', swarmCtx);
+    expect(fullPostRes?.content).toBe(fullPostMsg);
+
+    const fullSendRes = await reader.getFullMessage(CONV_ID, 'step:0:tc:3', swarmCtx);
+    expect(fullSendRes?.content).toBe(fullSendMsg);
+
+    // Disk message lookup enriches swarm board content
+    const fullBoardRes = await reader.getFullMessage(CONV_ID, 'swarm-notif-12', swarmCtx);
+    expect(fullBoardRes?.content).toBe(boardMsg12Text);
+
+    // Unknown id returns null
+    expect(await reader.getFullMessage(CONV_ID, 'nonexistent-id', swarmCtx)).toBeNull();
+  });
+
+  it('computes pagination offset and focusMessageId when focusStep is provided', () => {
+    const appData = makeTmp();
+    const logsDir = join(appData, 'brain', CONV_ID, '.system_generated', 'logs');
+    mkdirSync(logsDir, { recursive: true });
+    const rows = Array.from({ length: 6 }, (_, i) => ({
+      step_index: i,
+      type: 'USER_INPUT',
+      status: 'DONE',
+      created_at: `2026-12-27T10:00:0${i}Z`,
+      content: `<USER_REQUEST>msg ${i}</USER_REQUEST>`,
+    }));
+    writeJsonl(join(logsDir, 'transcript.jsonl'), rows);
+
+    const reader = new InspectorReader(appData);
+    // order=desc => [5, 4, 3, 2, 1, 0]; step 1 is at idx 4 => with limit 2, offset = 4
+    const focused = reader.listUnifiedMessages(CONV_ID, { order: 'desc', limit: 2, focusStep: 1 })!;
+    expect(focused.offset).toBe(4);
+    expect(focused.focusMessageId).toBe('step:1');
+    expect(focused.messages.map((m) => m.stepIndex)).toEqual([1, 0]);
+  });
+
+  it('groups thinking traces and summarized tool calls into work_trace items when includeWork is true', async () => {
+    const appData = makeTmp();
+    const logsDir = join(appData, 'brain', CONV_ID, '.system_generated', 'logs');
+    mkdirSync(logsDir, { recursive: true });
+
+    const longThinking = `Deep reasoning: ${'T'.repeat(2400)}`;
+    const compactRows = [
+      {
+        step_index: 0,
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: '2026-12-27T10:00:00Z',
+        content: '<USER_REQUEST>Update sidebar</USER_REQUEST>',
+      },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-27T10:00:02Z',
+        model: 'gemini-4-neon-high',
+        thinking: longThinking.slice(0, 2000),
+        truncated_fields: ['thinking'],
+        tool_calls: [
+          { name: 'read_file', args: { Path: '/workspace/app/SwarmsPage.tsx', StartLine: 10, EndLine: 50 } },
+          { name: 'edit_file', args: { Path: '/workspace/app/SwarmsPage.tsx' } },
+        ],
+      },
+      {
+        step_index: 2,
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: '2026-12-27T10:00:05Z',
+        content: 'Showing lines 10-50 of 500',
+      },
+      {
+        step_index: 3,
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: '2026-12-27T10:00:10Z',
+        content: 'Applied 2 edits (2 replacements) in /workspace/app/SwarmsPage.tsx (+15/-2 lines).',
+      },
+      {
+        step_index: 4,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-27T10:00:12Z',
+        tool_calls: [{ name: 'run_command', args: { toolSummary: 'Build web bundle', CommandLine: 'pnpm build' } }],
+      },
+      {
+        step_index: 5,
+        type: 'GENERIC',
+        status: 'ERROR',
+        exit_code: 1,
+        created_at: '2026-12-27T10:00:20Z',
+        content: 'Build failed',
+      },
+      {
+        step_index: 6,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-27T10:00:25Z',
+        thinking: 'Summarizing result for user',
+        content: 'All done!',
+      },
+      {
+        step_index: 7,
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: '2026-12-27T10:01:00Z',
+        content: '<USER_REQUEST>Quick question</USER_REQUEST>',
+      },
+      {
+        step_index: 8,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-27T10:01:05Z',
+        thinking: 'Direct reply thought',
+        content: 'Quick answer',
+      },
+    ];
+    const fullRows = compactRows.map((r) =>
+      r.step_index === 1 ? { ...r, thinking: longThinking, truncated_fields: [] } : r,
+    );
+    writeJsonl(join(logsDir, 'transcript.jsonl'), compactRows);
+    writeJsonl(join(logsDir, 'transcript_full.jsonl'), fullRows);
+
+    const reader = new InspectorReader(appData);
+
+    // Without includeWork: work_trace excluded, counts.work still reports 2, counts.all excludes work
+    const withoutWork = reader.listUnifiedMessages(CONV_ID, { channel: 'conversations', order: 'asc' })!;
+    expect(withoutWork.counts.all).toBe(4);
+    expect(withoutWork.counts.work).toBe(2);
+    expect(withoutWork.messages.map((m) => m.kind)).toEqual([
+      'user_input',
+      'agent_reply',
+      'user_input',
+      'agent_reply',
+    ]);
+
+    // With includeWork: interleaved chronologically (including same-timestamp thought before direct reply!)
+    const withWork = reader.listUnifiedMessages(CONV_ID, {
+      channel: 'conversations',
+      includeWork: true,
+      order: 'asc',
+    })!;
+    expect(withWork.messages.map((m) => m.kind)).toEqual([
+      'user_input',
+      'work_trace',
+      'agent_reply',
+      'user_input',
+      'work_trace',
+      'agent_reply',
+    ]);
+
+    const work1 = withWork.messages[1]!.workTrace!;
+    expect(withWork.messages[1]!.id).toBe('work:1');
+    expect(work1.startStepIndex).toBe(1);
+    expect(work1.endStepIndex).toBe(6);
+    expect(work1.durationMs).toBe(23_000);
+    expect(work1.summary).toBe('Explored 1 file, edited 1 file, ran 1 command');
+    expect(work1.errorCount).toBe(1);
+    expect(work1.thoughts).toHaveLength(2);
+    expect(work1.thoughts[0]!.truncated).toBe(true);
+    expect(work1.tools).toEqual([
+      expect.objectContaining({ verb: 'Analyzed', label: 'SwarmsPage.tsx #L10-50', category: 'read' }),
+      expect.objectContaining({ verb: 'Edited', label: 'SwarmsPage.tsx', addedLines: 15, removedLines: 2, category: 'edit' }),
+      expect.objectContaining({ verb: 'Ran', label: 'Build web bundle', isError: true, category: 'command' }),
+    ]);
+
+    // Second work block is a thought-only card right before direct reply step 8
+    const work2 = withWork.messages[4]!.workTrace!;
+    expect(work2.tools).toHaveLength(0);
+    expect(work2.thoughts).toHaveLength(1);
+    expect(work2.summary).toBe('Thought');
+
+    // Search matches tool filenames and thinking text
+    const searchHit = reader.listUnifiedMessages(CONV_ID, {
+      channel: 'conversations',
+      includeWork: true,
+      search: 'SwarmsPage.tsx',
+    })!;
+    expect(searchHit.messages).toHaveLength(1);
+    expect(searchHit.messages[0]!.kind).toBe('work_trace');
+
+    // focusStep on step 8 prefers agent_reply over the thought-only work_trace on the same step
+    const focusReply = reader.listUnifiedMessages(CONV_ID, {
+      channel: 'conversations',
+      includeWork: true,
+      focusStep: 8,
+    })!;
+    expect(focusReply.focusMessageId).toBe('step:8');
+
+    // Lazy full thought expand via thought:<seq>
+    const fullThought = await reader.getFullMessage(CONV_ID, 'thought:1');
+    expect(fullThought?.content).toBe(longThinking);
+    expect(fullThought?.truncated).toBe(false);
+  });
+
+  it('keeps interrupting queued USER_INPUT in causal transcript order even when its created_at precedes finishing tools', () => {
+    const appData = makeTmp();
+    const logsDir = join(appData, 'brain', CONV_ID, '.system_generated', 'logs');
+    mkdirSync(logsDir, { recursive: true });
+    writeJsonl(join(logsDir, 'transcript.jsonl'), [
+      { step_index: 10, type: 'USER_INPUT', status: 'DONE', created_at: '2026-12-27T10:25:21Z', content: '<USER_REQUEST>First prompt</USER_REQUEST>' },
+      { step_index: 11, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-27T10:25:22Z', tool_calls: [{ name: 'edit_file', args: { Path: '/a.ts' } }] },
+      { step_index: 12, type: 'GENERIC', status: 'DONE', created_at: '2026-12-27T10:26:01Z', content: 'Made 1 replacement (+1/-0 lines).' },
+      // Queued by user at 10:25:50Z (before step 12 finished at 10:26:01Z), delivered at step 13
+      { step_index: 13, type: 'USER_INPUT', status: 'DONE', created_at: '2026-12-27T10:25:50Z', content: '<USER_REQUEST>Clarification mid-run</USER_REQUEST>' },
+      { step_index: 14, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-27T10:26:05Z', tool_calls: [{ name: 'run_command', args: { toolSummary: 'Build' } }] },
+      { step_index: 15, type: 'GENERIC', status: 'DONE', created_at: '2026-12-27T10:26:10Z', content: 'ok' },
+      { step_index: 16, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-27T10:26:12Z', content: 'Done!' },
+    ]);
+
+    const reader = new InspectorReader(appData);
+    const asc = reader.listUnifiedMessages(CONV_ID, { channel: 'conversations', includeWork: true, order: 'asc' })!;
+    expect(asc.messages.map((m) => m.id)).toEqual(['step:0', 'work:1', 'step:3', 'work:4', 'step:6']);
+
+    const desc = reader.listUnifiedMessages(CONV_ID, { channel: 'conversations', includeWork: true, order: 'desc' })!;
+    expect(desc.messages.map((m) => m.id)).toEqual(['step:6', 'work:4', 'step:3', 'work:1', 'step:0']);
+  });
+});

@@ -8,6 +8,7 @@ import type {
   ConversationRelation,
   ConversationSummary,
   HealthzResponse,
+  ModelCacheHitStats,
   ModelsCatalogResponse,
   ProjectInfo,
   PulseAlert,
@@ -23,6 +24,7 @@ import type {
   SwarmSummary,
   SystemHealthResponse,
   TokenTotals,
+  TreeCacheHitStats,
   UsageAnalyticsKpis,
   UsageAnalyticsResponse,
 } from '@agy-dashboard/shared';
@@ -36,7 +38,7 @@ import {
   computeUsageAnalytics,
 } from './readers/analyticsEngine.js';
 import { HealthReader } from './readers/healthReader.js';
-import { InspectorReader } from './readers/inspectorReader.js';
+import { InspectorReader, type SwarmMessageContext } from './readers/inspectorReader.js';
 import { ModelCatalogManager } from './readers/modelCatalog.js';
 import { readAllAnnotations, readAllProjects, readAllSubagentMetas } from './readers/subagentReader.js';
 import { SwarmReader } from './readers/swarmReader.js';
@@ -127,6 +129,117 @@ function addTokens(dst: TokenTotals, src: TokenTotals): void {
   dst.turns += src.turns;
 }
 
+export function computeTreeCacheHitRollups(convById: Map<string, ConversationSummary>): void {
+  const collectDescendants = (rootId: string): ConversationSummary[] => {
+    const seen = new Set<string>([rootId]);
+    const out: ConversationSummary[] = [];
+    const queue: string[] = [];
+    const root = convById.get(rootId);
+    if (!root) return out;
+    for (const cid of [...root.childIds, ...root.sideQuestionIds]) {
+      if (!seen.has(cid)) {
+        seen.add(cid);
+        queue.push(cid);
+      }
+    }
+    while (queue.length > 0) {
+      const id = queue.shift()!;
+      const node = convById.get(id);
+      if (!node) continue;
+      out.push(node);
+      for (const cid of [...node.childIds, ...node.sideQuestionIds]) {
+        if (!seen.has(cid)) {
+          seen.add(cid);
+          queue.push(cid);
+        }
+      }
+    }
+    return out;
+  };
+
+  for (const c of convById.values()) {
+    const descendants = collectDescendants(c.id);
+    if (descendants.length === 0) {
+      delete c.treeCacheHit;
+      continue;
+    }
+
+    const descByModelMap = new Map<string, ModelCacheHitStats>();
+    let descendantSessionCount = 0;
+    let descendantsTurns = 0;
+    let descendantsInputTokens = 0;
+    let descendantsCacheReadTokens = 0;
+
+    for (const d of descendants) {
+      let dTurns = 0;
+      for (const m of d.cacheHitByModel) {
+        if (m.turns <= 0) continue;
+        dTurns += m.turns;
+        descendantsTurns += m.turns;
+        descendantsInputTokens += m.inputTokens;
+        descendantsCacheReadTokens += m.cacheReadTokens;
+
+        const existing = descByModelMap.get(m.model);
+        if (existing) {
+          existing.turns += m.turns;
+          existing.inputTokens += m.inputTokens;
+          existing.cacheReadTokens += m.cacheReadTokens;
+          existing.outputTokens += m.outputTokens;
+          existing.nonCachedAndOutput += m.nonCachedAndOutput;
+          existing.estimatedUsd += m.estimatedUsd;
+        } else {
+          descByModelMap.set(m.model, { ...m });
+        }
+      }
+      if (dTurns > 0) descendantSessionCount += 1;
+    }
+
+    if (descendantSessionCount === 0 || descendantsTurns === 0) {
+      delete c.treeCacheHit;
+      continue;
+    }
+
+    const descendantsByModel: ModelCacheHitStats[] = [];
+    for (const agg of descByModelMap.values()) {
+      const prompt = agg.inputTokens + agg.cacheReadTokens;
+      agg.cacheHitPct = prompt > 0 ? Math.round((agg.cacheReadTokens / prompt) * 1000) / 10 : 0;
+      descendantsByModel.push(agg);
+    }
+    descendantsByModel.sort((a, b) => b.turns - a.turns || b.nonCachedAndOutput - a.nonCachedAndOutput);
+
+    let selfTurns = 0;
+    let selfInputTokens = 0;
+    let selfCacheReadTokens = 0;
+    for (const m of c.cacheHitByModel) {
+      if (m.turns <= 0) continue;
+      selfTurns += m.turns;
+      selfInputTokens += m.inputTokens;
+      selfCacheReadTokens += m.cacheReadTokens;
+    }
+
+    const treeTurns = selfTurns + descendantsTurns;
+    const treeInputTokens = selfInputTokens + descendantsInputTokens;
+    const treeCacheReadTokens = selfCacheReadTokens + descendantsCacheReadTokens;
+    const treePrompt = treeInputTokens + treeCacheReadTokens;
+    const descPrompt = descendantsInputTokens + descendantsCacheReadTokens;
+
+    const rollup: TreeCacheHitStats = {
+      cacheHitPct: treePrompt > 0 ? Math.round((treeCacheReadTokens / treePrompt) * 1000) / 10 : 0,
+      turns: treeTurns,
+      inputTokens: treeInputTokens,
+      cacheReadTokens: treeCacheReadTokens,
+      sessionCount: descendantSessionCount + (selfTurns > 0 ? 1 : 0),
+      descendantSessionCount,
+      descendantsCacheHitPct: descPrompt > 0 ? Math.round((descendantsCacheReadTokens / descPrompt) * 1000) / 10 : 0,
+      descendantsTurns,
+      descendantsInputTokens,
+      descendantsCacheReadTokens,
+      descendantsByModel,
+    };
+    c.treeCacheHit = rollup;
+  }
+}
+
 export class DashboardState {
   public readonly config: AppConfig;
   public readonly modelCatalog: ModelCatalogManager;
@@ -146,6 +259,7 @@ export class DashboardState {
   private swarmSummaries: SwarmSummary[] = [];
   private swarmDetails = new Map<string, SwarmDetail>();
   private swarmBoards = new Map<string, SwarmBoardMessage[]>();
+  private workerToSwarm = new Map<string, { swarmId: string; swarmTitle: string; agentName: string }>();
   private projects: ProjectInfo[] = [];
 
   private sseListeners = new Set<(stateVersion: number) => void>();
@@ -233,6 +347,7 @@ export class DashboardState {
     this.swarmSummaries = swarmResult.summaries;
     this.swarmDetails = swarmResult.details;
     this.swarmBoards = swarmResult.boards;
+    this.workerToSwarm = swarmResult.workerToSwarm;
 
     // Prune deleted conversations from transcript index cache
     this.transcriptIndexer.prune(allIds);
@@ -425,6 +540,7 @@ export class DashboardState {
       return total;
     };
     for (const id of convById.keys()) computeRollup(id);
+    computeTreeCacheHitRollups(convById);
 
     this.conversations = [...convById.values()].sort((a, b) =>
       b.lastModifiedTime.localeCompare(a.lastModifiedTime),
@@ -588,6 +704,33 @@ export class DashboardState {
 
   getSwarmDetail(id: string): SwarmDetail | null {
     return this.swarmDetails.get(id) ?? null;
+  }
+
+  getSwarmContextForConversation(convId: string): SwarmMessageContext | undefined {
+    const workerInfo = this.workerToSwarm.get(convId);
+    const detail = this.swarmDetails.get(convId) ?? (workerInfo ? this.swarmDetails.get(workerInfo.swarmId) : undefined);
+    if (!detail) return undefined;
+    const messages = this.swarmBoards.get(detail.id) ?? [];
+    const boardById = new Map<number, SwarmBoardMessage>();
+    for (const msg of messages) {
+      boardById.set(msg.seq, msg);
+    }
+    const memberConvByName = new Map<string, string>();
+    for (const member of detail.members) {
+      if (member.name && member.conversationId) {
+        memberConvByName.set(member.name, member.conversationId);
+        memberConvByName.set(member.name.toLowerCase(), member.conversationId);
+      }
+    }
+    const selfAgentName =
+      workerInfo?.agentName || (detail.coordinatorConvId === convId ? 'coordinator' : null);
+    return {
+      swarmId: detail.id,
+      boardById,
+      memberConvByName,
+      selfAgentName,
+      boardMessages: messages,
+    };
   }
 
   getSwarmBoard(id: string, opts?: { channel?: string; agent?: string; q?: string; limit?: number; beforeSeq?: number }) {

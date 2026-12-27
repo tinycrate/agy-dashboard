@@ -497,7 +497,7 @@ export function ContextBrowserTab({
                 setSearch(e.target.value);
                 setFlatLimit(INITIAL_FLAT_LIMIT);
               }}
-              placeholder="Search title, tool, path, or preview…"
+              placeholder="Search title, tool, or path…"
               aria-label="Search context items"
               className="pl-8 pr-2.5 py-1 rounded-lg border text-[12px] w-56 max-w-full"
               style={{ background: 'var(--agy-card)', borderColor: 'var(--agy-border)', color: 'var(--agy-fg)' }}

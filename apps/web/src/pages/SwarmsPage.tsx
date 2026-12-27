@@ -16,14 +16,16 @@ import {
   Users,
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Link, useNavigate, useParams } from 'react-router-dom';
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { ContextGauge } from '../components/ContextGauge';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { LightboxDialog } from '../components/LightboxDialog';
+import { MarkdownView } from '../components/MarkdownView';
 import { ModelBadge } from '../components/ModelBadge';
 import { StatusDot } from '../components/StatusDot';
-import { apiFetch, apiFetchSWR, getCached } from '../lib/api';
+import { apiFetch, apiFetchSWR, getBasePath, getCached } from '../lib/api';
 import { useDelayedFlag } from '../lib/useDelayedFlag';
+import { useResizableSidebar } from '../lib/useResizableSidebar';
 import { formatRelativeTime, formatShortDateTime } from '../lib/format';
 
 interface SwarmsPageProps {
@@ -63,6 +65,7 @@ function swarmStatusDot(s: SwarmSummary): 'error' | 'stuck' | 'running' | 'idle'
 
 export function SwarmsPage({ streamVersion }: SwarmsPageProps) {
   const { id: routeId } = useParams();
+  const [searchParams] = useSearchParams();
   const navigate = useNavigate();
 
   const [isDesktop, setIsDesktop] = useState<boolean>(() =>
@@ -70,6 +73,12 @@ export function SwarmsPage({ streamVersion }: SwarmsPageProps) {
       ? window.matchMedia('(min-width: 768px)').matches
       : true,
   );
+  const {
+    paneRef: sidebarPaneRef,
+    width: sidebarWidth,
+    isDragging: isResizingSidebar,
+    handleProps: sidebarResizeHandleProps,
+  } = useResizableSidebar<HTMLElement>({ storageKey: 'agy-swarms-sidebar-w' });
   useEffect(() => {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
     const mq = window.matchMedia('(min-width: 768px)');
@@ -124,13 +133,49 @@ export function SwarmsPage({ streamVersion }: SwarmsPageProps) {
   const hasLoadedOlderRef = useRef(false);
   hasLoadedOlderRef.current = olderMessages.length > 0;
   const [boardOrder, setBoardOrder] = useState<BoardOrder>(readInitialBoardOrder);
-  const [tab, setTab] = useState<SwarmTab>('overview');
+  const [tab, setTab] = useState<SwarmTab>(() => {
+    const t = searchParams.get('tab');
+    if (t === 'overview' || t === 'roster' || t === 'board' || t === 'graph' || t === 'screenshots') return t;
+    if (searchParams.get('msg')) return 'board';
+    return 'overview';
+  });
   const [channel, setChannel] = useState('all');
   const [agentFilter, setAgentFilter] = useState('');
   const [boardQuery, setBoardQuery] = useState('');
   const [debouncedBoardQuery, setDebouncedBoardQuery] = useState('');
   const [hoveredNode, setHoveredNode] = useState<string | null>(null);
   const [lightbox, setLightbox] = useState<{ src: string; caption: string } | null>(null);
+  const [pendingMsgSeq, setPendingMsgSeq] = useState<number | null>(() => {
+    const raw = searchParams.get('msg');
+    return raw && /^\d+$/.test(raw) ? Number.parseInt(raw, 10) : null;
+  });
+  const [flashMsgSeq, setFlashMsgSeq] = useState<number | null>(null);
+  const boardMsgRefs = useRef<Map<number, HTMLDivElement>>(new Map());
+  const flashMsgTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (flashMsgTimerRef.current !== null) window.clearTimeout(flashMsgTimerRef.current);
+    };
+  }, []);
+
+  // Sync deep-link ?tab=...&msg=... query params on navigation
+  const searchParamsStr = searchParams.toString();
+  useEffect(() => {
+    const rawMsg = searchParams.get('msg');
+    const msgNum = rawMsg && /^\d+$/.test(rawMsg) ? Number.parseInt(rawMsg, 10) : null;
+    const t = searchParams.get('tab');
+    if (msgNum !== null) {
+      setTab('board');
+      setChannel('all');
+      setAgentFilter('');
+      setBoardQuery('');
+      setDebouncedBoardQuery('');
+      setPendingMsgSeq(msgNum);
+    } else if (t === 'overview' || t === 'roster' || t === 'board' || t === 'graph' || t === 'screenshots') {
+      setTab(t);
+    }
+  }, [activeId, searchParamsStr, searchParams]);
 
   // Reset filters and hover state whenever the active swarm changes (keep prior board mounted while cold-fetching)
   useEffect(() => {
@@ -280,6 +325,46 @@ export function SwarmsPage({ streamVersion }: SwarmsPageProps) {
     [mergedMessages, boardOrder],
   );
 
+  const memberConvByName = useMemo(() => {
+    const map = new Map<string, string>();
+    if (!detail) return map;
+    if (detail.coordinatorConvId) {
+      map.set('coordinator', detail.coordinatorConvId);
+    }
+    for (const m of detail.members) {
+      if (m.name && m.conversationId) {
+        map.set(m.name.toLowerCase(), m.conversationId);
+      }
+    }
+    return map;
+  }, [detail]);
+
+  // Scroll to and flash deep-linked board message (?msg=<seq>), paging back if needed
+  useEffect(() => {
+    if (pendingMsgSeq === null || tab !== 'board' || !activeId) return;
+    if (mergedMessages.some((m) => m.seq === pendingMsgSeq)) {
+      const targetSeq = pendingMsgSeq;
+      setPendingMsgSeq(null);
+      window.requestAnimationFrame(() => {
+        const el = boardMsgRefs.current.get(targetSeq);
+        if (el) {
+          el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          el.focus({ preventScroll: true });
+        }
+        setFlashMsgSeq(targetSeq);
+        if (flashMsgTimerRef.current !== null) window.clearTimeout(flashMsgTimerRef.current);
+        flashMsgTimerRef.current = window.setTimeout(() => setFlashMsgSeq(null), 1450);
+      });
+      return;
+    }
+    if (board === null) return;
+    if (mergedMessages.length > 0 && pendingMsgSeq < mergedMessages[0]!.seq && hasMoreOlder && !loadingOlder) {
+      void loadOlderMessages();
+    } else if (!hasMoreOlder) {
+      setPendingMsgSeq(null);
+    }
+  }, [pendingMsgSeq, tab, activeId, mergedMessages, board, hasMoreOlder, loadingOlder]);
+
   const toggleBoardOrder = () => {
     setBoardOrder((prev) => {
       const next: BoardOrder = prev === 'desc' ? 'asc' : 'desc';
@@ -423,8 +508,13 @@ export function SwarmsPage({ streamVersion }: SwarmsPageProps) {
     <div className="flex flex-col md:flex-row h-full md:h-dvh md:-mb-6">
       {/* Left Split-Pane Swarm List */}
       <aside
-        className={`${showListOnMobile ? 'flex' : 'hidden'} md:flex flex-col md:w-80 lg:w-96 md:shrink-0 border-r min-h-0 md:h-dvh`}
-        style={{ background: 'var(--agy-card)', borderColor: 'var(--agy-border)' }}
+        ref={sidebarPaneRef}
+        className={`${showListOnMobile ? 'flex' : 'hidden'} md:flex flex-col ${sidebarWidth !== null && isDesktop ? '' : 'md:w-80 lg:w-96'} md:shrink-0 border-r min-h-0 md:h-dvh`}
+        style={{
+          background: 'var(--agy-card)',
+          borderColor: 'var(--agy-border)',
+          width: isDesktop && sidebarWidth !== null ? `${sidebarWidth}px` : undefined,
+        }}
       >
         <div className="p-3 border-b space-y-2.5 shrink-0" style={{ borderColor: 'var(--agy-border)' }}>
           <div className="flex items-center justify-between gap-2">
@@ -496,11 +586,10 @@ export function SwarmsPage({ streamVersion }: SwarmsPageProps) {
               const isSel = s.id === activeId;
               const ts = s.lastMessageAt || s.createdAt;
               return (
-                <button
+                <Link
                   key={s.id}
-                  type="button"
-                  onClick={() => navigate(`/swarms/${s.id}`)}
-                  className="w-full text-left px-3 py-2.5 transition-colors cursor-pointer space-y-1"
+                  to={`/swarms/${s.id}`}
+                  className="block w-full text-left px-3 py-2.5 transition-colors cursor-pointer space-y-1"
                   style={{ background: isSel ? 'var(--agy-primary-soft)' : 'transparent' }}
                 >
                   <div className="flex items-center gap-2 min-w-0">
@@ -539,12 +628,23 @@ export function SwarmsPage({ streamVersion }: SwarmsPageProps) {
                       )}
                     </div>
                   </div>
-                </button>
+                </Link>
               );
             })
           )}
         </div>
       </aside>
+
+      {/* Desktop Sidebar Drag Resize Handle */}
+      <div
+        {...sidebarResizeHandleProps}
+        className="hidden md:flex items-stretch justify-center w-1.5 -ml-[3px] -mr-[3px] z-20 shrink-0 cursor-col-resize select-none group"
+      >
+        <div
+          className={`w-[2px] transition-opacity ${isResizingSidebar ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100'}`}
+          style={{ background: isResizingSidebar ? 'var(--agy-fg-faint)' : 'var(--agy-border-strong)' }}
+        />
+      </div>
 
       {/* Right Detail Pane */}
       <div className={`${showListOnMobile ? 'hidden md:flex' : 'flex'} flex-1 flex-col min-w-0 md:h-dvh md:overflow-y-auto relative`}>
@@ -555,15 +655,14 @@ export function SwarmsPage({ streamVersion }: SwarmsPageProps) {
         )}
         <div className={`p-4 md:p-6 max-w-6xl w-full mx-auto space-y-4 ${showDetailColdLoading ? 'is-revalidating' : ''}`}>
           <div className="md:hidden">
-            <button
-              type="button"
-              onClick={() => navigate('/swarms')}
+            <Link
+              to="/swarms"
               className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-[12.5px] font-medium cursor-pointer"
               style={{ background: 'var(--agy-card)', borderColor: 'var(--agy-border)', color: 'var(--agy-fg-2)' }}
             >
               <ArrowLeft className="w-3.5 h-3.5" />
               <span>Back to swarms</span>
-            </button>
+            </Link>
           </div>
 
           {!detail && detailError && (
@@ -924,8 +1023,23 @@ export function SwarmsPage({ streamVersion }: SwarmsPageProps) {
                     {loadingOlder ? 'Loading older messages…' : 'Load older messages'}
                   </button>
                 )}
-                {displayedMessages.map((msg) => (
-                  <div key={msg.seq} className="p-3.5 rounded-xl border space-y-1.5" style={{ background: 'var(--agy-card)' }}>
+                {displayedMessages.map((msg) => {
+                  const isFlashing = flashMsgSeq === msg.seq;
+                  const senderConvId = memberConvByName.get(msg.agent.toLowerCase()) ?? null;
+                  const senderMsgUrl = senderConvId
+                    ? `/sessions/${encodeURIComponent(senderConvId)}?tab=messages&boardSeq=${msg.seq}`
+                    : null;
+                  return (
+                  <div
+                    key={msg.seq}
+                    ref={(el) => {
+                      if (el) boardMsgRefs.current.set(msg.seq, el);
+                      else boardMsgRefs.current.delete(msg.seq);
+                    }}
+                    tabIndex={-1}
+                    className={`p-3.5 rounded-xl border space-y-2 outline-none ${isFlashing ? 'agy-jump-flash' : ''}`}
+                    style={{ background: 'var(--agy-card)' }}
+                  >
                     <div className="flex items-center justify-between gap-2 text-[12px]">
                       <div className="flex items-center gap-2">
                         <span className="font-mono font-semibold" style={{ color: 'var(--agy-primary)' }}>
@@ -940,15 +1054,43 @@ export function SwarmsPage({ streamVersion }: SwarmsPageProps) {
                           </span>
                         )}
                       </div>
-                      <span className="text-[11px] tabular-nums" style={{ color: 'var(--agy-fg-faint)' }} title={formatShortDateTime(msg.time)}>
-                        {formatRelativeTime(msg.time)}
-                      </span>
+                      {senderMsgUrl ? (
+                        <Link
+                          to={senderMsgUrl}
+                          onClick={(e) => {
+                            if (
+                              detail &&
+                              e.button === 0 &&
+                              !e.metaKey &&
+                              !e.ctrlKey &&
+                              !e.shiftKey &&
+                              !e.altKey &&
+                              typeof window !== 'undefined'
+                            ) {
+                              const bp = getBasePath();
+                              window.history.replaceState(
+                                window.history.state,
+                                '',
+                                `${bp}/swarms/${encodeURIComponent(detail.id)}?tab=board&msg=${msg.seq}`,
+                              );
+                            }
+                          }}
+                          className="text-[11px] tabular-nums hover:underline"
+                          style={{ color: 'var(--agy-fg-faint)' }}
+                          title={`${formatShortDateTime(msg.time)} · Open #${msg.seq} in @${msg.agent}'s Messages`}
+                        >
+                          {formatRelativeTime(msg.time)}
+                        </Link>
+                      ) : (
+                        <span className="text-[11px] tabular-nums" style={{ color: 'var(--agy-fg-faint)' }} title={formatShortDateTime(msg.time)}>
+                          {formatRelativeTime(msg.time)}
+                        </span>
+                      )}
                     </div>
-                    <pre className="whitespace-pre-wrap break-words text-[12.5px] leading-relaxed font-sans" style={{ color: 'var(--agy-fg-2)' }}>
-                      {msg.text}
-                    </pre>
+                    <MarkdownView content={msg.text} compact />
                   </div>
-                ))}
+                  );
+                })}
                 {boardOrder === 'desc' && hasMoreOlder && displayedMessages.length > 0 && (
                   <button
                     type="button"

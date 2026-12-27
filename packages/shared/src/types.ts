@@ -42,6 +42,26 @@ export interface ModelCacheHitStats {
   estimatedUsd: number;
 }
 
+export interface TreeCacheHitStats {
+  /** Weighted cache hit % across self + all descendants (excl. compactions) */
+  cacheHitPct: number;
+  /** Hit-eligible turns across self + all descendants */
+  turns: number;
+  inputTokens: number;
+  cacheReadTokens: number;
+  /** Number of sessions in the tree (self + descendants) with >= 1 hit-eligible turn */
+  sessionCount: number;
+  /** Number of descendant sessions with >= 1 hit-eligible turn */
+  descendantSessionCount: number;
+  /** Weighted cache hit % across descendant sessions only (excl. self) */
+  descendantsCacheHitPct: number;
+  descendantsTurns: number;
+  descendantsInputTokens: number;
+  descendantsCacheReadTokens: number;
+  /** Per-model cache hit stats aggregated across descendant sessions only */
+  descendantsByModel: ModelCacheHitStats[];
+}
+
 export interface ContextPoint {
   stepIndex: number;
   seq?: number;
@@ -105,6 +125,7 @@ export interface ConversationSummary {
   latestModel: string | null;
   modelsUsed: string[];
   cacheHitByModel: ModelCacheHitStats[];
+  treeCacheHit?: TreeCacheHitStats;
   latestActivity: string | null;
   activeBackgroundTask: string | null;
   stalled: boolean;
@@ -227,6 +248,125 @@ export interface AgentMessageItem {
   content: string;
   read: boolean;
   undelivered: boolean;
+}
+
+export type MessageChannel = 'user_agent' | 'peer' | 'task' | 'system' | 'work';
+export type MessageDirection = 'sent' | 'received';
+export type MessageKind =
+  | 'user_input'
+  | 'agent_reply'
+  | 'send_message'
+  | 'invoke_subagent'
+  | 'peer_message'
+  | 'swarm_post'
+  | 'swarm_add'
+  | 'swarm_board_message'
+  | 'task_notification'
+  | 'system_notice'
+  | 'work_trace';
+
+export type WorkToolCategory = 'read' | 'edit' | 'write' | 'command' | 'task' | 'search' | 'other';
+
+export interface WorkTraceToolItem {
+  stepIndex: number;
+  seq: number;
+  toolName: string;
+  category: WorkToolCategory;
+  verb: string;
+  label: string;
+  addedLines?: number;
+  removedLines?: number;
+  isError?: boolean;
+}
+
+export interface WorkTraceThoughtItem {
+  stepIndex: number;
+  seq: number;
+  text: string;
+  charCount: number;
+  truncated: boolean;
+  model?: string | null;
+}
+
+export interface WorkTraceData {
+  durationMs: number | null;
+  startStepIndex: number;
+  endStepIndex: number;
+  summary: string;
+  tools: WorkTraceToolItem[];
+  thoughts: WorkTraceThoughtItem[];
+  errorCount: number;
+}
+
+export interface UnifiedMessageItem {
+  id: string;
+  channel: MessageChannel;
+  direction: MessageDirection;
+  kind: MessageKind;
+  timestamp: string;
+  sender: string;
+  recipient: string;
+  peerId: string | null;
+  peerName?: string | null;
+  peerStepIndex: number | null;
+  title: string | null;
+  content: string;
+  contentLength: number;
+  truncated: boolean;
+  stepIndex: number | null;
+  seq: number | null;
+  undone?: boolean;
+  priority?: string;
+  read?: boolean;
+  undelivered?: boolean;
+  model?: string | null;
+  hasToolCalls?: boolean;
+  mediaCount?: number;
+  mediaPaths?: string[];
+  swarmBoardId?: number | null;
+  swarmChannel?: string | null;
+  swarmAuthor?: string | null;
+  workTrace?: WorkTraceData;
+}
+
+export interface MessagesPeerSummary {
+  peerId: string;
+  label?: string | null;
+  sentCount: number;
+  receivedCount: number;
+  lastTimestamp: string;
+}
+
+export interface MessagesResponse {
+  conversationId: string;
+  total: number;
+  offset: number;
+  limit: number;
+  order: 'asc' | 'desc';
+  counts: {
+    all: number;
+    conversations: number;
+    user_agent: number;
+    peer: number;
+    task: number;
+    system: number;
+    work: number;
+    sent: number;
+    received: number;
+    unread: number;
+    undelivered: number;
+  };
+  peers: MessagesPeerSummary[];
+  messages: UnifiedMessageItem[];
+  swarmId?: string | null;
+  focusMessageId?: string | null;
+}
+
+export interface FullMessageResponse {
+  conversationId: string;
+  id: string;
+  content: string;
+  truncated: boolean;
 }
 
 export interface BrainArtifact {

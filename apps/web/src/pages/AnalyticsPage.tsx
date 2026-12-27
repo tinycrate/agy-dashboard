@@ -476,7 +476,16 @@ export function AnalyticsPage({ streamVersion }: AnalyticsPageProps) {
             <div className="p-3.5 rounded-xl border" style={{ background: 'var(--agy-card)' }}>
               <div className="text-[12px]" style={{ color: 'var(--agy-fg-muted)' }}>KV Cache Hit Rate</div>
               <div className="mt-0.5">
-                <CacheHitPopover items={cacheHitItems} title="Per-Model Hit Rate (window)">
+                <CacheHitPopover
+                  items={cacheHitItems}
+                  title="Cache Hit · Window"
+                  summary={{
+                    cacheHitPct: data.kpis.cacheHitPct,
+                    turns: data.kpis.turns,
+                    inputTokens: data.kpis.inputTokens,
+                    cacheReadTokens: data.kpis.cacheReadTokens,
+                  }}
+                >
                   <span className="text-[24px] font-semibold tabular-nums" style={{ color: hitRateColor(data.kpis.cacheHitPct) }}>
                     {data.kpis.cacheHitPct.toFixed(1)}%
                   </span>

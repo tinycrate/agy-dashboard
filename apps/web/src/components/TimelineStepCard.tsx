@@ -6,12 +6,16 @@ import { formatShortDateTime, formatTokens } from '../lib/format';
 import {
   estimateContentTokens,
   isDefaultMarkdownStep,
+  parseUserInputEnvelope,
   prepareMarkdownContent,
 } from '../lib/markdownHelpers';
 import { MarkdownView } from './MarkdownView';
 import { ModelBadge } from './ModelBadge';
+import { UserInputExtras } from './UserInputExtras';
 
 const UUID_LIKE_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const isPlainLeftClick = (e: MouseEvent): boolean =>
+  e.button === 0 && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey;
 
 function unwrapToolArg(raw: unknown): string {
   if (typeof raw !== 'string') return '';
@@ -91,6 +95,7 @@ export interface TimelineStepCardProps {
   onJumpToStep: (stepIndex: number, seq?: number) => void;
   onLoadFullStep: (stepIndex: number, seq: number) => void;
   onStampHistory: (stepIndex: number, undone?: boolean) => void;
+  onOpenImage?: (src: string, caption: string) => void;
   onResolvePeerMessage: (
     linkKey: string,
     targetId: string,
@@ -130,6 +135,7 @@ export const TimelineStepCard = memo(function TimelineStepCard({
   onJumpToStep,
   onLoadFullStep,
   onStampHistory,
+  onOpenImage,
   onResolvePeerMessage,
 }: TimelineStepCardProps) {
   const isModelSwitch = Boolean(prevModel && s.model && s.model !== prevModel);
@@ -192,12 +198,15 @@ export const TimelineStepCard = memo(function TimelineStepCard({
           );
         } else {
           links.push(
-            <button
+            <Link
               key={linkKey}
-              type="button"
-              disabled={resolvingLinkKey === linkKey}
+              to={`/sessions/${encodeURIComponent(recipientId)}?tab=timeline`}
+              aria-disabled={resolvingLinkKey === linkKey || undefined}
               title={`Jump to received message in ${peerLabel}`}
-              onClick={() =>
+              onClick={(e) => {
+                if (!isPlainLeftClick(e)) return;
+                e.preventDefault();
+                if (resolvingLinkKey === linkKey) return;
                 onResolvePeerMessage(
                   linkKey,
                   recipientId,
@@ -206,9 +215,9 @@ export const TimelineStepCard = memo(function TimelineStepCard({
                   resMeta?.completedAt ?? s.createdAt ?? undefined,
                   msgSnippet,
                   { stepIndex: s.stepIndex, undone: s.undone },
-                )
-              }
-              className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md border text-[11px] font-medium hover:opacity-90 cursor-pointer disabled:opacity-60"
+                );
+              }}
+              className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-md border text-[11px] font-medium hover:opacity-90 ${resolvingLinkKey === linkKey ? 'opacity-60 pointer-events-none' : ''}`}
               style={{
                 background: 'var(--agy-bg)',
                 borderColor: 'var(--agy-border)',
@@ -221,7 +230,7 @@ export const TimelineStepCard = memo(function TimelineStepCard({
               <span className="hover:underline">
                 {resolvingLinkKey === linkKey ? 'Locating…' : `→ To ${peerLabel} ↗`}
               </span>
-            </button>,
+            </Link>,
           );
         }
       });
@@ -283,12 +292,15 @@ export const TimelineStepCard = memo(function TimelineStepCard({
           );
         } else {
           links.push(
-            <button
+            <Link
               key={linkKey}
-              type="button"
-              disabled={resolvingLinkKey === linkKey}
+              to={`/sessions/${encodeURIComponent(recipientId)}?tab=timeline`}
+              aria-disabled={resolvingLinkKey === linkKey || undefined}
               title={`Jump to received message in ${peerLabel}`}
-              onClick={() =>
+              onClick={(e) => {
+                if (!isPlainLeftClick(e)) return;
+                e.preventDefault();
+                if (resolvingLinkKey === linkKey) return;
                 onResolvePeerMessage(
                   linkKey,
                   recipientId,
@@ -297,9 +309,9 @@ export const TimelineStepCard = memo(function TimelineStepCard({
                   completedAt,
                   msgSnippet,
                   { stepIndex: s.stepIndex, undone: s.undone },
-                )
-              }
-              className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md border text-[11px] font-medium hover:opacity-90 cursor-pointer disabled:opacity-60"
+                );
+              }}
+              className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-md border text-[11px] font-medium hover:opacity-90 ${resolvingLinkKey === linkKey ? 'opacity-60 pointer-events-none' : ''}`}
               style={{
                 background: 'var(--agy-bg)',
                 borderColor: 'var(--agy-border)',
@@ -312,7 +324,7 @@ export const TimelineStepCard = memo(function TimelineStepCard({
               <span className="hover:underline">
                 {resolvingLinkKey === linkKey ? 'Locating…' : `→ To ${peerLabel} ↗`}
               </span>
-            </button>,
+            </Link>,
           );
         }
       }
@@ -322,12 +334,15 @@ export const TimelineStepCard = memo(function TimelineStepCard({
         const senderLabel = formatPeerLabel(meta.sender);
         const linkKey = `recv-${s.seq}`;
         links.push(
-          <button
+          <Link
             key={linkKey}
-            type="button"
-            disabled={resolvingLinkKey === linkKey}
+            to={`/sessions/${encodeURIComponent(meta.sender)}?tab=timeline`}
+            aria-disabled={resolvingLinkKey === linkKey || undefined}
             title={`Jump to sending step in ${senderLabel}`}
-            onClick={() =>
+            onClick={(e) => {
+              if (!isPlainLeftClick(e)) return;
+              e.preventDefault();
+              if (resolvingLinkKey === linkKey) return;
               onResolvePeerMessage(
                 linkKey,
                 meta.sender,
@@ -336,9 +351,9 @@ export const TimelineStepCard = memo(function TimelineStepCard({
                 meta.timestamp ?? s.createdAt ?? undefined,
                 meta.content,
                 { stepIndex: s.stepIndex, undone: s.undone },
-              )
-            }
-            className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md border text-[11px] font-medium hover:opacity-90 cursor-pointer disabled:opacity-60"
+              );
+            }}
+            className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-md border text-[11px] font-medium hover:opacity-90 ${resolvingLinkKey === linkKey ? 'opacity-60 pointer-events-none' : ''}`}
             style={{
               background: 'var(--agy-bg)',
               borderColor: 'var(--agy-border)',
@@ -351,7 +366,7 @@ export const TimelineStepCard = memo(function TimelineStepCard({
             <span className="hover:underline">
               {resolvingLinkKey === linkKey ? 'Locating…' : `← From ${senderLabel} ↗`}
             </span>
-          </button>,
+          </Link>,
         );
       }
     }
@@ -650,23 +665,39 @@ export const TimelineStepCard = memo(function TimelineStepCard({
           </div>
         )}
 
-        {hasContent && (
-          shouldRenderMd ? (
-            <div
-              className={`p-2.5 rounded-lg min-w-0 max-w-full overflow-x-auto ${heightCapClass}`}
-              style={{ background: 'var(--agy-bg)' }}
-            >
-              <MarkdownView content={prepareMarkdownContent(displayContent, s.type)} compact />
-            </div>
-          ) : (
+        {hasContent && (() => {
+          const userEnvelope = s.type === 'USER_INPUT' ? parseUserInputEnvelope(displayContent) : null;
+          if (shouldRenderMd) {
+            const mdText = userEnvelope ? userEnvelope.body : prepareMarkdownContent(displayContent, s.type);
+            return (
+              <div className="space-y-2 min-w-0 max-w-full">
+                {mdText.trim().length > 0 && (
+                  <div
+                    className={`p-2.5 rounded-lg min-w-0 max-w-full overflow-x-auto ${heightCapClass}`}
+                    style={{ background: 'var(--agy-bg)' }}
+                  >
+                    <MarkdownView content={mdText} compact />
+                  </div>
+                )}
+                {userEnvelope && (
+                  <UserInputExtras
+                    envelope={userEnvelope}
+                    mediaPaths={s.mediaPaths}
+                    onOpenImage={onOpenImage}
+                  />
+                )}
+              </div>
+            );
+          }
+          return (
             <pre
               className={`p-2.5 rounded-lg text-[12px] min-w-0 max-w-full overflow-x-auto whitespace-pre-wrap [overflow-wrap:anywhere] ${heightCapClass}`}
               style={{ background: 'var(--agy-bg)', color: 'var(--agy-fg-2)' }}
             >
               {displayContent}
             </pre>
-          )
-        )}
+          );
+        })()}
 
         {isTruncatedContent && (
           <button
