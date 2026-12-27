@@ -39,6 +39,7 @@ const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif']);
 const MARKDOWN_EXTS = new Set(['.md', '.markdown', '.txt']);
 const MAX_PARSED_CACHE = 4;
 const MAX_DISK_MESSAGES_CACHE = 4;
+const MAX_PEER_STEP_MAP_CACHE = 64;
 const MAX_FULL_STEP_CHARS = 512_000;
 const MESSAGE_PREVIEW_MAX_CHARS = 2_000;
 const SYSTEM_MESSAGE_HEADER_RE = /\[Message\]\s+timestamp=([^\s\]]+)\s+sender=([^\s\]]+)(?:\s+priority=([^\s\]]+))?\s+content=/gi;
@@ -1063,6 +1064,65 @@ interface ContextRulesCacheEntry {
   rules: ContextRuleInfo[];
 }
 
+function parseResultToPlannerStepMap(raw: string): Map<number, number> {
+  const entries: Array<{ stepIndex: number; plannerStepIndex: number | null }> = [];
+  let prevStepIndex: number | null = null;
+  let pendingToolCount = 0;
+  let pendingPlannerStepIndex: number | null = null;
+  let pendingIdx = 0;
+
+  for (const line of raw.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    let obj: { step_index?: unknown; type?: unknown; tool_calls?: unknown };
+    try {
+      obj = JSON.parse(trimmed) as { step_index?: unknown; type?: unknown; tool_calls?: unknown };
+    } catch {
+      continue;
+    }
+    if (typeof obj.step_index !== 'number' || !Number.isFinite(obj.step_index)) continue;
+    const stepIndex = obj.step_index;
+    const stepType = typeof obj.type === 'string' ? obj.type : '';
+
+    if (prevStepIndex !== null && stepIndex <= prevStepIndex) {
+      pendingToolCount = 0;
+      pendingPlannerStepIndex = null;
+      pendingIdx = 0;
+    }
+    prevStepIndex = stepIndex;
+
+    let plannerStepIndex: number | null = null;
+    if (stepType === 'PLANNER_RESPONSE') {
+      pendingToolCount = Array.isArray(obj.tool_calls) ? obj.tool_calls.length : 0;
+      pendingPlannerStepIndex = stepIndex;
+      pendingIdx = 0;
+    } else if (stepType === 'USER_INPUT') {
+      pendingToolCount = 0;
+      pendingPlannerStepIndex = null;
+      pendingIdx = 0;
+    } else if (stepType === 'GENERIC') {
+      if (pendingIdx < pendingToolCount && pendingPlannerStepIndex !== null) {
+        plannerStepIndex = pendingPlannerStepIndex;
+      }
+      pendingIdx += 1;
+    }
+    entries.push({ stepIndex, plannerStepIndex });
+  }
+
+  // O(N) reverse pass: prefer active (non-undone) steps, matching parseTranscriptAscending
+  const map = new Map<number, number>();
+  let minActive = Infinity;
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const e = entries[i]!;
+    if (e.stepIndex >= minActive) continue;
+    minActive = e.stepIndex;
+    if (e.plannerStepIndex !== null) {
+      map.set(e.stepIndex, e.plannerStepIndex);
+    }
+  }
+  return map;
+}
+
 /**
  * Strictly ON-DEMAND reader. Keeps only a tiny bounded LRU cache (4 transcripts)
  * for instant pagination & sort-order toggles without blowing 24/7 idle RAM.
@@ -1073,6 +1133,7 @@ export class InspectorReader {
   private diskMessagesCache = new Map<string, DiskMessagesCacheEntry>();
   private compositionCache = new Map<string, CompositionCacheEntry>();
   private contextRulesCache = new Map<string, ContextRulesCacheEntry>();
+  private peerStepMapCache = new Map<string, { sig: string; map: Map<number, number> }>();
 
   constructor(appDataDir: string) {
     this.appDataDir = appDataDir;
@@ -1109,6 +1170,67 @@ export class InspectorReader {
     } catch {
       return null;
     }
+  }
+
+  private resolveSourceStepIndex(peerConvId: string | null, rawStepIndex: number | null): number | null {
+    if (!peerConvId || rawStepIndex === null || !this.assertValidConvId(peerConvId)) {
+      return rawStepIndex;
+    }
+    const transcriptPath = join(
+      this.appDataDir,
+      'brain',
+      peerConvId,
+      '.system_generated',
+      'logs',
+      'transcript.jsonl',
+    );
+    if (!existsSync(transcriptPath)) return rawStepIndex;
+    let sig = '';
+    try {
+      const st = statSync(transcriptPath);
+      sig = `${peerConvId}:${st.size}:${st.mtimeMs}`;
+    } catch {
+      return rawStepIndex;
+    }
+
+    const parsed = this.parsedCache.get(peerConvId);
+    if (parsed && parsed.sig === sig) {
+      let fallback: StepItem | undefined;
+      for (const s of parsed.steps) {
+        if (s.stepIndex !== rawStepIndex) continue;
+        if (!s.undone) {
+          return s.type === 'GENERIC' && typeof s.pairedPlannerStepIndex === 'number'
+            ? s.pairedPlannerStepIndex
+            : rawStepIndex;
+        }
+        fallback ??= s;
+      }
+      if (fallback && fallback.type === 'GENERIC' && typeof fallback.pairedPlannerStepIndex === 'number') {
+        return fallback.pairedPlannerStepIndex;
+      }
+      return rawStepIndex;
+    }
+
+    const cached = this.peerStepMapCache.get(peerConvId);
+    if (cached && cached.sig === sig) {
+      this.peerStepMapCache.delete(peerConvId);
+      this.peerStepMapCache.set(peerConvId, cached);
+      return cached.map.get(rawStepIndex) ?? rawStepIndex;
+    }
+
+    let map: Map<number, number>;
+    try {
+      map = parseResultToPlannerStepMap(readFileSync(transcriptPath, 'utf-8'));
+    } catch {
+      return rawStepIndex;
+    }
+    this.peerStepMapCache.set(peerConvId, { sig, map });
+    while (this.peerStepMapCache.size > MAX_PEER_STEP_MAP_CACHE) {
+      const oldestKey = this.peerStepMapCache.keys().next().value;
+      if (oldestKey !== undefined) this.peerStepMapCache.delete(oldestKey);
+      else break;
+    }
+    return map.get(rawStepIndex) ?? rawStepIndex;
   }
 
   private loadParsed(convId: string): {
@@ -2416,6 +2538,13 @@ export class InspectorReader {
       ...allSteps.filter((s) => !s.undone),
       ...(includeUndone ? allSteps.filter((s) => s.undone) : []),
     ];
+    // Map paired GENERIC tool-result stepIndex -> emitted message card id (sourceMetadata.stepIndex points to the GENERIC step)
+    const resultStepToMsgId = new Map<number, string>();
+    const recordResultStep = (resMeta: { stepIndex: number } | undefined, msgId: string) => {
+      if (resMeta && !resultStepToMsgId.has(resMeta.stepIndex)) {
+        resultStepToMsgId.set(resMeta.stepIndex, msgId);
+      }
+    };
 
     let prevUndonePhase = false;
     for (const s of orderedSteps) {
@@ -2538,8 +2667,10 @@ export class InspectorReader {
             const recipient = unwrapArgString(tc.args?.Recipient).trim();
             const message = unwrapArgString(tc.args?.Message);
             const peerId = CONV_UUID_RE.test(recipient) ? recipient : null;
+            const msgId = `step:${s.seq}:tc:${idx}`;
+            recordResultStep(resMeta, msgId);
             pushItem({
-              id: `step:${s.seq}:tc:${idx}`,
+              id: msgId,
               channel: 'peer',
               direction: 'sent',
               kind: 'send_message',
@@ -2570,8 +2701,10 @@ export class InspectorReader {
             }
             const peerName = role || typeName || null;
             const title = role ? `Spawned ${role}` : `Spawned ${typeName || 'subagent'}`;
+            const msgId = `step:${s.seq}:tc:${idx}`;
+            recordResultStep(resMeta, msgId);
             pushItem({
-              id: `step:${s.seq}:tc:${idx}`,
+              id: msgId,
               channel: 'peer',
               direction: 'sent',
               kind: 'invoke_subagent',
@@ -2599,8 +2732,10 @@ export class InspectorReader {
             const matchedBoard = matchSwarmBoardEntry(swarmCtx, selfAuthor, text, tcTs);
             const swarmChannel =
               matchedBoard?.channel || explicitChannel || chanTagMatch?.[1] || 'general';
+            const msgId = `step:${s.seq}:tc:${idx}`;
+            recordResultStep(resMeta, msgId);
             pushItem({
-              id: `step:${s.seq}:tc:${idx}`,
+              id: msgId,
               channel: 'peer',
               direction: 'sent',
               kind: 'swarm_post',
@@ -2629,8 +2764,10 @@ export class InspectorReader {
             const peerId = lookupSwarmMemberId(swarmCtx, name);
             const selfAuthor = swarmCtx?.selfAgentName ?? null;
             const matchedBoard = matchSwarmBoardEntry(swarmCtx, selfAuthor, brief, tcTs);
+            const msgId = `step:${s.seq}:tc:${idx}`;
+            recordResultStep(resMeta, msgId);
             pushItem({
-              id: `step:${s.seq}:tc:${idx}`,
+              id: msgId,
               channel: 'peer',
               direction: 'sent',
               kind: 'swarm_add',
@@ -2930,6 +3067,12 @@ export class InspectorReader {
     if (opts?.focusStep !== undefined && Number.isFinite(opts.focusStep) && opts.offset === undefined) {
       let idx = filtered.findIndex((m) => m.kind !== 'work_trace' && m.stepIndex === opts.focusStep);
       if (idx < 0) {
+        const mappedMsgId = resultStepToMsgId.get(opts.focusStep);
+        if (mappedMsgId) {
+          idx = filtered.findIndex((m) => m.id === mappedMsgId);
+        }
+      }
+      if (idx < 0) {
         idx = filtered.findIndex(
           (m) =>
             m.workTrace !== undefined &&
@@ -2959,14 +3102,20 @@ export class InspectorReader {
     }
 
     const paged = filtered.slice(offset, offset + limit).map((m) => {
-      if (m.content.length > MESSAGE_PREVIEW_MAX_CHARS) {
-        return {
-          ...m,
-          content: m.content.slice(0, MESSAGE_PREVIEW_MAX_CHARS),
-          truncated: true,
-        };
-      }
-      return m;
+      const resolvedPeerStep =
+        m.peerId && m.peerStepIndex !== null
+          ? this.resolveSourceStepIndex(m.peerId, m.peerStepIndex)
+          : m.peerStepIndex;
+      const needsTrunc = m.content.length > MESSAGE_PREVIEW_MAX_CHARS;
+      const needsPeerStep = resolvedPeerStep !== m.peerStepIndex;
+      if (!needsTrunc && !needsPeerStep) return m;
+      return {
+        ...m,
+        ...(needsPeerStep ? { peerStepIndex: resolvedPeerStep } : {}),
+        ...(needsTrunc
+          ? { content: m.content.slice(0, MESSAGE_PREVIEW_MAX_CHARS), truncated: true }
+          : {}),
+      };
     });
 
     return {

@@ -1228,4 +1228,97 @@ describe('InspectorReader unified messages & getFullMessage', () => {
     const desc = reader.listUnifiedMessages(CONV_ID, { channel: 'conversations', includeWork: true, order: 'desc' })!;
     expect(desc.messages.map((m) => m.id)).toEqual(['step:6', 'work:4', 'step:3', 'work:1', 'step:0']);
   });
+
+  it('maps GENERIC sourceMetadata.stepIndex back to owning PLANNER_RESPONSE step for both peerStepIndex and focusStep', () => {
+    const appData = makeTmp();
+    const PEER_ID = '54fc328e-085a-4e8a-8dcc-748af74fecde';
+    const convLogs = join(appData, 'brain', CONV_ID, '.system_generated', 'logs');
+    const convMsgs = join(appData, 'brain', CONV_ID, '.system_generated', 'messages');
+    const peerLogs = join(appData, 'brain', PEER_ID, '.system_generated', 'logs');
+    mkdirSync(convLogs, { recursive: true });
+    mkdirSync(convMsgs, { recursive: true });
+    mkdirSync(peerLogs, { recursive: true });
+
+    // Peer transcript with a rewind, a single send_message (offset 1), and a parallel tool call (offset 2)
+    writeJsonl(join(peerLogs, 'transcript.jsonl'), [
+      { step_index: 1020, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-25T19:45:00Z', tool_calls: [{ name: 'read_file', args: { Path: '/old.ts' } }] },
+      { step_index: 1021, type: 'GENERIC', status: 'DONE', created_at: '2026-12-25T19:45:01Z', content: 'old result' },
+      // Rewound back to 1020
+      { step_index: 1020, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-25T19:45:10Z', tool_calls: [{ name: 'read_file', args: { Path: '/a.ts' } }, { name: 'send_message', args: { Recipient: CONV_ID, Message: 'Parallel report' } }] },
+      { step_index: 1021, type: 'GENERIC', status: 'DONE', created_at: '2026-12-25T19:45:11Z', content: 'read ok' },
+      { step_index: 1022, type: 'GENERIC', status: 'DONE', created_at: '2026-12-25T19:45:12Z', content: 'Message sent' },
+      { step_index: 1023, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-25T19:45:48Z', tool_calls: [{ name: 'send_message', args: { Recipient: CONV_ID, Message: 'Single report' } }] },
+      { step_index: 1024, type: 'GENERIC', status: 'DONE', created_at: '2026-12-25T19:45:52Z', content: 'Message sent' },
+    ]);
+
+    writeJsonl(join(convLogs, 'transcript.jsonl'), [
+      {
+        step_index: 1495,
+        type: 'SYSTEM_MESSAGE',
+        status: 'DONE',
+        created_at: '2026-12-25T19:45:12Z',
+        content: `[Message] timestamp=2026-12-25T19:45:12Z sender=${PEER_ID} priority=MESSAGE_PRIORITY_HIGH content=Parallel report`,
+      },
+      {
+        step_index: 1496,
+        type: 'SYSTEM_MESSAGE',
+        status: 'DONE',
+        created_at: '2026-12-25T19:45:53Z',
+        content: `[Message] timestamp=2026-12-25T19:45:53Z sender=${PEER_ID} priority=MESSAGE_PRIORITY_HIGH content=Single report`,
+      },
+    ]);
+
+    writeFileSync(
+      join(convMsgs, 'msg-parallel.json'),
+      JSON.stringify({
+        id: 'msg-parallel',
+        sender: PEER_ID,
+        recipient: CONV_ID,
+        priority: 'MESSAGE_PRIORITY_HIGH',
+        timestamp: '2026-12-25T19:45:12Z',
+        content: 'Parallel report',
+        sourceMetadata: { conversationId: PEER_ID, stepIndex: 1022 },
+      }),
+    );
+    writeFileSync(
+      join(convMsgs, 'msg-single.json'),
+      JSON.stringify({
+        id: 'msg-single',
+        sender: PEER_ID,
+        recipient: CONV_ID,
+        priority: 'MESSAGE_PRIORITY_HIGH',
+        timestamp: '2026-12-25T19:45:53Z',
+        content: 'Single report',
+        sourceMetadata: { conversationId: PEER_ID, stepIndex: 1024 },
+      }),
+    );
+
+    const reader = new InspectorReader(appData);
+    // Cold peer lookup via lightweight peerStepMapCache
+    const resCold = reader.listUnifiedMessages(CONV_ID, { channel: 'peer', order: 'asc' })!;
+    expect(resCold.messages.find((m) => m.id === 'msg-parallel')?.peerStepIndex).toBe(1020);
+    expect(resCold.messages.find((m) => m.id === 'msg-single')?.peerStepIndex).toBe(1023);
+
+    // Direct focusStep targeting GENERIC result steps (1022 and 1024) resolves to the owning send_message cards
+    const focusParallel = reader.listUnifiedMessages(PEER_ID, {
+      channel: 'peer',
+      includeWork: true,
+      focusStep: 1022,
+    })!;
+    expect(focusParallel.focusMessageId).toBe('step:2:tc:1');
+    expect(focusParallel.messages.find((m) => m.id === focusParallel.focusMessageId)?.stepIndex).toBe(1020);
+
+    const focusSingle = reader.listUnifiedMessages(PEER_ID, {
+      channel: 'peer',
+      includeWork: true,
+      focusStep: 1024,
+    })!;
+    expect(focusSingle.focusMessageId).toBe('step:5:tc:0');
+    expect(focusSingle.messages.find((m) => m.id === focusSingle.focusMessageId)?.stepIndex).toBe(1023);
+
+    // Warm peer lookup via parsedCache returns the exact same mapped steps
+    const resWarm = reader.listUnifiedMessages(CONV_ID, { channel: 'peer', order: 'asc' })!;
+    expect(resWarm.messages.find((m) => m.id === 'msg-parallel')?.peerStepIndex).toBe(1020);
+    expect(resWarm.messages.find((m) => m.id === 'msg-single')?.peerStepIndex).toBe(1023);
+  });
 });
