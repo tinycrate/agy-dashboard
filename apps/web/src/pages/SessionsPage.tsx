@@ -1956,7 +1956,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
       >
         <div className="p-3 border-b space-y-2" style={{ borderColor: 'var(--agy-border)' }}>
           <div className="flex items-center justify-between">
-            <h1 className="text-[15px] font-semibold">Sessions</h1>
+            <h1 className="text-[16px] font-semibold tracking-tight">Sessions</h1>
             <span className="text-[11.5px] tabular-nums" style={{ color: 'var(--agy-fg-faint)' }}>
               {topLevel.length} trees · {list.length} total
             </span>
@@ -2041,8 +2041,13 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                   <div className="flex-1 min-w-0">
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-1.5 min-w-0">
-                        <StatusDot status={c.stalled ? 'stuck' : c.status === 'RUNNING' ? 'running' : 'idle'} />
-                        <span className="text-[13px] font-medium truncate">{c.title}</span>
+                        <StatusDot status={c.stalled ? 'stuck' : c.status === 'RUNNING' ? 'running' : c.killed ? 'killed' : 'idle'} />
+                        <span
+                          className="text-[13px] font-medium truncate"
+                          style={c.killed ? { color: 'var(--agy-fg-muted)' } : undefined}
+                        >
+                          {c.title}
+                        </span>
                       </div>
                       <span className="text-[10.5px] tabular-nums shrink-0" style={{ color: 'var(--agy-fg-faint)' }}>
                         {formatRelativeTime(c.lastModifiedTime)}
@@ -2051,7 +2056,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                     <div className="flex items-center gap-1.5 flex-wrap mt-1">
                       <ModelBadge model={c.latestModel} />
                       {c.isMultiModel && (
-                        <span className="text-[10px] px-1 py-0.5 rounded font-medium" style={{ background: 'rgba(34, 211, 238, 0.14)', color: '#22d3ee' }}>
+                        <span className="text-[10px] px-1 py-0.5 rounded font-medium" style={{ background: 'var(--agy-info-soft)', color: 'var(--agy-info)' }}>
                           {c.modelsUsed.some((m) => /orchestrator|worker/i.test(m)) ? 'orch' : 'multi'}
                         </span>
                       )}
@@ -2110,7 +2115,12 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                           <div className="flex items-center justify-between gap-1.5">
                             <span className="flex items-center gap-1.5 min-w-0 text-[12px]">
                               <StatusDot status={k.status === 'RUNNING' ? 'running' : k.killed ? 'killed' : 'idle'} />
-                              <span className="truncate font-medium">{k.title}</span>
+                              <span
+                                className="truncate font-medium"
+                                style={k.killed ? { color: 'var(--agy-fg-muted)' } : undefined}
+                              >
+                                {k.title}
+                              </span>
                             </span>
                             <span className="text-[10px] tabular-nums shrink-0 inline-flex items-center gap-1" style={{ color: 'var(--agy-fg-faint)' }}>
                               <span>{k.contextMetrics.justCompacted ? 'cmp' : `${k.contextMetrics.utilizationPct.toFixed(0)}%`}</span>
@@ -2173,14 +2183,17 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
             )}
             <div className={`p-4 md:p-6 max-w-5xl w-full min-w-0 mx-auto space-y-4 inspector-sticky-parent ${showDetailColdLoading ? 'is-revalidating' : ''}`}>
             {/* Mobile back button */}
-            <button
-              type="button"
-              onClick={() => navigate('/sessions')}
-              className="md:hidden inline-flex items-center gap-1.5 text-[12.5px]"
-              style={{ color: 'var(--agy-primary)' }}
-            >
-              <ArrowLeft className="w-4 h-4" /> Back to sessions
-            </button>
+            <div className="md:hidden">
+              <button
+                type="button"
+                onClick={() => navigate('/sessions')}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-[12.5px] font-medium"
+                style={{ background: 'var(--agy-card)', borderColor: 'var(--agy-border)', color: 'var(--agy-fg-2)' }}
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+                <span>Back to sessions</span>
+              </button>
+            </div>
 
             {/* Header */}
             <div className="space-y-2">
@@ -2188,11 +2201,11 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                 <div className="min-w-0">
                   <div className="flex items-center gap-2 flex-wrap">
                     <StatusDot status={detail.stalled ? 'stuck' : detail.status === 'RUNNING' ? 'running' : detail.killed ? 'killed' : 'idle'} />
-                    <h2 className="text-[18px] font-semibold tracking-tight break-words">{detail.title}</h2>
+                    <h2 className="text-[20px] font-semibold tracking-tight break-words">{detail.title}</h2>
                     {detail.isMultiModel && (
                       <span
                         className="text-[10.5px] px-1.5 py-0.5 rounded font-medium"
-                        style={{ background: 'rgba(34, 211, 238, 0.14)', color: '#22d3ee' }}
+                        style={{ background: 'var(--agy-info-soft)', color: 'var(--agy-info)' }}
                       >
                         {detail.modelsUsed.some((m) => /orchestrator|worker/i.test(m)) ? 'Orchestrator' : 'Multi-model'}
                       </span>
@@ -2297,7 +2310,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
               <div className="p-3 rounded-xl border" style={{ background: 'var(--agy-card)' }}>
                 <div className="text-[11px]" style={{ color: 'var(--agy-fg-muted)' }}>Session Turns</div>
-                <div className="text-[17px] font-semibold tabular-nums mt-0.5">{detail.cumulativeTokens.turns}</div>
+                <div className="text-[17px] font-semibold tabular-nums mt-0.5">{detail.cumulativeTokens.turns.toLocaleString()}</div>
               </div>
               <div className="p-3 rounded-xl border" style={{ background: 'var(--agy-card)' }}>
                 <div className="text-[11px]" style={{ color: 'var(--agy-fg-muted)' }}>Session Non-Cached+Out</div>
@@ -2843,7 +2856,12 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                                       <div className="min-w-0">
                                         <Link to={`/sessions/${ch.id}`} className="flex items-center gap-2 font-medium hover:underline">
                                           <StatusDot status={ch.status === 'RUNNING' ? 'running' : ch.killed ? 'killed' : 'idle'} />
-                                          <span className="truncate max-w-[220px]">{ch.title}</span>
+                                          <span
+                                            className="truncate max-w-[220px]"
+                                            style={ch.killed ? { color: 'var(--agy-fg-muted)' } : undefined}
+                                          >
+                                            {ch.title}
+                                          </span>
                                         </Link>
                                         <div className="text-[10.5px] truncate max-w-[240px] mt-0.5 tabular-nums" style={{ color: 'var(--agy-fg-faint)' }}>
                                           {ch.status === 'RUNNING' ? (
@@ -2900,7 +2918,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                                         <div className="flex items-center justify-between gap-2 flex-wrap text-[12px]">
                                           <span className="font-semibold flex items-center gap-2">
                                             <StatusDot status={ch.status === 'RUNNING' ? 'running' : ch.killed ? 'killed' : 'idle'} />
-                                            <span>{ch.title}</span>
+                                            <span style={ch.killed ? { color: 'var(--agy-fg-muted)' } : undefined}>{ch.title}</span>
                                           </span>
                                           <div className="flex items-center gap-3 text-[11.5px]">
                                             <Link
@@ -2959,7 +2977,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                           {detail.cacheHitByModel.map((m) => (
                             <tr key={m.model} className="text-[12.5px]">
                               <td className="py-2 px-2"><ModelBadge model={m.model} short={false} /></td>
-                              <td className="py-2 px-2 text-right tabular-nums" data-label="Turns">{m.turns}</td>
+                              <td className="py-2 px-2 text-right tabular-nums" data-label="Turns">{m.turns.toLocaleString()}</td>
                               <td className="py-2 px-2 text-right tabular-nums" data-label="Non-Cached+Out">{formatTokens(m.nonCachedAndOutput)}</td>
                               <td className="py-2 px-2 text-right tabular-nums" data-label="Est. USD">{formatUsd(m.estimatedUsd)}</td>
                               <td className="py-2 px-2 text-right tabular-nums" data-label="Cache Hit %">

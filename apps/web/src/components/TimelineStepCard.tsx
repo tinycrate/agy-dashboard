@@ -465,14 +465,14 @@ export const TimelineStepCard = memo(function TimelineStepCard({
   return (
     <div className={`min-w-0 ${deferRender ? 'cv-auto-step' : ''}`}>
       {(isModelSwitch || isHandoff) && (
-        <div className="my-1 px-3 py-1 text-[10.5px] font-medium flex items-center gap-2" style={{ color: '#22d3ee' }}>
-          <span className="flex-1 border-t border-dashed" style={{ borderColor: 'rgba(34, 211, 238, 0.4)' }} />
+        <div className="my-1 px-3 py-1 text-[10.5px] font-medium flex items-center gap-2" style={{ color: 'var(--agy-info)' }}>
+          <span className="flex-1 border-t border-dashed" style={{ borderColor: 'color-mix(in srgb, var(--agy-info) 40%, transparent)' }} />
           <span>
             {isHandoff
               ? 'Plan/Execute handoff'
               : `Model switch (${stepOrder === 'desc' ? `${s.model} → ${prevModel}` : `${prevModel} → ${s.model}`})`}
           </span>
-          <span className="flex-1 border-t border-dashed" style={{ borderColor: 'rgba(34, 211, 238, 0.4)' }} />
+          <span className="flex-1 border-t border-dashed" style={{ borderColor: 'color-mix(in srgb, var(--agy-info) 40%, transparent)' }} />
         </div>
       )}
       <div
@@ -481,7 +481,7 @@ export const TimelineStepCard = memo(function TimelineStepCard({
         className={`p-3 rounded-xl border space-y-2 min-w-0 max-w-full overflow-hidden focus:outline-none ${isUndone ? 'opacity-75 border-dashed' : ''} ${isFlashing ? 'step-jump-flash' : ''}`}
         style={{
           background: 'var(--agy-card)',
-          borderColor: isHighlighted ? 'var(--agy-primary)' : hasErr ? 'var(--agy-error)' : isUndone ? '#f59e0b' : 'var(--agy-border)',
+          borderColor: isHighlighted ? 'var(--agy-primary)' : hasErr ? 'var(--agy-error)' : isUndone ? 'var(--agy-warning)' : 'var(--agy-border)',
         }}
       >
         <div className="flex items-center justify-between gap-2 flex-wrap">

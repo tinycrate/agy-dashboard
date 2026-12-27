@@ -12,7 +12,7 @@ function sourceStyle(source: ModelPricingSource) {
     case 'synced':
       return { label: 'Synced', bg: 'var(--agy-primary-soft)', fg: 'var(--agy-primary)' };
     case 'override':
-      return { label: 'Override', bg: 'rgba(192, 132, 252, 0.16)', fg: '#c084fc' };
+      return { label: 'Override', bg: 'var(--agy-accent-soft)', fg: 'var(--agy-accent)' };
     default:
       return { label: 'Heuristic (est.)', bg: 'var(--agy-warning-soft)', fg: 'var(--agy-warning)' };
   }
@@ -177,7 +177,7 @@ export function ModelsPricingTab() {
                       <div className="flex flex-col gap-0.5">
                         <ModelBadge model={item.id} short={false} />
                         <span className="font-mono text-[10.5px]" style={{ color: 'var(--agy-fg-faint)' }}>
-                          {item.id} · {item.turns} turns
+                          {item.id} · {item.turns.toLocaleString()} turns
                         </span>
                       </div>
                     </td>

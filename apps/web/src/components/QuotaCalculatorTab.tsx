@@ -503,15 +503,15 @@ export function QuotaCalculatorTab() {
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
             <div className="p-3.5 rounded-xl border" style={{ background: 'var(--agy-card)' }}>
               <div className="text-[12px]" style={{ color: 'var(--agy-fg-muted)' }}>Used %</div>
-              <div className="text-[22px] font-semibold tabular-nums mt-0.5">{result.usedPct.toFixed(1)}%</div>
+              <div className="text-[24px] font-semibold tabular-nums mt-0.5">{result.usedPct.toFixed(1)}%</div>
             </div>
             <div className="p-3.5 rounded-xl border" style={{ background: 'var(--agy-card)' }}>
               <div className="text-[12px]" style={{ color: 'var(--agy-fg-muted)' }}>Observed Local USD</div>
-              <div className="text-[22px] font-semibold tabular-nums mt-0.5">{formatUsd(result.localUsd)}</div>
+              <div className="text-[24px] font-semibold tabular-nums mt-0.5">{formatUsd(result.localUsd)}</div>
             </div>
             <div className="p-3.5 rounded-xl border" style={{ background: 'var(--agy-card)' }}>
               <div className="text-[12px]" style={{ color: 'var(--agy-fg-muted)' }}>Implied 100% Pool ($)</div>
-              <div className="text-[22px] font-semibold tabular-nums mt-0.5" style={{ color: 'var(--agy-primary)' }}>
+              <div className="text-[24px] font-semibold tabular-nums mt-0.5" style={{ color: 'var(--agy-primary)' }}>
                 {result.impliedPoolUsd ? formatUsd(result.impliedPoolUsd) : '—'}
               </div>
               <div className="text-[10.5px] mt-0.5" style={{ color: 'var(--agy-fg-faint)' }}>
@@ -520,7 +520,7 @@ export function QuotaCalculatorTab() {
             </div>
             <div className="p-3.5 rounded-xl border" style={{ background: 'var(--agy-card)' }}>
               <div className="text-[12px]" style={{ color: 'var(--agy-fg-muted)' }}>Attributed Pool</div>
-              <div className="text-[22px] font-semibold uppercase mt-0.5">
+              <div className="text-[24px] font-semibold uppercase mt-0.5">
                 {result.pool} · {result.windowHours >= 168 ? '7d' : `${result.windowHours}h`}
               </div>
               <div className="text-[10.5px] mt-0.5" style={{ color: 'var(--agy-fg-faint)' }}>

@@ -12,12 +12,14 @@ import {
 import { useEffect, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { ContextGauge } from '../components/ContextGauge';
+import { ErrorBanner } from '../components/ErrorBanner';
 import { ModelBadge } from '../components/ModelBadge';
 import { StatusDot } from '../components/StatusDot';
 import { TimeRangePicker } from '../components/TimeRangePicker';
 import { TokenBreakdownTooltip } from '../components/TokenBreakdownTooltip';
 import { apiFetchSWR, getCached } from '../lib/api';
 import { formatRelativeTime, formatReuseMultiplier, formatTokens, formatUptime, formatUsd, hitRateColor } from '../lib/format';
+import { useDelayedFlag } from '../lib/useDelayedFlag';
 
 interface PulsePageProps {
   streamVersion: number;
@@ -42,7 +44,11 @@ export function PulsePage({ streamVersion }: PulsePageProps) {
   const [range, setRange] = useState<PulseRange>(() => readInitialRange(searchParams.get('range')));
   const endpoint = `/api/pulse?range=${encodeURIComponent(range)}`;
   const [data, setData] = useState<PulseResponse | null>(() => getCached<PulseResponse>(endpoint));
+  const [loading, setLoading] = useState<boolean>(() => !getCached<PulseResponse>(endpoint));
   const [error, setError] = useState<string | null>(null);
+  const [retryCount, setRetryCount] = useState(0);
+  const showInitialSkeleton = useDelayedFlag(loading && !data, 120);
+  const showColdLoading = useDelayedFlag(loading && data !== null, 120);
 
   useEffect(() => {
     const parsedParam = parseTimeRange(searchParams.get('range'));
@@ -53,22 +59,29 @@ export function PulsePage({ streamVersion }: PulsePageProps) {
 
   useEffect(() => {
     const cached = getCached<PulseResponse>(endpoint);
-    if (cached) setData(cached);
+    if (cached) {
+      setData(cached);
+      setLoading(false);
+    } else {
+      setLoading(true);
+    }
     let active = true;
     apiFetchSWR<PulseResponse>(endpoint, streamVersion)
       .then((res) => {
         if (!active) return;
         setData(res);
         setError(null);
+        setLoading(false);
       })
       .catch((err) => {
         if (!active) return;
         setError(String(err));
+        setLoading(false);
       });
     return () => {
       active = false;
     };
-  }, [endpoint, streamVersion]);
+  }, [endpoint, streamVersion, retryCount]);
 
   const changeRange = (next: PulseRange) => {
     setRange(next);
@@ -84,22 +97,31 @@ export function PulsePage({ streamVersion }: PulsePageProps) {
 
   if (error && !data) {
     return (
-      <div className="p-6 max-w-6xl mx-auto">
-        <div className="p-4 rounded-xl border" style={{ background: 'var(--agy-error-soft)', borderColor: 'var(--agy-error)' }}>
-          Failed to load pulse telemetry: {error}
-        </div>
+      <div className="p-4 md:p-6 max-w-6xl mx-auto">
+        <ErrorBanner
+          message={`Failed to load pulse telemetry: ${error}`}
+          onRetry={() => {
+            setError(null);
+            setLoading(true);
+            setRetryCount((c) => c + 1);
+          }}
+        />
       </div>
     );
   }
 
   if (!data) {
     return (
-      <div className="p-6 max-w-6xl mx-auto space-y-4">
-        <div className="h-24 rounded-xl animate-pulse" style={{ background: 'var(--agy-card)' }} />
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          <div className="h-56 rounded-xl animate-pulse" style={{ background: 'var(--agy-card)' }} />
-          <div className="h-56 rounded-xl animate-pulse" style={{ background: 'var(--agy-card)' }} />
-        </div>
+      <div className="p-4 md:p-6 max-w-6xl mx-auto space-y-4 min-h-[360px]">
+        {showInitialSkeleton && (
+          <>
+            <div className="h-24 rounded-xl animate-pulse" style={{ background: 'var(--agy-card)' }} />
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div className="h-56 rounded-xl animate-pulse" style={{ background: 'var(--agy-card)' }} />
+              <div className="h-56 rounded-xl animate-pulse" style={{ background: 'var(--agy-card)' }} />
+            </div>
+          </>
+        )}
       </div>
     );
   }
@@ -126,7 +148,13 @@ export function PulsePage({ streamVersion }: PulsePageProps) {
   const cacheMultiplier = hasCachePrompt ? formatReuseMultiplier(wr.inputTokens, wr.cacheReadTokens) : null;
 
   return (
-    <div className="p-4 md:p-6 max-w-6xl mx-auto space-y-5">
+    <div className="relative">
+      {showColdLoading && (
+        <div className="cold-loading-bar-overlay" role="status" aria-label="Loading pulse telemetry">
+          <div className="cold-loading-bar" />
+        </div>
+      )}
+      <div className={`p-4 md:p-6 max-w-6xl mx-auto space-y-5 ${showColdLoading ? 'is-revalidating' : ''}`}>
       {/* Header + Page-wide Date Range Selector */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
@@ -335,7 +363,7 @@ export function PulsePage({ streamVersion }: PulsePageProps) {
                       {c.isMultiModel && (
                         <span
                           className="text-[10px] px-1.5 py-0.5 rounded font-medium"
-                          style={{ background: 'rgba(34, 211, 238, 0.14)', color: '#22d3ee' }}
+                          style={{ background: 'var(--agy-info-soft)', color: 'var(--agy-info)' }}
                         >
                           {c.modelsUsed.some((m) => /orchestrator|worker/i.test(m)) ? 'Orchestrator' : 'Multi-model'}
                         </span>
@@ -459,6 +487,7 @@ export function PulsePage({ streamVersion }: PulsePageProps) {
             ))}
           </div>
         </section>
+      </div>
       </div>
     </div>
   );

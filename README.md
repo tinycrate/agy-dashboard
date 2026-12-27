@@ -53,3 +53,5 @@ pnpm test
 pnpm build
 GEMINI_DIR=~/.gemini pnpm start
 ```
+
+UI styling tokens, layout recipes, and loading/error contracts live in [`docs/DESIGN_SYSTEM.md`](docs/DESIGN_SYSTEM.md).

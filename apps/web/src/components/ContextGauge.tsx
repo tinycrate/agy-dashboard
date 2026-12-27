@@ -1,6 +1,6 @@
 import type { ContextMetrics, ModelCacheHitStats } from '@agy-dashboard/shared';
 import type { ReactNode } from 'react';
-import { formatTokens } from '../lib/format';
+import { formatPct, formatTokens } from '../lib/format';
 import { CacheHitPopover } from './CacheHitPopover';
 
 interface ContextGaugeProps {
@@ -41,7 +41,7 @@ export function ContextGauge({
                 {metrics.compactionCount} compact
               </span>
             )}
-            <span>~{pct.toFixed(pct >= 10 || pct === 0 ? 0 : 1)}%</span>
+            <span>~{formatPct(pct)}</span>
           </span>
         </div>
         <div
@@ -90,7 +90,7 @@ export function ContextGauge({
   const isHot = metrics.currentContextTokens >= metrics.softCompactionLimit * 0.88 || totalPct >= 75;
   const isCritical = metrics.currentContextTokens >= metrics.softCompactionLimit * 1.02 || totalPct >= 92;
   // Bug #8: High-contrast separation between cached (muted emerald/slate tint) and fresh (vivid primary/warning/error)
-  const freshColor = isCritical ? 'var(--agy-error)' : isHot ? 'var(--agy-warning)' : '#f59e0b';
+  const freshColor = isCritical ? 'var(--agy-error)' : 'var(--agy-warning)';
   const cachedColor = isCritical
     ? 'rgba(248, 113, 113, 0.42)'
     : isHot
@@ -117,7 +117,7 @@ export function ContextGauge({
               {metrics.compactionCount} compact
             </span>
           )}
-          <span>{totalPct.toFixed(totalPct >= 10 || totalPct === 0 ? 0 : 1)}%</span>
+          <span>{formatPct(totalPct)}</span>
         </span>
       </div>
 

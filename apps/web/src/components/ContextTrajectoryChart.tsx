@@ -529,7 +529,7 @@ export function ContextTrajectoryChart({
                         </div>
                       )}
                       {d.isSwitch && (
-                        <div className="text-[11px] mt-1" style={{ color: '#22d3ee' }}>
+                        <div className="text-[11px] mt-1" style={{ color: 'var(--agy-info)' }}>
                           Model handoff → {d.modelLabel}
                         </div>
                       )}

@@ -10,9 +10,11 @@ import {
   Wifi,
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
+import { ErrorBanner } from '../components/ErrorBanner';
 import { StatusDot } from '../components/StatusDot';
 import { apiFetch, apiFetchSWR, getCached } from '../lib/api';
 import { formatBytes, formatRelativeTime, formatShortDateTime, formatUptime } from '../lib/format';
+import { useDelayedFlag } from '../lib/useDelayedFlag';
 
 interface SystemPageProps {
   streamVersion: number;
@@ -21,23 +23,34 @@ interface SystemPageProps {
 export function SystemPage({ streamVersion }: SystemPageProps) {
   const endpoint = '/api/health';
   const [data, setData] = useState<SystemHealthResponse | null>(() => getCached<SystemHealthResponse>(endpoint));
+  const [loading, setLoading] = useState<boolean>(() => !getCached<SystemHealthResponse>(endpoint));
   const [error, setError] = useState<string | null>(null);
   const [crashError, setCrashError] = useState<string | null>(null);
   const [retryCount, setRetryCount] = useState(0);
   const [crashView, setCrashView] = useState<{ name: string; content: string } | null>(null);
   const [showRawLog, setShowRawLog] = useState(false);
+  const showInitialSkeleton = useDelayedFlag(loading && !data, 120);
 
   useEffect(() => {
+    const cached = getCached<SystemHealthResponse>(endpoint);
+    if (cached) {
+      setData(cached);
+      setLoading(false);
+    } else {
+      setLoading(true);
+    }
     let active = true;
     apiFetchSWR<SystemHealthResponse>(endpoint, streamVersion)
       .then((res) => {
         if (!active) return;
         setData(res);
         setError(null);
+        setLoading(false);
       })
       .catch((err) => {
         if (!active) return;
         setError(String(err));
+        setLoading(false);
       });
     return () => {
       active = false;
@@ -56,32 +69,25 @@ export function SystemPage({ streamVersion }: SystemPageProps) {
 
   if (error && !data) {
     return (
-      <div className="p-6 max-w-6xl mx-auto">
-        <div
-          className="p-4 rounded-xl border flex flex-wrap items-center justify-between gap-3"
-          style={{ background: 'var(--agy-error-soft)', borderColor: 'var(--agy-error)' }}
-        >
-          <span>Failed to load system health: {error}</span>
-          <button
-            type="button"
-            onClick={() => {
-              setError(null);
-              setRetryCount((c) => c + 1);
-            }}
-            className="px-3 py-1 rounded-lg border text-[12px] font-medium cursor-pointer"
-            style={{ background: 'var(--agy-card)', borderColor: 'var(--agy-border)', color: 'var(--agy-fg)' }}
-          >
-            Retry
-          </button>
-        </div>
+      <div className="p-4 md:p-6 max-w-6xl mx-auto">
+        <ErrorBanner
+          message={`Failed to load system health: ${error}`}
+          onRetry={() => {
+            setError(null);
+            setLoading(true);
+            setRetryCount((c) => c + 1);
+          }}
+        />
       </div>
     );
   }
 
   if (!data) {
     return (
-      <div className="p-6 max-w-6xl mx-auto">
-        <div className="h-64 rounded-xl animate-pulse" style={{ background: 'var(--agy-card)' }} />
+      <div className="p-4 md:p-6 max-w-6xl mx-auto min-h-[256px]">
+        {showInitialSkeleton && (
+          <div className="h-64 rounded-xl animate-pulse" style={{ background: 'var(--agy-card)' }} />
+        )}
       </div>
     );
   }

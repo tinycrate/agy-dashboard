@@ -46,7 +46,7 @@ function causeBadge(cause: CacheRetentionEvent['cause']) {
     return { label: 'Short-gap <1m', bg: 'var(--agy-warning-soft)', fg: 'var(--agy-warning)' };
   }
   if (cause === 'sys_only_partial') {
-    return { label: 'Sys-only partial', bg: 'rgba(192, 132, 252, 0.16)', fg: '#c084fc' };
+    return { label: 'Sys-only partial', bg: 'var(--agy-accent-soft)', fg: 'var(--agy-accent)' };
   }
   return { label: 'Warm', bg: 'var(--agy-success-soft)', fg: 'var(--agy-success)' };
 }
@@ -99,7 +99,7 @@ export function CacheTtlTab({ insights, onJumpToStep }: CacheTtlTabProps) {
                     onJumpToStep(kpis.longestWarmHit!.conversationId, kpis.longestWarmHit!.stepIndex);
                   }
                 }}
-                className="text-[22px] font-semibold tabular-nums mt-0.5 block hover:underline"
+                className="text-[24px] font-semibold tabular-nums mt-0.5 block hover:underline"
                 style={{ color: 'var(--agy-success)' }}
               >
                 {formatDurationMs(kpis.longestWarmHit.gapMs)}
@@ -109,13 +109,13 @@ export function CacheTtlTab({ insights, onJumpToStep }: CacheTtlTabProps) {
               </div>
             </>
           ) : (
-            <div className="text-[22px] font-semibold tabular-nums mt-0.5">—</div>
+            <div className="text-[24px] font-semibold tabular-nums mt-0.5">—</div>
           )}
         </div>
 
         <div className="p-3.5 rounded-xl border" style={{ background: 'var(--agy-card)' }}>
           <div className="text-[12px]" style={{ color: 'var(--agy-fg-muted)' }}>Cache Evictions</div>
-          <div className="text-[22px] font-semibold tabular-nums mt-0.5">{totalEvictions}</div>
+          <div className="text-[24px] font-semibold tabular-nums mt-0.5">{totalEvictions}</div>
           <div className="text-[11px] tabular-nums mt-0.5" style={{ color: 'var(--agy-fg-faint)' }}>
             {kpis.evictionsIdleTtl} idle · {kpis.evictionsShortGap} &lt;1m · {kpis.evictionsSysOnlyPartial} partial
           </div>
@@ -123,7 +123,7 @@ export function CacheTtlTab({ insights, onJumpToStep }: CacheTtlTabProps) {
 
         <div className="p-3.5 rounded-xl border" style={{ background: 'var(--agy-card)' }}>
           <div className="text-[12px]" style={{ color: 'var(--agy-fg-muted)' }}>Re-Prefill Cost</div>
-          <div className="text-[22px] font-semibold tabular-nums mt-0.5">{formatTokens(kpis.reprefillTokens)}</div>
+          <div className="text-[24px] font-semibold tabular-nums mt-0.5">{formatTokens(kpis.reprefillTokens)}</div>
           <div className="text-[11px] tabular-nums mt-0.5" style={{ color: 'var(--agy-fg-faint)' }}>
             ~{formatUsd(kpis.reprefillUsd)} est. API-equiv.
           </div>
@@ -144,7 +144,12 @@ export function CacheTtlTab({ insights, onJumpToStep }: CacheTtlTabProps) {
       <section className="p-4 rounded-xl border space-y-3" style={{ background: 'var(--agy-card)' }}>
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-[14px] font-semibold">Cache Survival by Idle Gap</h2>
-          <div className="inline-flex p-0.5 rounded-lg border text-[11.5px]" style={{ background: 'var(--agy-bg)', borderColor: 'var(--agy-border)' }}>
+          <div
+            role="group"
+            aria-label="Filter cache survival by provider"
+            className="inline-flex p-0.5 rounded-lg border text-[11.5px]"
+            style={{ background: 'var(--agy-bg)', borderColor: 'var(--agy-border)' }}
+          >
             {([
               ['all', 'All'],
               ['gemini', 'Gemini'],
@@ -154,8 +159,9 @@ export function CacheTtlTab({ insights, onJumpToStep }: CacheTtlTabProps) {
               <button
                 key={k}
                 type="button"
+                aria-pressed={viewMode === k}
                 onClick={() => setViewMode(k)}
-                className="px-2.5 py-1 rounded cursor-pointer font-medium"
+                className="px-2.5 py-1 rounded-md cursor-pointer font-medium"
                 style={{
                   background: viewMode === k ? 'var(--agy-primary-soft)' : 'transparent',
                   color: viewMode === k ? 'var(--agy-primary)' : 'var(--agy-fg-muted)',
@@ -249,10 +255,10 @@ export function CacheTtlTab({ insights, onJumpToStep }: CacheTtlTabProps) {
                         !d.hasData
                           ? 'var(--agy-elevated)'
                           : d.survivalPct >= 80
-                            ? '#34d399'
+                            ? 'var(--agy-success)'
                             : d.survivalPct >= 50
-                              ? '#f59e0b'
-                              : '#f87171'
+                              ? 'var(--agy-warning)'
+                              : 'var(--agy-error)'
                       }
                     />
                   ))}
@@ -302,10 +308,10 @@ export function CacheTtlTab({ insights, onJumpToStep }: CacheTtlTabProps) {
             {rugDots.map(({ ev, xPct, yPct }, idx) => {
               const fill =
                 ev.outcome === 'warm'
-                  ? '#34d399'
+                  ? 'var(--agy-success)'
                   : ev.outcome === 'partial'
-                    ? '#f59e0b'
-                    : '#f87171';
+                    ? 'var(--agy-warning)'
+                    : 'var(--agy-error)';
               return (
                 <Link
                   key={`${ev.conversationId}-${ev.stepIndex}-${idx}`}

@@ -18,6 +18,7 @@ import {
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { ContextGauge } from '../components/ContextGauge';
+import { ErrorBanner } from '../components/ErrorBanner';
 import { LightboxDialog } from '../components/LightboxDialog';
 import { ModelBadge } from '../components/ModelBadge';
 import { StatusDot } from '../components/StatusDot';
@@ -83,6 +84,8 @@ export function SwarmsPage({ streamVersion }: SwarmsPageProps) {
     () => getCached<{ swarms: SwarmSummary[] }>(listEndpoint)?.swarms ?? [],
   );
   const [hasLoadedList, setHasLoadedList] = useState(() => Boolean(getCached(listEndpoint)));
+  const [listError, setListError] = useState<string | null>(null);
+  const [listRetryCount, setListRetryCount] = useState(0);
   const [swarmSearch, setSwarmSearch] = useState('');
   const [swarmStatusFilter, setSwarmStatusFilter] = useState<SwarmStatusFilter>('all');
 
@@ -109,6 +112,8 @@ export function SwarmsPage({ streamVersion }: SwarmsPageProps) {
   const [detailLoading, setDetailLoading] = useState<boolean>(
     () => Boolean(detailEndpoint && !getCached<SwarmDetail>(detailEndpoint)),
   );
+  const [detailError, setDetailError] = useState<string | null>(null);
+  const [detailRetryCount, setDetailRetryCount] = useState(0);
   const showDetailColdLoading = useDelayedFlag(detailLoading && detail !== null, 120);
 
   const [board, setBoard] = useState<SwarmBoardResponse | null>(null);
@@ -165,31 +170,37 @@ export function SwarmsPage({ streamVersion }: SwarmsPageProps) {
       .then((res) => {
         if (!active) return;
         setSwarms(res.swarms);
+        setListError(null);
         setHasLoadedList(true);
         const sorted = [...res.swarms].sort(sortSwarmsDesc);
         if (!routeId && isDesktop && sorted[0]) {
           navigate(`/swarms/${sorted[0].id}`, { replace: true });
         }
       })
-      .catch(() => {
-        if (active) setHasLoadedList(true);
+      .catch((err) => {
+        if (!active) return;
+        setListError(String(err));
+        setHasLoadedList(true);
       });
     return () => {
       active = false;
     };
-  }, [streamVersion, routeId, isDesktop, navigate]);
+  }, [streamVersion, routeId, isDesktop, navigate, listRetryCount]);
 
   useEffect(() => {
     if (!activeId || !detailEndpoint) {
       setDetail(null);
+      setDetailError(null);
       setDetailLoading(false);
       return;
     }
     const cached = getCached<SwarmDetail>(detailEndpoint);
     if (cached) {
       setDetail(cached);
+      setDetailError(null);
       setDetailLoading(false);
     } else {
+      setDetailError(null);
       setDetailLoading(true);
     }
     let active = true;
@@ -197,17 +208,19 @@ export function SwarmsPage({ streamVersion }: SwarmsPageProps) {
       .then((res) => {
         if (!active) return;
         setDetail(res);
+        setDetailError(null);
         setDetailLoading(false);
       })
-      .catch(() => {
+      .catch((err) => {
         if (!active) return;
+        setDetailError(String(err));
         if (!cached) setDetail((prev) => prev ?? null);
         setDetailLoading(false);
       });
     return () => {
       active = false;
     };
-  }, [activeId, detailEndpoint, streamVersion]);
+  }, [activeId, detailEndpoint, streamVersion, detailRetryCount]);
 
   // Lightweight live board preview for Overview tab (independent of full board pagination state)
   useEffect(() => {
@@ -377,6 +390,21 @@ export function SwarmsPage({ streamVersion }: SwarmsPageProps) {
     );
   }
 
+  if (listError && swarms.length === 0) {
+    return (
+      <div className="p-4 md:p-6 max-w-4xl mx-auto">
+        <ErrorBanner
+          message={`Failed to load swarms: ${listError}`}
+          onRetry={() => {
+            setListError(null);
+            setHasLoadedList(false);
+            setListRetryCount((c) => c + 1);
+          }}
+        />
+      </div>
+    );
+  }
+
   if (swarms.length === 0) {
     return (
       <div className="p-6 max-w-4xl mx-auto">
@@ -427,7 +455,12 @@ export function SwarmsPage({ streamVersion }: SwarmsPageProps) {
             />
           </div>
 
-          <div className="flex items-center gap-1" role="group" aria-label="Filter swarms by status">
+          <div
+            className="inline-flex p-0.5 rounded-lg border"
+            style={{ background: 'var(--agy-bg)', borderColor: 'var(--agy-border)' }}
+            role="group"
+            aria-label="Filter swarms by status"
+          >
             {([
               ['all', 'All'],
               ['active', 'Active'],
@@ -440,10 +473,9 @@ export function SwarmsPage({ streamVersion }: SwarmsPageProps) {
                   type="button"
                   aria-pressed={active}
                   onClick={() => setSwarmStatusFilter(key)}
-                  className="px-2.5 py-1 rounded-md text-[11.5px] font-medium border cursor-pointer"
+                  className="px-2.5 py-1 rounded-md text-[11.5px] font-medium cursor-pointer transition-colors"
                   style={{
-                    background: active ? 'var(--agy-primary-soft)' : 'var(--agy-bg)',
-                    borderColor: active ? 'var(--agy-primary)' : 'var(--agy-border)',
+                    background: active ? 'var(--agy-primary-soft)' : 'transparent',
                     color: active ? 'var(--agy-primary)' : 'var(--agy-fg-muted)',
                   }}
                 >
@@ -534,7 +566,18 @@ export function SwarmsPage({ streamVersion }: SwarmsPageProps) {
             </button>
           </div>
 
-          {!detail && (
+          {!detail && detailError && (
+            <ErrorBanner
+              message={`Failed to load swarm: ${detailError}`}
+              onRetry={() => {
+                setDetailError(null);
+                setDetailLoading(true);
+                setDetailRetryCount((c) => c + 1);
+              }}
+            />
+          )}
+
+          {!detail && !detailError && (
             <div className="p-12 rounded-xl border text-center text-[13px]" style={{ background: 'var(--agy-card)', color: 'var(--agy-fg-faint)' }}>
               {activeId ? 'Loading swarm…' : 'Select a swarm from the left panel.'}
             </div>

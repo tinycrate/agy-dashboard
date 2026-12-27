@@ -189,7 +189,7 @@ export function CacheHitPopover({
                 </div>
                 <div className="flex items-center gap-2 shrink-0 tabular-nums">
                   <span className="text-[10.5px]" style={{ color: 'var(--agy-fg-faint)' }} title={`Cached ${formatTokens(row.cacheReadTokens)} / Fresh ${formatTokens(row.inputTokens)}`}>
-                    {row.turns}t
+                    {row.turns.toLocaleString()}t
                   </span>
                   <span
                     className="px-1.5 py-0.5 rounded font-semibold text-[11px]"

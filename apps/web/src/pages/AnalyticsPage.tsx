@@ -21,6 +21,7 @@ import {
   BAR_CHART_CURSOR,
   CHART_TOOLTIP_CONTENT_STYLE,
 } from '../components/ChartTooltip';
+import { ErrorBanner } from '../components/ErrorBanner';
 import { ModelBadge } from '../components/ModelBadge';
 import { ModelsPricingTab } from '../components/ModelsPricingTab';
 import { QuotaCalculatorTab } from '../components/QuotaCalculatorTab';
@@ -36,6 +37,7 @@ import {
   hitRateSoftBg,
 } from '../lib/format';
 import { useModelCatalog } from '../lib/modelCatalog';
+import { useDelayedFlag } from '../lib/useDelayedFlag';
 
 interface AnalyticsPageProps {
   streamVersion: number;
@@ -144,22 +146,32 @@ export function AnalyticsPage({ streamVersion }: AnalyticsPageProps) {
   const tzOffsetMin = useMemo(() => new Date().getTimezoneOffset(), []);
   const endpoint = `/api/analytics?window=${encodeURIComponent(windowKey)}&tzOffsetMin=${tzOffsetMin}`;
   const [data, setData] = useState<UsageAnalyticsResponse | null>(() => getCached<UsageAnalyticsResponse>(endpoint));
+  const [loading, setLoading] = useState<boolean>(() => !getCached<UsageAnalyticsResponse>(endpoint));
   const [error, setError] = useState<string | null>(null);
   const [retryCount, setRetryCount] = useState(0);
+  const showInitialSkeleton = useDelayedFlag(loading && !data, 120);
+  const showColdLoading = useDelayedFlag(loading && data !== null, 120);
 
   useEffect(() => {
     const cached = getCached<UsageAnalyticsResponse>(endpoint);
-    if (cached) setData(cached);
+    if (cached) {
+      setData(cached);
+      setLoading(false);
+    } else {
+      setLoading(true);
+    }
     let active = true;
     apiFetchSWR<UsageAnalyticsResponse>(endpoint, streamVersion + catalogVersion)
       .then((res) => {
         if (!active) return;
         setData(res);
         setError(null);
+        setLoading(false);
       })
       .catch((err) => {
         if (!active) return;
         setError(String(err));
+        setLoading(false);
       });
     return () => {
       active = false;
@@ -396,33 +408,36 @@ export function AnalyticsPage({ streamVersion }: AnalyticsPageProps) {
       {subTab === 'models' && <ModelsPricingTab />}
 
       {(subTab === 'usage' || subTab === 'cache_ttl') && error && !data && (
-        <div
-          className="p-4 rounded-xl border flex flex-wrap items-center justify-between gap-3"
-          style={{ background: 'var(--agy-error-soft)', borderColor: 'var(--agy-error)' }}
-        >
-          <span>Failed to load analytics: {error}</span>
-          <button
-            type="button"
-            onClick={() => {
-              setError(null);
-              setRetryCount((c) => c + 1);
-            }}
-            className="px-3 py-1 rounded-lg border text-[12px] font-medium cursor-pointer"
-            style={{ background: 'var(--agy-card)', borderColor: 'var(--agy-border)', color: 'var(--agy-fg)' }}
-          >
-            Retry
-          </button>
-        </div>
+        <ErrorBanner
+          message={`Failed to load analytics: ${error}`}
+          onRetry={() => {
+            setError(null);
+            setLoading(true);
+            setRetryCount((c) => c + 1);
+          }}
+        />
       )}
 
       {(subTab === 'usage' || subTab === 'cache_ttl') && !error && !data && (
-        <div className="h-64 rounded-xl animate-pulse" style={{ background: 'var(--agy-card)' }} />
+        <div className="min-h-[256px]">
+          {showInitialSkeleton && (
+            <div className="h-64 rounded-xl animate-pulse" style={{ background: 'var(--agy-card)' }} />
+          )}
+        </div>
       )}
 
-      {subTab === 'cache_ttl' && data && <CacheTtlTab insights={data.cacheTtl} />}
+      {(subTab === 'usage' || subTab === 'cache_ttl') && data && (
+        <div className="relative">
+          {showColdLoading && (
+            <div className="cold-loading-bar-overlay" role="status" aria-label="Loading analytics">
+              <div className="cold-loading-bar" />
+            </div>
+          )}
+          <div className={`space-y-5 ${showColdLoading ? 'is-revalidating' : ''}`}>
+            {subTab === 'cache_ttl' && <CacheTtlTab insights={data.cacheTtl} />}
 
-      {subTab === 'usage' && data && (
-        <>
+            {subTab === 'usage' && (
+              <>
           {/* KPI Strip */}
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
             <div className="p-3.5 rounded-xl border" style={{ background: 'var(--agy-card)' }}>
@@ -960,7 +975,10 @@ export function AnalyticsPage({ streamVersion }: AnalyticsPageProps) {
               </div>
             )}
           </section>
-        </>
+              </>
+            )}
+          </div>
+        </div>
       )}
     </div>
   );

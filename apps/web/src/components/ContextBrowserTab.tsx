@@ -19,6 +19,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { apiFetch } from '../lib/api';
 import { formatTokens } from '../lib/format';
 import { useDelayedFlag } from '../lib/useDelayedFlag';
+import { ErrorBanner } from './ErrorBanner';
 import {
   copyTextToClipboard,
   isDefaultMarkdownContextCategory,
@@ -396,8 +397,8 @@ export function ContextBrowserTab({
 
   if (error && !data) {
     return (
-      <div className="p-6 rounded-xl border text-[13px] min-h-[160px]" style={{ background: 'var(--agy-card)', color: 'var(--agy-error)' }}>
-        Failed to load context breakdown: {error}
+      <div className="min-h-[160px]">
+        <ErrorBanner message={`Failed to load context breakdown: ${error}`} />
       </div>
     );
   }
