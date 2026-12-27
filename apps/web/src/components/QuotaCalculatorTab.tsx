@@ -5,15 +5,29 @@ import {
   type UsageSnapshotResponse,
   parseAgyUsageOutput,
 } from '@agy-dashboard/shared';
-import { RefreshCw, X } from 'lucide-react';
-import { type ClipboardEvent, useEffect, useState } from 'react';
+import { ChevronDown, ChevronUp, RefreshCw, X } from 'lucide-react';
+import { type ClipboardEvent, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { apiFetch, apiMutate } from '../lib/api';
+import { apiFetchSWR, apiMutate, getCached, invalidateCachePrefix } from '../lib/api';
 import { formatDurationMs, formatShortDateTime, formatUsd } from '../lib/format';
 import { useModelCatalog } from '../lib/modelCatalog';
 import { ModelBadge } from './ModelBadge';
 
 const STORAGE_KEY = 'agy-quota-calc-v2';
+const POOL_BARS_STORAGE_KEY = 'agy-quota-calc-show-pool-bars';
+const SESSION_PALETTE = ['#3b82f6', '#10b981', '#f59e0b', '#a855f7', '#ec4899', '#06b6d4'] as const;
+const DEFAULT_VISIBLE_SESSIONS = 6;
+
+function readInitialShowPoolBars(): boolean {
+  try {
+    const raw = localStorage.getItem(POOL_BARS_STORAGE_KEY);
+    if (raw === '0' || raw === 'false') return false;
+    if (raw === '1' || raw === 'true') return true;
+  } catch {
+    // ignore
+  }
+  return false;
+}
 
 interface CalcInputState {
   pool: QuotaPool;
@@ -97,9 +111,65 @@ export function QuotaCalculatorTab() {
   const [parsedBuckets, setParsedBuckets] = useState<ParsedQuotaBucket[]>(initial.parsedBuckets);
   const [pasteBox, setPasteBox] = useState('');
   const [pasteNote, setPasteNote] = useState<string | null>(null);
-  const [result, setResult] = useState<QuotaAttributionResponse | null>(null);
-  const [snapMeta, setSnapMeta] = useState<UsageSnapshotResponse | null>(null);
+  const [result, setResult] = useState<QuotaAttributionResponse | null>(() => {
+    const params = new URLSearchParams({
+      pool: initial.pool,
+      windowHours: String(initial.windowHours),
+      remainingPct: String(initial.remainingPct),
+      resetAt: initial.resetAtIso,
+    });
+    return getCached<QuotaAttributionResponse>(`/api/analytics/attribution?${params.toString()}`);
+  });
+  const [snapMeta, setSnapMeta] = useState<UsageSnapshotResponse | null>(() =>
+    getCached<UsageSnapshotResponse>('/api/usage-snapshot'),
+  );
   const [syncing, setSyncing] = useState(false);
+  const [hoveredModel, setHoveredModel] = useState<string | null>(null);
+  const [hoveredSessionId, setHoveredSessionId] = useState<string | null>(null);
+  const [showAllSessions, setShowAllSessions] = useState(false);
+  const [showPoolBars, setShowPoolBars] = useState<boolean>(readInitialShowPoolBars);
+  const [flashRowKey, setFlashRowKey] = useState<{ key: string; seq: number } | null>(null);
+
+  const modelRowRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const sessionRowRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const flashTimerRef = useRef<number | null>(null);
+  const flashSeqRef = useRef(0);
+
+  useEffect(() => {
+    setHoveredModel(null);
+    setHoveredSessionId(null);
+    setShowAllSessions(false);
+    setFlashRowKey(null);
+  }, [form.pool, form.windowHours]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(POOL_BARS_STORAGE_KEY, showPoolBars ? '1' : '0');
+    } catch {
+      // ignore
+    }
+  }, [showPoolBars]);
+
+  useEffect(() => {
+    return () => {
+      if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current);
+    };
+  }, []);
+
+  const focusListRow = (kind: 'model' | 'session', id: string) => {
+    const key = `${kind}:${id}`;
+    const trigger = () => {
+      const el = kind === 'model' ? modelRowRefs.current.get(id) : sessionRowRefs.current.get(id);
+      if (el) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        el.focus({ preventScroll: true });
+      }
+      setFlashRowKey({ key, seq: ++flashSeqRef.current });
+      if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current);
+      flashTimerRef.current = window.setTimeout(() => setFlashRowKey(null), 1450);
+    };
+    window.requestAnimationFrame(trigger);
+  };
 
   useEffect(() => {
     try {
@@ -111,23 +181,38 @@ export function QuotaCalculatorTab() {
   }, [form, parsedBuckets]);
 
   useEffect(() => {
-    apiFetch<UsageSnapshotResponse>('/api/usage-snapshot')
-      .then(setSnapMeta)
+    let active = true;
+    const cached = getCached<UsageSnapshotResponse>('/api/usage-snapshot');
+    if (cached) setSnapMeta(cached);
+    apiFetchSWR<UsageSnapshotResponse>('/api/usage-snapshot', 0)
+      .then((res) => {
+        if (active) setSnapMeta(res);
+      })
       .catch(() => {});
+    return () => {
+      active = false;
+    };
   }, []);
 
   useEffect(() => {
-    const ctrl = new AbortController();
+    let active = true;
     const params = new URLSearchParams({
       pool: form.pool,
       windowHours: String(form.windowHours),
       remainingPct: String(form.remainingPct),
       resetAt: form.resetAtIso,
     });
-    apiFetch<QuotaAttributionResponse>(`/api/analytics/attribution?${params.toString()}`, ctrl.signal)
-      .then(setResult)
+    const path = `/api/analytics/attribution?${params.toString()}`;
+    const cached = getCached<QuotaAttributionResponse>(path);
+    if (cached) setResult(cached);
+    apiFetchSWR<QuotaAttributionResponse>(path, catalogVersion)
+      .then((res) => {
+        if (active) setResult(res);
+      })
       .catch(() => {});
-    return () => ctrl.abort();
+    return () => {
+      active = false;
+    };
   }, [form, catalogVersion]);
 
   const selectBucket = (b: ParsedQuotaBucket) => {
@@ -199,6 +284,7 @@ export function QuotaCalculatorTab() {
     setPasteNote(null);
     try {
       const res = await apiMutate<{ raw: unknown }>('/api/usage-snapshot/sync', 'POST');
+      invalidateCachePrefix('/api/usage-snapshot');
       const text = JSON.stringify(res.raw, null, 2);
       setPasteBox(text);
       applyParsedText(text, 'agy usage --json');
@@ -444,63 +530,348 @@ export function QuotaCalculatorTab() {
           </div>
 
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-            <section className="p-4 rounded-xl border space-y-2.5" style={{ background: 'var(--agy-card)' }}>
-              <h3 className="text-[13.5px] font-semibold">Share by Model</h3>
+            <section className="p-4 rounded-xl border space-y-3" style={{ background: 'var(--agy-card)' }}>
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-[13.5px] font-semibold">Share by Model</h3>
+                {result.byModel.length > 0 && (
+                  <div className="flex items-center gap-2">
+                    <span className="text-[11.5px] tabular-nums" style={{ color: 'var(--agy-fg-muted)' }}>
+                      {result.byModel.length} model{result.byModel.length > 1 ? 's' : ''}
+                    </span>
+                    <button
+                      type="button"
+                      aria-expanded={showPoolBars}
+                      onClick={() => setShowPoolBars((v) => !v)}
+                      className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[11px] font-medium border cursor-pointer transition-colors"
+                      style={{
+                        background: showPoolBars ? 'var(--agy-primary-soft)' : 'var(--agy-bg)',
+                        borderColor: showPoolBars ? 'var(--agy-primary)' : 'var(--agy-border)',
+                        color: showPoolBars ? 'var(--agy-primary)' : 'var(--agy-fg-muted)',
+                      }}
+                      title={showPoolBars ? 'Hide pool usage gauge' : 'Show pool usage gauge'}
+                    >
+                      <span>Gauge</span>
+                      {showPoolBars ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+                    </button>
+                  </div>
+                )}
+              </div>
               {result.byModel.length === 0 ? (
                 <div className="py-6 text-center text-[12.5px]" style={{ color: 'var(--agy-fg-faint)' }}>
                   No local {result.pool} usage found in this window.
                 </div>
-              ) : (
-                <div className="space-y-2">
-                  {result.byModel.map((m) => (
-                    <div key={m.model} className="space-y-1 text-[12px]">
-                      <div className="flex items-center justify-between gap-2">
-                        <ModelBadge model={m.model} />
-                        <span className="tabular-nums">
-                          {formatUsd(m.usd)} · <strong>{m.shareOfUsedPct.toFixed(1)}%</strong> of used ({m.turns}t)
-                        </span>
+              ) : (() => {
+                const showPoolPct = result.usedPct > 0 && result.usedPct < 100;
+                const activeModel = hoveredModel
+                  ? result.byModel.find((m) => m.model === hoveredModel) ?? null
+                  : null;
+                const usedBarWidthPct = Math.max(0, Math.min(100, result.usedPct));
+                return (
+                  <div className="space-y-3">
+                    {showPoolBars && (
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between gap-2 text-[11px] tabular-nums" style={{ color: 'var(--agy-fg-faint)' }}>
+                          <span className="shrink-0">{result.usedPct.toFixed(1)}% of pool used</span>
+                          <span className="truncate" style={{ color: activeModel ? 'var(--agy-fg-2)' : 'var(--agy-fg-faint)' }}>
+                            {activeModel
+                              ? `${activeModel.label} · ${activeModel.shareOfUsedPct.toFixed(1)}%`
+                              : `${result.remainingPct.toFixed(1)}% left`}
+                          </span>
+                        </div>
+                        <div
+                          className="h-2.5 rounded-full overflow-hidden flex"
+                          style={{ background: 'var(--agy-elevated)' }}
+                          role="group"
+                          aria-label={`Model quota share: ${result.usedPct.toFixed(1)}% of pool used, ${result.remainingPct.toFixed(1)}% remaining`}
+                        >
+                          {usedBarWidthPct > 0 && (
+                            <div
+                              className="h-full flex gap-[1.5px] shrink-0 overflow-hidden"
+                              style={{ width: `${usedBarWidthPct}%` }}
+                            >
+                              {result.byModel.map((m) => {
+                                const isDimmed = hoveredModel !== null && hoveredModel !== m.model;
+                                return (
+                                  <button
+                                    key={m.model}
+                                    type="button"
+                                    onClick={() => focusListRow('model', m.model)}
+                                    onMouseEnter={() => setHoveredModel(m.model)}
+                                    onMouseLeave={() => setHoveredModel(null)}
+                                    onFocus={() => setHoveredModel(m.model)}
+                                    onBlur={() => setHoveredModel(null)}
+                                    className="h-full block cursor-pointer transition-opacity duration-100"
+                                    style={{
+                                      width: `${m.shareOfUsedPct}%`,
+                                      minWidth: m.shareOfUsedPct > 0 ? '2px' : undefined,
+                                      background: m.color,
+                                      opacity: isDimmed ? 0.35 : 1,
+                                    }}
+                                    title={`${m.label} — ${m.shareOfUsedPct.toFixed(1)}% of used${showPoolPct ? ` (${m.shareOfPoolPct.toFixed(1)}% pool)` : ''} · ${formatUsd(m.usd)} · ${m.turns.toLocaleString()}t (click to highlight)`}
+                                    aria-label={`Highlight ${m.label}: ${m.shareOfUsedPct.toFixed(1)}% of used`}
+                                  />
+                                );
+                              })}
+                            </div>
+                          )}
+                          {result.remainingPct > 0 && (
+                            <div
+                              className="h-full flex-1"
+                              title={`${result.remainingPct.toFixed(1)}% quota remaining`}
+                            />
+                          )}
+                        </div>
                       </div>
-                      <div className="h-1.5 rounded-full overflow-hidden" style={{ background: 'var(--agy-elevated)' }}>
-                        <div className="h-full rounded-full" style={{ width: `${m.shareOfUsedPct}%`, background: m.color }} />
-                      </div>
+                    )}
+
+                    <div className="space-y-1.5">
+                      {result.byModel.map((m) => {
+                        const isHovered = hoveredModel === m.model;
+                        const isFlashing = flashRowKey?.key === `model:${m.model}`;
+                        return (
+                          <div
+                            key={m.model}
+                            ref={(el) => {
+                              if (el) modelRowRefs.current.set(m.model, el);
+                              else modelRowRefs.current.delete(m.model);
+                            }}
+                            tabIndex={-1}
+                            onMouseEnter={() => setHoveredModel(m.model)}
+                            onMouseLeave={() => setHoveredModel(null)}
+                            className={`space-y-1 px-2 py-1.5 -mx-2 rounded-lg transition-colors duration-100 text-[12px] outline-none ${isFlashing ? 'agy-jump-flash' : ''}`}
+                            style={{ background: isHovered ? 'var(--agy-elevated)' : 'transparent' }}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <ModelBadge model={m.model} />
+                              <span className="tabular-nums text-right">
+                                <strong>{m.shareOfUsedPct.toFixed(1)}%</strong>
+                                {showPoolPct && (
+                                  <span style={{ color: 'var(--agy-fg-faint)' }}> ({m.shareOfPoolPct.toFixed(1)}% pool)</span>
+                                )}{' '}
+                                <span style={{ color: 'var(--agy-fg-muted)' }}>
+                                  · {formatUsd(m.usd)} · {m.turns.toLocaleString()}t
+                                </span>
+                              </span>
+                            </div>
+                            <div className="h-1.5 rounded-full overflow-hidden" style={{ background: 'var(--agy-elevated)' }}>
+                              <div
+                                className="h-full rounded-full"
+                                style={{
+                                  width: `${Math.max(1.5, Math.min(100, m.shareOfUsedPct))}%`,
+                                  background: m.color,
+                                }}
+                              />
+                            </div>
+                          </div>
+                        );
+                      })}
                     </div>
-                  ))}
-                </div>
-              )}
+                  </div>
+                );
+              })()}
             </section>
 
-            <section className="p-4 rounded-xl border space-y-2.5" style={{ background: 'var(--agy-card)' }}>
-              <h3 className="text-[13.5px] font-semibold">Share by Session Tree</h3>
+            <section className="p-4 rounded-xl border space-y-3" style={{ background: 'var(--agy-card)' }}>
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-[13.5px] font-semibold">Share by Session Tree</h3>
+                {result.bySession.length > 0 && (
+                  <div className="flex items-center gap-2">
+                    <span className="text-[11.5px] tabular-nums" style={{ color: 'var(--agy-fg-muted)' }}>
+                      {result.bySession.length} session{result.bySession.length > 1 ? 's' : ''}
+                    </span>
+                    <button
+                      type="button"
+                      aria-expanded={showPoolBars}
+                      onClick={() => setShowPoolBars((v) => !v)}
+                      className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[11px] font-medium border cursor-pointer transition-colors"
+                      style={{
+                        background: showPoolBars ? 'var(--agy-primary-soft)' : 'var(--agy-bg)',
+                        borderColor: showPoolBars ? 'var(--agy-primary)' : 'var(--agy-border)',
+                        color: showPoolBars ? 'var(--agy-primary)' : 'var(--agy-fg-muted)',
+                      }}
+                      title={showPoolBars ? 'Hide pool usage gauge' : 'Show pool usage gauge'}
+                    >
+                      <span>Gauge</span>
+                      {showPoolBars ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+                    </button>
+                  </div>
+                )}
+              </div>
               {result.bySession.length === 0 ? (
                 <div className="py-6 text-center text-[12.5px]" style={{ color: 'var(--agy-fg-faint)' }}>
                   No sessions attributed in this window.
                 </div>
-              ) : (
-                <div className="table-wrapper responsive-table">
-                  <table>
-                    <thead>
-                      <tr className="text-left text-[11.5px]" style={{ color: 'var(--agy-fg-muted)' }}>
-                        <th className="py-1.5 px-2">Session</th>
-                        <th className="py-1.5 px-2 text-right">Est. USD</th>
-                        <th className="py-1.5 px-2 text-right">% of Used</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y" style={{ borderColor: 'var(--agy-border)' }}>
-                      {result.bySession.map((s) => (
-                        <tr key={s.conversationId} className="text-[12px]">
-                          <td className="py-1.5 px-2">
-                            <Link to={`/sessions/${s.conversationId}`} className="font-medium hover:underline" style={{ color: 'var(--agy-primary)' }}>
-                              {s.title}
-                            </Link>
-                          </td>
-                          <td className="py-1.5 px-2 text-right tabular-nums" data-label="Est. USD">{formatUsd(s.usd)}</td>
-                          <td className="py-1.5 px-2 text-right tabular-nums font-medium" data-label="% of Used">{s.shareOfUsedPct.toFixed(1)}%</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              )}
+              ) : (() => {
+                const topSegments = result.bySession.slice(0, SESSION_PALETTE.length);
+                const otherSessions = result.bySession.slice(SESSION_PALETTE.length);
+                const otherShareUsed = otherSessions.reduce((acc, s) => acc + s.shareOfUsedPct, 0);
+                const otherUsd = otherSessions.reduce((acc, s) => acc + s.usd, 0);
+                const visibleSessions = showAllSessions
+                  ? result.bySession
+                  : result.bySession.slice(0, DEFAULT_VISIBLE_SESSIONS);
+                const showPoolPct = result.usedPct > 0 && result.usedPct < 100;
+                const usedBarWidthPct = Math.max(0, Math.min(100, result.usedPct));
+                const activeSession =
+                  hoveredSessionId && hoveredSessionId !== '__other__'
+                    ? result.bySession.find((s) => s.conversationId === hoveredSessionId) ?? null
+                    : null;
+
+                return (
+                  <div className="space-y-3">
+                    {showPoolBars && (
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between gap-2 text-[11px] tabular-nums" style={{ color: 'var(--agy-fg-faint)' }}>
+                          <span className="shrink-0">{result.usedPct.toFixed(1)}% of pool used</span>
+                          <span className="truncate" style={{ color: activeSession || hoveredSessionId === '__other__' ? 'var(--agy-fg-2)' : 'var(--agy-fg-faint)' }}>
+                            {activeSession
+                              ? `${activeSession.title} · ${activeSession.shareOfUsedPct.toFixed(1)}%`
+                              : hoveredSessionId === '__other__'
+                                ? `${otherSessions.length} other · ${otherShareUsed.toFixed(1)}%`
+                                : `${result.remainingPct.toFixed(1)}% left`}
+                          </span>
+                        </div>
+                        <div
+                          className="h-2.5 rounded-full overflow-hidden flex"
+                          style={{ background: 'var(--agy-elevated)' }}
+                          role="group"
+                          aria-label={`Session tree quota share: ${result.usedPct.toFixed(1)}% of pool used, ${result.remainingPct.toFixed(1)}% remaining`}
+                        >
+                          {usedBarWidthPct > 0 && (
+                            <div
+                              className="h-full flex gap-[1.5px] shrink-0 overflow-hidden"
+                              style={{ width: `${usedBarWidthPct}%` }}
+                            >
+                              {topSegments.map((s, idx) => {
+                                const color = SESSION_PALETTE[idx]!;
+                                const isDimmed = hoveredSessionId !== null && hoveredSessionId !== s.conversationId;
+                                return (
+                                  <button
+                                    key={s.conversationId}
+                                    type="button"
+                                    onClick={() => focusListRow('session', s.conversationId)}
+                                    onMouseEnter={() => setHoveredSessionId(s.conversationId)}
+                                    onMouseLeave={() => setHoveredSessionId(null)}
+                                    onFocus={() => setHoveredSessionId(s.conversationId)}
+                                    onBlur={() => setHoveredSessionId(null)}
+                                    className="h-full block cursor-pointer transition-opacity duration-100"
+                                    style={{
+                                      width: `${s.shareOfUsedPct}%`,
+                                      minWidth: s.shareOfUsedPct > 0 ? '2px' : undefined,
+                                      background: color,
+                                      opacity: isDimmed ? 0.35 : 1,
+                                    }}
+                                    title={`${s.title} — ${s.shareOfUsedPct.toFixed(1)}% of used${showPoolPct ? ` (${s.shareOfPoolPct.toFixed(1)}% pool)` : ''} · ${formatUsd(s.usd)} · ${s.turns.toLocaleString()}t (click to highlight)`}
+                                    aria-label={`Highlight ${s.title}: ${s.shareOfUsedPct.toFixed(1)}% of used`}
+                                  />
+                                );
+                              })}
+                              {otherSessions.length > 0 && otherShareUsed > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setShowAllSessions(true);
+                                    const firstOther = otherSessions[0];
+                                    if (firstOther) focusListRow('session', firstOther.conversationId);
+                                  }}
+                                  onMouseEnter={() => setHoveredSessionId('__other__')}
+                                  onMouseLeave={() => setHoveredSessionId(null)}
+                                  onFocus={() => setHoveredSessionId('__other__')}
+                                  onBlur={() => setHoveredSessionId(null)}
+                                  className="h-full block cursor-pointer transition-opacity duration-100"
+                                  style={{
+                                    width: `${otherShareUsed}%`,
+                                    minWidth: '2px',
+                                    background: 'var(--agy-fg-faint)',
+                                    opacity: hoveredSessionId !== null && hoveredSessionId !== '__other__' ? 0.35 : 0.65,
+                                  }}
+                                  title={`${otherSessions.length} other session${otherSessions.length > 1 ? 's' : ''} — ${otherShareUsed.toFixed(1)}% of used · ${formatUsd(otherUsd)} (click to expand & highlight)`}
+                                  aria-label={`Expand and highlight ${otherSessions.length} other sessions`}
+                                />
+                              )}
+                            </div>
+                          )}
+                          {result.remainingPct > 0 && (
+                            <div
+                              className="h-full flex-1"
+                              title={`${result.remainingPct.toFixed(1)}% quota remaining`}
+                            />
+                          )}
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="space-y-2">
+                      {visibleSessions.map((s, idx) => {
+                        const color = idx < SESSION_PALETTE.length ? SESSION_PALETTE[idx]! : 'var(--agy-fg-faint)';
+                        const isHovered =
+                          hoveredSessionId === s.conversationId ||
+                          (hoveredSessionId === '__other__' && idx >= SESSION_PALETTE.length);
+                        const isFlashing = flashRowKey?.key === `session:${s.conversationId}`;
+                        return (
+                          <div
+                            key={s.conversationId}
+                            ref={(el) => {
+                              if (el) sessionRowRefs.current.set(s.conversationId, el);
+                              else sessionRowRefs.current.delete(s.conversationId);
+                            }}
+                            tabIndex={-1}
+                            onMouseEnter={() => setHoveredSessionId(s.conversationId)}
+                            onMouseLeave={() => setHoveredSessionId(null)}
+                            className={`space-y-1 px-2 py-1.5 -mx-2 rounded-lg transition-colors duration-100 outline-none ${isFlashing ? 'agy-jump-flash' : ''}`}
+                            style={{ background: isHovered ? 'var(--agy-elevated)' : 'transparent' }}
+                          >
+                            <div className="flex items-baseline justify-between gap-3 text-[12.5px] min-w-0">
+                              <Link
+                                to={`/sessions/${s.conversationId}`}
+                                className="font-medium truncate hover:underline"
+                                style={{ color: 'var(--agy-fg)' }}
+                                title={s.title}
+                              >
+                                {s.title}
+                              </Link>
+                              <span className="font-semibold tabular-nums shrink-0">
+                                {s.shareOfUsedPct.toFixed(1)}%
+                              </span>
+                            </div>
+                            <div className="h-1.5 rounded-full overflow-hidden" style={{ background: 'var(--agy-elevated)' }}>
+                              <div
+                                className="h-full rounded-full"
+                                style={{
+                                  width: `${Math.max(1.5, Math.min(100, s.shareOfUsedPct))}%`,
+                                  background: color,
+                                  opacity: idx < SESSION_PALETTE.length ? 1 : 0.7,
+                                }}
+                              />
+                            </div>
+                            <div className="flex items-center justify-between gap-2 text-[11px] tabular-nums" style={{ color: 'var(--agy-fg-faint)' }}>
+                              <span className="truncate">{s.projectName || '\u00A0'}</span>
+                              <span className="shrink-0">
+                                {showPoolPct ? `${s.shareOfPoolPct.toFixed(1)}% pool · ` : ''}
+                                {formatUsd(s.usd)} · {s.turns.toLocaleString()}t
+                              </span>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    {result.bySession.length > DEFAULT_VISIBLE_SESSIONS && (
+                      <div className="pt-0.5 flex justify-end">
+                        <button
+                          type="button"
+                          onClick={() => setShowAllSessions((v) => !v)}
+                          className="text-[11.5px] font-medium hover:underline cursor-pointer"
+                          style={{ color: 'var(--agy-primary)' }}
+                        >
+                          {showAllSessions
+                            ? `Show top ${DEFAULT_VISIBLE_SESSIONS}`
+                            : `Show all ${result.bySession.length} sessions`}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
             </section>
           </div>
         </>

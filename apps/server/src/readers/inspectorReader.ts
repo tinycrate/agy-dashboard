@@ -64,7 +64,32 @@ function isSkillReadCall(name: string, args: unknown): boolean {
 
 const MAX_RULE_BYTES = 65_536;
 const MAX_RULE_CHARS = 16_000;
-const MAX_COMPOSITION_CACHE = 2;
+const MAX_COMPOSITION_CACHE = 8;
+const CONTEXT_RULES_CACHE_TTL_MS = 5_000;
+const MAX_CONTEXT_RULES_CACHE = 16;
+
+function lineMayHaveStepIndex(line: string, stepIndex: number): boolean {
+  const target = String(stepIndex);
+  let pos = 0;
+  while ((pos = line.indexOf('"step_index"', pos)) !== -1) {
+    let i = pos + 12; // '"step_index"'.length
+    while (i < line.length && (line.charCodeAt(i) === 32 || line.charCodeAt(i) === 9)) i += 1;
+    if (line.charCodeAt(i) !== 58) { // ':'
+      pos = i;
+      continue;
+    }
+    i += 1;
+    while (i < line.length && (line.charCodeAt(i) === 32 || line.charCodeAt(i) === 9)) i += 1;
+    if (line.startsWith(target, i)) {
+      const after = line.charCodeAt(i + target.length);
+      if (!(after >= 48 && after <= 57) && after !== 46) {
+        return true;
+      }
+    }
+    pos = i;
+  }
+  return false;
+}
 
 function collapsePreview(raw: string, max = 160): string {
   const flat = raw.replace(/\s+/g, ' ').trim();
@@ -510,11 +535,17 @@ interface ParsedTranscriptCacheEntry {
   steps: StepItem[];
   minimap: StepMinimapItem[];
   undoneCount: number;
+  searchTextBySeq: Map<number, string>;
 }
 
 interface CompositionCacheEntry {
   sig: string;
   data: ContextCompositionResponse;
+}
+
+interface ContextRulesCacheEntry {
+  cachedAtMs: number;
+  rules: ContextRuleInfo[];
 }
 
 /**
@@ -525,9 +556,30 @@ export class InspectorReader {
   private appDataDir: string;
   private parsedCache = new Map<string, ParsedTranscriptCacheEntry>();
   private compositionCache = new Map<string, CompositionCacheEntry>();
+  private contextRulesCache = new Map<string, ContextRulesCacheEntry>();
 
   constructor(appDataDir: string) {
     this.appDataDir = appDataDir;
+  }
+
+  private getCachedContextRules(geminiDir: string, workspacePaths: string[]): ContextRuleInfo[] {
+    const key = `${geminiDir}\0${workspacePaths.join('\0')}`;
+    const nowMs = Date.now();
+    const cached = this.contextRulesCache.get(key);
+    if (cached && nowMs - cached.cachedAtMs < CONTEXT_RULES_CACHE_TTL_MS) {
+      this.contextRulesCache.delete(key);
+      this.contextRulesCache.set(key, cached);
+      return cached.rules;
+    }
+    const rules = readContextRules(geminiDir, workspacePaths);
+    this.contextRulesCache.delete(key);
+    this.contextRulesCache.set(key, { cachedAtMs: nowMs, rules });
+    while (this.contextRulesCache.size > MAX_CONTEXT_RULES_CACHE) {
+      const oldest = this.contextRulesCache.keys().next().value;
+      if (oldest !== undefined) this.contextRulesCache.delete(oldest);
+      else break;
+    }
+    return rules;
   }
 
   private assertValidConvId(convId: string): boolean {
@@ -543,17 +595,22 @@ export class InspectorReader {
     }
   }
 
-  private loadParsed(convId: string): { steps: StepItem[]; minimap: StepMinimapItem[]; undoneCount: number } {
+  private loadParsed(convId: string): {
+    steps: StepItem[];
+    minimap: StepMinimapItem[];
+    undoneCount: number;
+    searchTextBySeq: Map<number, string>;
+  } {
     const path = join(this.appDataDir, 'brain', convId, '.system_generated', 'logs', 'transcript.jsonl');
     if (!existsSync(path)) {
-      return { steps: [], minimap: [], undoneCount: 0 };
+      return { steps: [], minimap: [], undoneCount: 0, searchTextBySeq: new Map() };
     }
     let sig = '';
     try {
       const st = statSync(path);
       sig = `${convId}:${st.size}:${st.mtimeMs}`;
     } catch {
-      return { steps: [], minimap: [], undoneCount: 0 };
+      return { steps: [], minimap: [], undoneCount: 0, searchTextBySeq: new Map() };
     }
 
     const cached = this.parsedCache.get(convId);
@@ -565,13 +622,21 @@ export class InspectorReader {
     }
 
     const parsed = parseTranscriptAscending(readFileSync(path, 'utf-8'));
-    this.parsedCache.set(convId, { sig, ...parsed });
+    const searchTextBySeq = new Map<number, string>();
+    for (const s of parsed.steps) {
+      searchTextBySeq.set(
+        s.seq,
+        `${s.content} ${s.thinking ?? ''} ${s.error ?? ''} ${JSON.stringify(s.toolCalls)} ${JSON.stringify(s.pairedToolCall ?? '')}`.toLowerCase(),
+      );
+    }
+    const entry: ParsedTranscriptCacheEntry = { sig, ...parsed, searchTextBySeq };
+    this.parsedCache.set(convId, entry);
     while (this.parsedCache.size > MAX_PARSED_CACHE) {
       const oldestKey = this.parsedCache.keys().next().value;
       if (oldestKey !== undefined) this.parsedCache.delete(oldestKey);
       else break;
     }
-    return parsed;
+    return entry;
   }
 
   resolveSafeBrainFile(targetPath: string): { realPath: string; contentType: string } | null {
@@ -620,6 +685,66 @@ export class InspectorReader {
     const usedFullFile = hasFull;
     const targetPath = hasFull ? fullPath : compactPath;
 
+    const buildFullResponse = (obj: Record<string, unknown>, idx: number): StepsResponse => {
+      const step = sanitizeStep(obj, idx);
+      if (step.content.length > MAX_FULL_STEP_CHARS) {
+        step.content = `${step.content.slice(0, MAX_FULL_STEP_CHARS)}\n\n… [truncated at ${MAX_FULL_STEP_CHARS.toLocaleString()} chars]`;
+      }
+      if (step.thinking && step.thinking.length > MAX_FULL_STEP_CHARS) {
+        step.thinking = `${step.thinking.slice(0, MAX_FULL_STEP_CHARS)}\n\n… [truncated at ${MAX_FULL_STEP_CHARS.toLocaleString()} chars]`;
+      }
+      return {
+        conversationId: convId,
+        totalSteps: 1,
+        offset: 0,
+        limit: 1,
+        steps: [step],
+        isFull: usedFullFile,
+      };
+    };
+
+    const verifyStepIndex = Number.isFinite(stepIndex) && stepIndex >= 0;
+
+    // Fast path when seq is provided: skip JSON.parse for lines 0..seq-1 and stop immediately on match
+    if (seq !== undefined) {
+      let mismatchFallback = false;
+      const input = createReadStream(targetPath, { encoding: 'utf-8' });
+      const rl = createInterface({ input, crlfDelay: Infinity });
+      let lineIdx = -1;
+      try {
+        for await (const line of rl) {
+          lineIdx += 1;
+          if (lineIdx < seq) continue;
+          if (lineIdx === seq) {
+            if (!line.trim()) {
+              mismatchFallback = verifyStepIndex;
+              break;
+            }
+            let obj: Record<string, unknown>;
+            try {
+              obj = JSON.parse(line) as Record<string, unknown>;
+            } catch {
+              mismatchFallback = verifyStepIndex;
+              break;
+            }
+            if (!verifyStepIndex || obj.step_index === stepIndex) {
+              return buildFullResponse(obj, lineIdx);
+            }
+            mismatchFallback = true;
+            break;
+          }
+          break;
+        }
+      } finally {
+        rl.close();
+        input.destroy();
+      }
+      if (!mismatchFallback) {
+        return { conversationId: convId, totalSteps: 0, offset: 0, limit: 1, steps: [], isFull: usedFullFile };
+      }
+    }
+
+    // Lookup by stepIndex (or mismatch fallback): pre-filter raw lines before calling JSON.parse
     const input = createReadStream(targetPath, { encoding: 'utf-8' });
     const rl = createInterface({ input, crlfDelay: Infinity });
     let lastMatch: { obj: Record<string, unknown>; lineIdx: number } | null = null;
@@ -628,30 +753,11 @@ export class InspectorReader {
       for await (const line of rl) {
         lineIdx += 1;
         if (!line.trim()) continue;
+        if (!lineMayHaveStepIndex(line, stepIndex)) continue;
         let obj: Record<string, unknown>;
         try {
           obj = JSON.parse(line) as Record<string, unknown>;
         } catch {
-          continue;
-        }
-        if (seq !== undefined) {
-          if (lineIdx === seq) {
-            const step = sanitizeStep(obj, lineIdx);
-            if (step.content.length > MAX_FULL_STEP_CHARS) {
-              step.content = `${step.content.slice(0, MAX_FULL_STEP_CHARS)}\n\n… [truncated at ${MAX_FULL_STEP_CHARS.toLocaleString()} chars]`;
-            }
-            if (step.thinking && step.thinking.length > MAX_FULL_STEP_CHARS) {
-              step.thinking = `${step.thinking.slice(0, MAX_FULL_STEP_CHARS)}\n\n… [truncated at ${MAX_FULL_STEP_CHARS.toLocaleString()} chars]`;
-            }
-            return {
-              conversationId: convId,
-              totalSteps: 1,
-              offset: 0,
-              limit: 1,
-              steps: [step],
-              isFull: usedFullFile,
-            };
-          }
           continue;
         }
         if (obj.step_index === stepIndex) {
@@ -659,21 +765,7 @@ export class InspectorReader {
         }
       }
       if (lastMatch) {
-        const step = sanitizeStep(lastMatch.obj, lastMatch.lineIdx);
-        if (step.content.length > MAX_FULL_STEP_CHARS) {
-          step.content = `${step.content.slice(0, MAX_FULL_STEP_CHARS)}\n\n… [truncated at ${MAX_FULL_STEP_CHARS.toLocaleString()} chars]`;
-        }
-        if (step.thinking && step.thinking.length > MAX_FULL_STEP_CHARS) {
-          step.thinking = `${step.thinking.slice(0, MAX_FULL_STEP_CHARS)}\n\n… [truncated at ${MAX_FULL_STEP_CHARS.toLocaleString()} chars]`;
-        }
-        return {
-          conversationId: convId,
-          totalSteps: 1,
-          offset: 0,
-          limit: 1,
-          steps: [step],
-          isFull: usedFullFile,
-        };
+        return buildFullResponse(lastMatch.obj, lastMatch.lineIdx);
       }
       return { conversationId: convId, totalSteps: 0, offset: 0, limit: 1, steps: [], isFull: usedFullFile };
     } finally {
@@ -701,7 +793,7 @@ export class InspectorReader {
     const sourceFile: 'transcript_full' | 'transcript' = hasFull ? 'transcript_full' : 'transcript';
 
     const rules = includeItems && opts?.geminiDir
-      ? readContextRules(opts.geminiDir, opts.workspacePaths ?? [])
+      ? this.getCachedContextRules(opts.geminiDir, opts.workspacePaths ?? [])
       : undefined;
     const activeMcpServers = includeItems ? (opts?.activeMcpServers ?? []) : undefined;
 
@@ -718,6 +810,18 @@ export class InspectorReader {
       };
     }
 
+    const formatFromCached = (cachedData: ContextCompositionResponse): ContextCompositionResponse => {
+      if (includeItems) {
+        return {
+          ...cachedData,
+          rules: rules ?? [],
+          activeMcpServers: activeMcpServers ?? [],
+        };
+      }
+      const { items: _items, ...summary } = cachedData;
+      return summary;
+    };
+
     const targetPath = hasFull ? fullPath : compactPath;
     let fileSig = '';
     try {
@@ -726,20 +830,18 @@ export class InspectorReader {
     } catch {
       fileSig = '';
     }
-    const cacheKey = `${convId}:${includeItems ? '1' : '0'}`;
     if (fileSig) {
-      const cached = this.compositionCache.get(cacheKey);
+      const cached = this.compositionCache.get(convId);
       if (cached && cached.sig === fileSig) {
-        if (includeItems) {
-          return {
-            ...cached.data,
-            rules: rules ?? [],
-            activeMcpServers: activeMcpServers ?? [],
-          };
-        }
-        return cached.data;
+        // Refresh LRU order
+        this.compositionCache.delete(convId);
+        this.compositionCache.set(convId, cached);
+        return formatFromCached(cached.data);
       }
     }
+
+    // Always collect items once per (convId, fileSig) so includeItems=false and includeItems=true share one parse
+    const collectItems = true;
 
     interface LightRecord {
       seq: number;
@@ -825,7 +927,7 @@ export class InspectorReader {
             const fullArgPath = typeof rawPath === 'string' ? rawPath : '';
             const target = extractToolTarget(name, rec.args);
             nextPending.push({ name, isSkill, target, fullPath: fullArgPath });
-            if (includeItems) {
+            if (collectItems) {
               toolCallNames.push(name);
               previewParts.push(target ? `${name}(${target})` : name);
             }
@@ -836,7 +938,7 @@ export class InspectorReader {
             }
           }
           toolCallCount = nextPending.length;
-          if (includeItems) {
+          if (collectItems) {
             toolCallsPreview = collapsePreview(previewParts.join(' · '), 160);
           }
           pendingCalls = nextPending;
@@ -850,7 +952,7 @@ export class InspectorReader {
         }
         const isSkillOutput = Boolean(paired?.isSkill);
 
-        const recItems: ContextBrowserItem[] | undefined = includeItems ? [] : undefined;
+        const recItems: ContextBrowserItem[] | undefined = collectItems ? [] : undefined;
         if (recItems) {
           if (type === 'CHECKPOINT' && contentChars > 0) {
             recItems.push({
@@ -1016,7 +1118,7 @@ export class InspectorReader {
 
     const active = records.filter((r) => !r.undone);
     if (active.length === 0) {
-      return {
+      const emptyData: ContextCompositionResponse = {
         conversationId: convId,
         actualContextTokens: 0,
         estimatedTranscriptTokens: 0,
@@ -1024,8 +1126,18 @@ export class InspectorReader {
         sourceFile,
         mediaCount: 0,
         categories: [],
-        ...(includeItems ? { items: [], rules: rules ?? [], activeMcpServers: activeMcpServers ?? [] } : {}),
+        items: [],
       };
+      if (fileSig) {
+        this.compositionCache.delete(convId);
+        this.compositionCache.set(convId, { sig: fileSig, data: emptyData });
+        while (this.compositionCache.size > MAX_COMPOSITION_CACHE) {
+          const oldestKey = this.compositionCache.keys().next().value;
+          if (oldestKey) this.compositionCache.delete(oldestKey);
+          else break;
+        }
+      }
+      return formatFromCached(emptyData);
     }
 
     let lastCpIdx = -1;
@@ -1068,9 +1180,9 @@ export class InspectorReader {
     };
 
     let mediaCount = 0;
-    const browserItems: ContextBrowserItem[] | undefined = includeItems ? [] : undefined;
+    const browserItems: ContextBrowserItem[] = [];
     for (const r of slice) {
-      if (browserItems && r.items) {
+      if (r.items) {
         browserItems.push(...r.items);
       }
       if (r.type === 'CHECKPOINT') {
@@ -1163,25 +1275,20 @@ export class InspectorReader {
       sourceFile,
       mediaCount,
       categories,
-      ...(includeItems ? { items: browserItems ?? [] } : {}),
+      items: browserItems,
     };
 
     if (fileSig) {
-      if (this.compositionCache.size >= MAX_COMPOSITION_CACHE) {
+      this.compositionCache.delete(convId);
+      this.compositionCache.set(convId, { sig: fileSig, data: baseData });
+      while (this.compositionCache.size > MAX_COMPOSITION_CACHE) {
         const oldestKey = this.compositionCache.keys().next().value;
         if (oldestKey) this.compositionCache.delete(oldestKey);
+        else break;
       }
-      this.compositionCache.set(cacheKey, { sig: fileSig, data: baseData });
     }
 
-    if (includeItems) {
-      return {
-        ...baseData,
-        rules: rules ?? [],
-        activeMcpServers: activeMcpServers ?? [],
-      };
-    }
-    return baseData;
+    return formatFromCached(baseData);
   }
 
   getMinimap(
@@ -1325,7 +1432,7 @@ export class InspectorReader {
   ): StepsResponse | null {
     if (!this.assertValidConvId(convId)) return null;
 
-    const { steps: allPaired, minimap: allMinimap, undoneCount } = this.loadParsed(convId);
+    const { steps: allPaired, minimap: allMinimap, undoneCount, searchTextBySeq } = this.loadParsed(convId);
     const includeUndone = Boolean(opts.includeUndone || opts.undoneOnly);
     const visibleMinimap = includeUndone ? allMinimap : allMinimap.filter((m) => !m.undone);
 
@@ -1397,7 +1504,7 @@ export class InspectorReader {
         if (includeNonZeroExits ? !isStepError(s) : !isExecutionError(s)) return false;
       }
       if (searchLower) {
-        const hay = `${s.content} ${s.thinking ?? ''} ${s.error ?? ''} ${JSON.stringify(s.toolCalls)} ${JSON.stringify(s.pairedToolCall ?? '')}`.toLowerCase();
+        const hay = searchTextBySeq.get(s.seq) ?? '';
         if (!hay.includes(searchLower)) return false;
       }
       return true;

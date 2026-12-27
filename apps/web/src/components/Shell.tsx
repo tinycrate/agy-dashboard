@@ -40,6 +40,12 @@ function getPrefetchPath(to: string): string {
   return '/api/health';
 }
 
+function preloadRouteChunk(to: string): void {
+  if (to === '/swarms') void import('../pages/SwarmsPage');
+  else if (to === '/analytics') void import('../pages/AnalyticsPage');
+  else if (to === '/system') void import('../pages/SystemPage');
+}
+
 const NAV_ITEMS = [
   { to: '/', label: 'Pulse', icon: Activity, end: true },
   { to: '/sessions', label: 'Sessions', icon: MessageSquare, end: false },
@@ -63,14 +69,36 @@ export function Shell({ streamStatus, streamVersion, children }: ShellProps) {
       }
     };
     window.addEventListener('keydown', onKey);
+
+    // Preload small lazy route chunks during idle time so first click never flashes Suspense fallback
+    const preloadAllLazyRoutes = () => {
+      void import('../pages/SwarmsPage');
+      void import('../pages/AnalyticsPage');
+      void import('../pages/SystemPage');
+    };
+    const w = window as Window & {
+      requestIdleCallback?: (cb: () => void) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    let idleId: number | null = null;
+    let timeoutId: number | null = null;
+    if (typeof w.requestIdleCallback === 'function') {
+      idleId = w.requestIdleCallback(preloadAllLazyRoutes);
+    } else {
+      timeoutId = window.setTimeout(preloadAllLazyRoutes, 600);
+    }
+
     return () => {
       window.removeEventListener('keydown', onKey);
       if (hoverTimerRef.current !== null) window.clearTimeout(hoverTimerRef.current);
+      if (idleId !== null && typeof w.cancelIdleCallback === 'function') w.cancelIdleCallback(idleId);
+      if (timeoutId !== null) window.clearTimeout(timeoutId);
     };
   }, []);
 
-  // FR #4: Guarded hover/focus intent prefetch strictly for the 5 top-level nav links (~70ms delay)
+  // FR #4: Preload lazy route chunk immediately (0ms); keep 70ms intent delay for API data prefetch
   const schedulePrefetch = (to: string) => {
+    preloadRouteChunk(to);
     if (hoverTimerRef.current !== null) window.clearTimeout(hoverTimerRef.current);
     hoverTimerRef.current = window.setTimeout(() => {
       prefetch(getPrefetchPath(to), streamVersion);
@@ -131,6 +159,8 @@ export function Shell({ streamStatus, streamVersion, children }: ShellProps) {
               key={to}
               to={to}
               end={end}
+              onMouseEnter={() => preloadRouteChunk(to)}
+              onPointerDown={() => preloadRouteChunk(to)}
               onPointerEnter={() => schedulePrefetch(to)}
               onPointerLeave={cancelPrefetch}
               onFocus={() => schedulePrefetch(to)}
@@ -226,6 +256,8 @@ export function Shell({ streamStatus, streamVersion, children }: ShellProps) {
             key={to}
             to={to}
             end={end}
+            onMouseEnter={() => preloadRouteChunk(to)}
+            onPointerDown={() => preloadRouteChunk(to)}
             onPointerEnter={() => schedulePrefetch(to)}
             onPointerLeave={cancelPrefetch}
             onFocus={() => schedulePrefetch(to)}

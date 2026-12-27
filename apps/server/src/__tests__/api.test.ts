@@ -239,4 +239,102 @@ describe('Fastify API, BASE_PATH asset rewriting & Bug #18 nested routes', () =>
 
     await app.close();
   });
+
+  it('compresses JSON >= 1KB, leaves /api/stream uncompressed, sets immutable Cache-Control on /assets/*, and caches analytics/pulse', async () => {
+    const gemini = makeTmp();
+    const webDist = makeTmp();
+    const snapDir = makeTmp();
+    const convUuid = '33333333-4444-5555-6666-777777777777';
+
+    mkdirSync(join(gemini, 'antigravity-cli', 'brain', convUuid, '.system_generated', 'logs'), { recursive: true });
+    writeFileSync(
+      join(gemini, 'antigravity-cli', 'brain', convUuid, '.system_generated', 'logs', 'transcript.jsonl'),
+      JSON.stringify({
+        step_index: 0,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: new Date().toISOString(),
+        model: 'gemini-4-neon-high',
+        input_tokens: 1500,
+        cache_read_tokens: 500,
+        output_tokens: 100,
+        content: 'hello world',
+      }) + '\n',
+    );
+
+    mkdirSync(join(webDist, 'assets'), { recursive: true });
+    writeFileSync(join(webDist, 'index.html'), '<!doctype html><html><head></head><body>ok</body></html>');
+    writeFileSync(join(webDist, 'assets', 'index-hash123.js'), 'console.log("hi");'.repeat(120));
+    writeFileSync(join(webDist, 'favicon.svg'), '<svg xmlns="http://www.w3.org/2000/svg"></svg>');
+
+    const cfg = loadConfig({
+      GEMINI_DIR: gemini,
+      BASE_PATH: '',
+      SNAP_TMP_DIR: snapDir,
+      WEB_DIST_DIR: webDist,
+    });
+    const { app, state } = await buildApp(cfg, { startPoller: false });
+
+    // Hashed asset gets immutable 1y Cache-Control and compression
+    const assetRes = await app.inject({
+      method: 'GET',
+      url: '/assets/index-hash123.js',
+      headers: { 'accept-encoding': 'gzip' },
+    });
+    expect(assetRes.statusCode).toBe(200);
+    expect(assetRes.headers['cache-control']).toBe('public, max-age=31536000, immutable');
+    expect(assetRes.headers['content-encoding']).toBe('gzip');
+
+    // Non-hashed static file gets no-cache
+    const favRes = await app.inject({
+      method: 'GET',
+      url: '/favicon.svg',
+      headers: { 'accept-encoding': 'gzip' },
+    });
+    expect(favRes.statusCode).toBe(200);
+    expect(favRes.headers['cache-control']).toBe('no-cache');
+
+    // Large JSON endpoint gets gzip compressed
+    const jsonRes = await app.inject({
+      method: 'GET',
+      url: '/api/analytics?window=7d&tzOffsetMin=0',
+      headers: { 'accept-encoding': 'gzip' },
+    });
+    expect(jsonRes.statusCode).toBe(200);
+    expect(jsonRes.headers['content-encoding']).toBe('gzip');
+
+    // SSE /api/stream MUST NOT be compressed (test via real HTTP socket since reply.hijack streams forever)
+    const address = await app.listen({ host: '127.0.0.1', port: 0 });
+    try {
+      const ctrl = new AbortController();
+      const sseRes = await fetch(`${address}/api/stream`, {
+        headers: { 'accept-encoding': 'gzip, br' },
+        signal: ctrl.signal,
+      });
+      expect(sseRes.status).toBe(200);
+      expect(sseRes.headers.get('content-type')).toContain('text/event-stream');
+      expect(sseRes.headers.get('content-encoding')).toBeNull();
+      ctrl.abort();
+      await sseRes.body?.cancel().catch(() => {});
+    } finally {
+      await app.close();
+    }
+
+    // State caching behavior: repeated getAnalytics/getPulse return cached reference; notifyStateChange invalidates
+    const a1 = state.getAnalytics('7d', 0);
+    const a2 = state.getAnalytics('7d', 0);
+    expect(a2).toBe(a1);
+
+    const p1 = state.getPulse('24h');
+    const p2 = state.getPulse('24h');
+    expect(p2).toBe(p1);
+    const p7 = state.getPulse('7d');
+    expect(p7).not.toBe(p1);
+
+    state.notifyStateChange();
+    const a3 = state.getAnalytics('7d', 0);
+    const p3 = state.getPulse('24h');
+    expect(a3).not.toBe(a1);
+    expect(p3).not.toBe(p1);
+  });
 });

@@ -22,6 +22,7 @@ import { LightboxDialog } from '../components/LightboxDialog';
 import { ModelBadge } from '../components/ModelBadge';
 import { StatusDot } from '../components/StatusDot';
 import { apiFetch, apiFetchSWR, getCached } from '../lib/api';
+import { useDelayedFlag } from '../lib/useDelayedFlag';
 import { formatRelativeTime, formatShortDateTime } from '../lib/format';
 
 interface SwarmsPageProps {
@@ -105,6 +106,10 @@ export function SwarmsPage({ streamVersion }: SwarmsPageProps) {
   const [detail, setDetail] = useState<SwarmDetail | null>(() =>
     detailEndpoint ? getCached<SwarmDetail>(detailEndpoint) : null,
   );
+  const [detailLoading, setDetailLoading] = useState<boolean>(
+    () => Boolean(detailEndpoint && !getCached<SwarmDetail>(detailEndpoint)),
+  );
+  const showDetailColdLoading = useDelayedFlag(detailLoading && detail !== null, 120);
 
   const [board, setBoard] = useState<SwarmBoardResponse | null>(null);
   const [overviewBoard, setOverviewBoard] = useState<SwarmBoardResponse | null>(null);
@@ -122,15 +127,22 @@ export function SwarmsPage({ streamVersion }: SwarmsPageProps) {
   const [hoveredNode, setHoveredNode] = useState<string | null>(null);
   const [lightbox, setLightbox] = useState<{ src: string; caption: string } | null>(null);
 
-  // Reset filters and hover state whenever the active swarm changes
+  // Reset filters and hover state whenever the active swarm changes (keep prior board mounted while cold-fetching)
   useEffect(() => {
     setChannel('all');
     setAgentFilter('');
     setBoardQuery('');
     setDebouncedBoardQuery('');
     setHoveredNode(null);
-    setBoard(null);
-    setOverviewBoard(null);
+    if (activeId) {
+      const cachedOverview = getCached<SwarmBoardResponse>(`/api/swarms/${activeId}/board?limit=5`);
+      if (cachedOverview) setOverviewBoard(cachedOverview);
+      const cachedBoard = getCached<SwarmBoardResponse>(`/api/swarms/${activeId}/board?limit=${BOARD_PAGE_LIMIT}`);
+      if (cachedBoard) setBoard(cachedBoard);
+    } else {
+      setBoard(null);
+      setOverviewBoard(null);
+    }
     setOlderMessages([]);
     setHasMoreOlder(false);
     setLoadingOlder(false);
@@ -170,17 +182,27 @@ export function SwarmsPage({ streamVersion }: SwarmsPageProps) {
   useEffect(() => {
     if (!activeId || !detailEndpoint) {
       setDetail(null);
+      setDetailLoading(false);
       return;
     }
     const cached = getCached<SwarmDetail>(detailEndpoint);
-    if (cached) setDetail(cached);
+    if (cached) {
+      setDetail(cached);
+      setDetailLoading(false);
+    } else {
+      setDetailLoading(true);
+    }
     let active = true;
     apiFetchSWR<SwarmDetail>(detailEndpoint, streamVersion)
       .then((res) => {
-        if (active) setDetail(res);
+        if (!active) return;
+        setDetail(res);
+        setDetailLoading(false);
       })
       .catch(() => {
-        if (active && !cached) setDetail(null);
+        if (!active) return;
+        if (!cached) setDetail((prev) => prev ?? null);
+        setDetailLoading(false);
       });
     return () => {
       active = false;
@@ -219,14 +241,6 @@ export function SwarmsPage({ streamVersion }: SwarmsPageProps) {
         setHasMoreOlder(res.messages.length >= BOARD_PAGE_LIMIT && (res.messages[0]?.seq ?? 0) > 1);
       }
     };
-
-    if (trimmedQ) {
-      const ctrl = new AbortController();
-      apiFetch<SwarmBoardResponse>(boardEndpoint, ctrl.signal)
-        .then(applyBoard)
-        .catch(() => {});
-      return () => ctrl.abort();
-    }
 
     const cached = getCached<SwarmBoardResponse>(boardEndpoint);
     if (cached) applyBoard(cached);
@@ -501,8 +515,13 @@ export function SwarmsPage({ streamVersion }: SwarmsPageProps) {
       </aside>
 
       {/* Right Detail Pane */}
-      <div className={`${showListOnMobile ? 'hidden md:flex' : 'flex'} flex-1 flex-col min-w-0 md:h-dvh md:overflow-y-auto`}>
-        <div className="p-4 md:p-6 max-w-6xl w-full mx-auto space-y-4">
+      <div className={`${showListOnMobile ? 'hidden md:flex' : 'flex'} flex-1 flex-col min-w-0 md:h-dvh md:overflow-y-auto relative`}>
+        {showDetailColdLoading && (
+          <div className="cold-loading-bar-overlay" role="status" aria-label="Loading swarm">
+            <div className="cold-loading-bar" />
+          </div>
+        )}
+        <div className={`p-4 md:p-6 max-w-6xl w-full mx-auto space-y-4 ${showDetailColdLoading ? 'is-revalidating' : ''}`}>
           <div className="md:hidden">
             <button
               type="button"

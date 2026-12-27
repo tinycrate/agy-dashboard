@@ -22,168 +22,38 @@ interface MinimapSegment {
   width: number;
 }
 
-interface MinimapTracksProps {
-  segments: MinimapSegment[];
-  subcallByStep: Map<number, ConversationSummary[]>;
-  activeStepIndex: number | null;
-  activeSeq: number | null;
-  onJump: (stepIndex: number, seq?: number) => void;
-  onHover: (item: StepMinimapItem | null) => void;
-}
-
 const MIN_ZOOM_SPAN = 3;
 const DRAG_DEADZONE_PX = 6;
+const TRACK_HEIGHT_PX = 12;
+const TRACK_GAP_PX = 4;
 
-const MinimapTracks = memo(function MinimapTracks({
-  segments,
-  subcallByStep,
-  activeStepIndex,
-  activeSeq,
-  onJump,
-  onHover,
-}: MinimapTracksProps) {
-  const hasSubcalls = subcallByStep.size > 0;
+function readThemePalette() {
+  if (typeof window === 'undefined' || typeof document === 'undefined') {
+    return {
+      bg: '#111214',
+      fg: '#e8eaed',
+      error: '#f87171',
+      primary: '#3b82f6',
+    };
+  }
+  const styles = getComputedStyle(document.documentElement);
+  return {
+    bg: styles.getPropertyValue('--agy-bg').trim() || '#111214',
+    fg: styles.getPropertyValue('--agy-fg').trim() || '#e8eaed',
+    error: styles.getPropertyValue('--agy-error').trim() || '#f87171',
+    primary: styles.getPropertyValue('--agy-primary').trim() || '#3b82f6',
+  };
+}
 
-  return (
-    <>
-      {/* Track 1: Input / System / Checkpoint */}
-      <span className="col-start-1 row-start-1 text-[10px] font-mono self-center" style={{ color: 'var(--agy-fg-faint)' }}>
-        Input
-      </span>
-      <div className="col-start-2 row-start-1 h-3 relative rounded overflow-hidden" style={{ background: 'var(--agy-bg)' }}>
-        {segments.map(({ item, left, width }) => {
-          if (item.type !== 'USER_INPUT' && item.type !== 'SYSTEM_MESSAGE' && item.type !== 'CHECKPOINT' && !item.isHandoff) {
-            return null;
-          }
-          const bg =
-            item.type === 'USER_INPUT'
-              ? '#60a5fa'
-              : item.type === 'CHECKPOINT'
-                ? '#f59e0b'
-                : '#34d399';
-          const isActive = activeSeq !== null ? activeSeq === item.seq : activeStepIndex === item.stepIndex;
-          return (
-            <button
-              key={`in-${item.seq}`}
-              type="button"
-              tabIndex={-1}
-              aria-label={`Jump to step ${item.stepIndex}${item.undone ? ' (undone)' : ''}`}
-              onClick={() => onJump(item.stepIndex, item.seq)}
-              onMouseEnter={() => onHover(item)}
-              onMouseLeave={() => onHover(null)}
-              className="absolute inset-y-0 cursor-pointer border-0 p-0"
-              style={{
-                left: `${left}%`,
-                width: `${Math.max(0.45, width)}%`,
-                background: bg,
-                opacity: item.undone ? 0.35 : 1,
-                outline: isActive ? '1px solid var(--agy-fg)' : undefined,
-              }}
-            />
-          );
-        })}
-      </div>
+function drawRoundedTrackBg(ctx: CanvasRenderingContext2D, y: number, w: number, h: number, color: string) {
+  const r = 3;
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.roundRect(0, y, w, h, r);
+  ctx.fill();
+}
 
-      {/* Track 2: Model responses */}
-      <span className="col-start-1 row-start-2 text-[10px] font-mono self-center" style={{ color: 'var(--agy-fg-faint)' }}>
-        Model
-      </span>
-      <div className="col-start-2 row-start-2 h-3 relative rounded overflow-hidden" style={{ background: 'var(--agy-bg)' }}>
-        {segments.map(({ item, left, width }) => {
-          if (item.type !== 'PLANNER_RESPONSE') return null;
-          const color = getModelInfo(item.model).color;
-          const isActive = activeSeq !== null ? activeSeq === item.seq : activeStepIndex === item.stepIndex;
-          return (
-            <button
-              key={`md-${item.seq}`}
-              type="button"
-              tabIndex={-1}
-              aria-label={`Jump to step ${item.stepIndex}${item.undone ? ' (undone)' : ''}`}
-              onClick={() => onJump(item.stepIndex, item.seq)}
-              onMouseEnter={() => onHover(item)}
-              onMouseLeave={() => onHover(null)}
-              className="absolute inset-y-0 cursor-pointer border-0 p-0"
-              style={{
-                left: `${left}%`,
-                width: `${width}%`,
-                background: item.isError ? 'var(--agy-error)' : color,
-                opacity: item.undone ? 0.35 : isActive ? 1 : 0.85,
-              }}
-            />
-          );
-        })}
-      </div>
-
-      {/* Track 3: Tools / Errors */}
-      <span className="col-start-1 row-start-3 text-[10px] font-mono self-center" style={{ color: 'var(--agy-fg-faint)' }}>
-        Tools
-      </span>
-      <div className="col-start-2 row-start-3 h-3 relative rounded overflow-hidden" style={{ background: 'var(--agy-bg)' }}>
-        {segments.map(({ item, left, width }) => {
-          if (item.type !== 'GENERIC' && !item.isError) return null;
-          const bg = item.isError
-            ? item.exitCode !== null && item.exitCode !== 0 && !item.status.includes('ERROR')
-              ? '#f59e0b'
-              : 'var(--agy-error)'
-            : '#fb923c';
-          return (
-            <button
-              key={`tl-${item.seq}`}
-              type="button"
-              tabIndex={-1}
-              aria-label={`Jump to step ${item.stepIndex}${item.undone ? ' (undone)' : ''}`}
-              onClick={() => onJump(item.stepIndex, item.seq)}
-              onMouseEnter={() => onHover(item)}
-              onMouseLeave={() => onHover(null)}
-              className="absolute inset-y-0 cursor-pointer border-0 p-0"
-              style={{
-                left: `${left}%`,
-                width: `${item.isError ? Math.max(0.55, width) : width}%`,
-                background: bg,
-                opacity: item.undone ? 0.35 : item.isError ? 1 : 0.72,
-              }}
-            />
-          );
-        })}
-      </div>
-
-      {/* Optional Track 4: Subcalls */}
-      {hasSubcalls && (
-        <>
-          <span className="col-start-1 row-start-4 text-[10px] font-mono self-center" style={{ color: 'var(--agy-fg-faint)' }}>
-            Subcalls
-          </span>
-          <div className="col-start-2 row-start-4 h-3 relative rounded overflow-hidden" style={{ background: 'var(--agy-bg)' }}>
-            {segments.map(({ item, left, width }) => {
-              const kids = subcallByStep.get(item.stepIndex);
-              if (!kids) return null;
-              return (
-                <button
-                  key={`sub-${item.seq}`}
-                  type="button"
-                  tabIndex={-1}
-                  aria-label={`Jump to subcall spawn step ${item.stepIndex}${item.undone ? ' (undone)' : ''}`}
-                  onClick={() => onJump(item.stepIndex, item.seq)}
-                  onMouseEnter={() => onHover({ ...item, summary: `Spawned ${kids.map((k) => k.title).join(', ')}` })}
-                  onMouseLeave={() => onHover(null)}
-                  className="absolute inset-y-0 cursor-pointer border-0 p-0"
-                  style={{
-                    left: `${left}%`,
-                    width: `${Math.max(0.8, width)}%`,
-                    background: '#c084fc',
-                    opacity: item.undone ? 0.35 : 1,
-                  }}
-                />
-              );
-            })}
-          </div>
-        </>
-      )}
-    </>
-  );
-});
-
-export function StepSwimlaneMinimap({
+export const StepSwimlaneMinimap = memo(function StepSwimlaneMinimap({
   conversationId,
   minimap,
   childrenList,
@@ -193,7 +63,7 @@ export function StepSwimlaneMinimap({
   loadedSeqRange = null,
   isUpdating = false,
 }: StepSwimlaneMinimapProps) {
-  useModelCatalog();
+  const { version: catalogVersion } = useModelCatalog();
   const [widthMode, setWidthMode] = useState<'steps' | 'duration'>('steps');
   const [hovered, setHovered] = useState<StepMinimapItem | null>(null);
   const [collapsed, setCollapsed] = useState(
@@ -201,8 +71,13 @@ export function StepSwimlaneMinimap({
   );
   const [zoomRange, setZoomRange] = useState<[number, number] | null>(null);
   const [dragSelection, setDragSelection] = useState<{ leftPct: number; widthPct: number; startIdx: number; endIdx: number } | null>(null);
+  const [canvasWidth, setCanvasWidth] = useState(0);
+  const [themeTick, setThemeTick] = useState(0);
+  const [focusedLocalIdx, setFocusedLocalIdx] = useState<number | null>(null);
 
   const tracksGridRef = useRef<HTMLDivElement>(null);
+  const canvasWrapRef = useRef<HTMLDivElement>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
   const scrubTrackRef = useRef<HTMLDivElement>(null);
   const suppressClickUntilRef = useRef(0);
   const onJumpRef = useRef(onJumpToStep);
@@ -225,11 +100,38 @@ export function StepSwimlaneMinimap({
     pointerId: number;
   } | null>(null);
 
+  // Observe light/dark theme changes via <meta name="color-scheme">
+  useEffect(() => {
+    if (typeof document === 'undefined' || typeof MutationObserver === 'undefined') return;
+    const meta = document.querySelector('meta[name="color-scheme"]');
+    if (!meta) return;
+    const mo = new MutationObserver(() => setThemeTick((t) => t + 1));
+    mo.observe(meta, { attributes: true, attributeFilter: ['content'] });
+    return () => mo.disconnect();
+  }, []);
+
+  // Responsive canvas width tracking
+  useEffect(() => {
+    if (collapsed) return;
+    const el = canvasWrapRef.current;
+    if (!el) return;
+    const update = () => {
+      const w = Math.floor(el.getBoundingClientRect().width);
+      if (w > 0) setCanvasWidth(w);
+    };
+    update();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [collapsed, minimap.length]);
+
   // Reset zoom when conversation changes
   useEffect(() => {
     setZoomRange(null);
     setDragSelection(null);
     setHovered(null);
+    setFocusedLocalIdx(null);
   }, [conversationId]);
 
   // Clamp active zoom if minimap length changes for same conversation
@@ -263,6 +165,10 @@ export function StepSwimlaneMinimap({
     return m;
   }, [childrenList]);
 
+  const hasSubcalls = subcallByStep.size > 0;
+  const trackRows = hasSubcalls ? 4 : 3;
+  const totalCanvasHeight = trackRows * TRACK_HEIGHT_PX + (trackRows - 1) * TRACK_GAP_PX;
+
   const visibleStartIdx = zoomRange ? Math.max(0, Math.min(minimap.length - 1, zoomRange[0])) : 0;
   const visibleEndIdx = zoomRange
     ? Math.max(visibleStartIdx, Math.min(minimap.length - 1, zoomRange[1]))
@@ -288,6 +194,125 @@ export function StepSwimlaneMinimap({
     });
   }, [visibleItems, widthMode]);
 
+  // Draw DPR-aware canvas tracks (replaces 1,500+ individual <button> DOM nodes)
+  useEffect(() => {
+    if (collapsed || canvasWidth <= 0) return;
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    canvas.width = Math.max(1, Math.round(canvasWidth * dpr));
+    canvas.height = Math.max(1, Math.round(totalCanvasHeight * dpr));
+    canvas.style.width = `${canvasWidth}px`;
+    canvas.style.height = `${totalCanvasHeight}px`;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, canvasWidth, totalCanvasHeight);
+
+    const palette = readThemePalette();
+    const rowY = (row: number) => row * (TRACK_HEIGHT_PX + TRACK_GAP_PX);
+
+    for (let r = 0; r < trackRows; r += 1) {
+      drawRoundedTrackBg(ctx, rowY(r), canvasWidth, TRACK_HEIGHT_PX, palette.bg);
+    }
+
+    const toX = (pct: number) => (pct / 100) * canvasWidth;
+    const toW = (pct: number, minPct: number, minPx: number) =>
+      Math.max(minPx, (Math.max(minPct, pct) / 100) * canvasWidth);
+
+    // Track 1: Input / System / Checkpoint
+    const y0 = rowY(0);
+    for (const { item, left, width } of segments) {
+      if (item.type !== 'USER_INPUT' && item.type !== 'SYSTEM_MESSAGE' && item.type !== 'CHECKPOINT' && !item.isHandoff) {
+        continue;
+      }
+      const x = toX(left);
+      const w = toW(width, 0.45, 2);
+      ctx.globalAlpha = item.undone ? 0.35 : 1;
+      ctx.fillStyle =
+        item.type === 'USER_INPUT'
+          ? '#60a5fa'
+          : item.type === 'CHECKPOINT'
+            ? '#f59e0b'
+            : '#34d399';
+      ctx.fillRect(x, y0, w, TRACK_HEIGHT_PX);
+      const isActive = activeSeq !== null ? activeSeq === item.seq : activeStepIndex === item.stepIndex;
+      if (isActive) {
+        ctx.globalAlpha = 1;
+        ctx.strokeStyle = palette.fg;
+        ctx.lineWidth = 1;
+        ctx.strokeRect(x + 0.5, y0 + 0.5, Math.max(1, w - 1), TRACK_HEIGHT_PX - 1);
+      }
+    }
+
+    // Track 2: Model responses
+    const y1 = rowY(1);
+    for (const { item, left, width } of segments) {
+      if (item.type !== 'PLANNER_RESPONSE') continue;
+      const x = toX(left);
+      const w = toW(width, 0.28, 1);
+      const isActive = activeSeq !== null ? activeSeq === item.seq : activeStepIndex === item.stepIndex;
+      ctx.globalAlpha = item.undone ? 0.35 : isActive ? 1 : 0.85;
+      ctx.fillStyle = item.isError ? palette.error : getModelInfo(item.model).color;
+      ctx.fillRect(x, y1, w, TRACK_HEIGHT_PX);
+    }
+
+    // Track 3: Tools / Errors
+    const y2 = rowY(2);
+    for (const { item, left, width } of segments) {
+      if (item.type !== 'GENERIC' && !item.isError) continue;
+      const x = toX(left);
+      const w = item.isError ? toW(width, 0.55, 2.5) : toW(width, 0.28, 1);
+      ctx.globalAlpha = item.undone ? 0.35 : item.isError ? 1 : 0.72;
+      ctx.fillStyle = item.isError
+        ? item.exitCode !== null && item.exitCode !== 0 && !item.status.includes('ERROR')
+          ? '#f59e0b'
+          : palette.error
+        : '#fb923c';
+      ctx.fillRect(x, y2, w, TRACK_HEIGHT_PX);
+    }
+
+    // Optional Track 4: Subcalls
+    if (hasSubcalls) {
+      const y3 = rowY(3);
+      ctx.fillStyle = '#c084fc';
+      for (const { item, left, width } of segments) {
+        if (!subcallByStep.has(item.stepIndex)) continue;
+        const x = toX(left);
+        const w = toW(width, 0.8, 3);
+        ctx.globalAlpha = item.undone ? 0.35 : 1;
+        ctx.fillRect(x, y3, w, TRACK_HEIGHT_PX);
+      }
+    }
+
+    // Keyboard-focused marker
+    if (focusedLocalIdx !== null && segments[focusedLocalIdx]) {
+      const seg = segments[focusedLocalIdx]!;
+      const x = toX(seg.left);
+      const w = Math.max(2, toW(seg.width, 0.4, 2));
+      ctx.globalAlpha = 1;
+      ctx.strokeStyle = palette.fg;
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(x, 0.5, w, totalCanvasHeight - 1);
+    }
+
+    ctx.globalAlpha = 1;
+  }, [
+    collapsed,
+    canvasWidth,
+    totalCanvasHeight,
+    trackRows,
+    segments,
+    hasSubcalls,
+    subcallByStep,
+    activeStepIndex,
+    activeSeq,
+    focusedLocalIdx,
+    themeTick,
+    catalogVersion,
+  ]);
+
   // Clamped loaded-window viewport bracket overlay
   const bracket = useMemo(() => {
     if (!loadedSeqRange || segments.length === 0 || visibleItems.length === 0) return null;
@@ -311,28 +336,64 @@ export function StepSwimlaneMinimap({
     return { left, width };
   }, [loadedSeqRange, segments, visibleItems]);
 
-  const pctToGlobalIdx = useCallback(
+  // Binary search pct -> local segment index
+  const pctToLocalIdx = useCallback(
     (pct: number): number => {
-      if (segments.length === 0) return visibleStartIdx;
+      if (segments.length === 0) return 0;
       const clamped = Math.max(0, Math.min(100, pct));
-      for (let i = 0; i < segments.length; i++) {
-        const nextLeft = i < segments.length - 1 ? segments[i + 1]!.left : 100;
+      let lo = 0;
+      let hi = segments.length - 1;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        const nextLeft = mid < segments.length - 1 ? segments[mid + 1]!.left : 100;
         if (clamped <= nextLeft) {
-          return visibleStartIdx + i;
+          hi = mid;
+        } else {
+          lo = mid + 1;
         }
       }
-      return visibleEndIdx;
+      return lo;
     },
-    [segments, visibleStartIdx, visibleEndIdx],
+    [segments],
+  );
+
+  const pctToGlobalIdx = useCallback(
+    (pct: number): number => visibleStartIdx + pctToLocalIdx(pct),
+    [visibleStartIdx, pctToLocalIdx],
+  );
+
+  const hitTestSegment = useCallback(
+    (clientX: number, clientY: number): StepMinimapItem | null => {
+      const el = canvasWrapRef.current;
+      if (!el || segments.length === 0) return null;
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0) return null;
+      const pct = ((clientX - rect.left) / rect.width) * 100;
+      const localIdx = pctToLocalIdx(pct);
+      const seg = segments[localIdx];
+      if (!seg) return null;
+
+      if (hasSubcalls) {
+        const subRowTop = 3 * (TRACK_HEIGHT_PX + TRACK_GAP_PX);
+        if (clientY - rect.top >= subRowTop) {
+          const kids = subcallByStep.get(seg.item.stepIndex);
+          if (kids && kids.length > 0) {
+            return { ...seg.item, summary: `Spawned ${kids.map((k) => k.title).join(', ')}` };
+          }
+        }
+      }
+      return seg.item;
+    },
+    [segments, pctToLocalIdx, hasSubcalls, subcallByStep],
   );
 
   // Mouse drag-to-zoom with 6px deadzone (preserves normal click-to-jump!)
   const handleTrackPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.pointerType !== 'mouse' || e.button !== 0 || minimap.length < MIN_ZOOM_SPAN) return;
+    const trackRect = canvasWrapRef.current?.getBoundingClientRect();
     const el = tracksGridRef.current;
     if (!el) return;
     const gridRect = el.getBoundingClientRect();
-    const trackRect = el.querySelector<HTMLElement>('.col-start-2')?.getBoundingClientRect();
     const trackLeft = trackRect ? trackRect.left : gridRect.left + 56;
     const trackWidth = trackRect ? trackRect.width : gridRect.width - 56;
     if (trackWidth <= 0) return;
@@ -349,26 +410,29 @@ export function StepSwimlaneMinimap({
 
   const handleTrackPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     const drag = dragRef.current;
-    if (!drag || drag.pointerId !== e.pointerId) return;
-    drag.curX = e.clientX;
-    if (!drag.active && Math.abs(e.clientX - drag.startX) >= DRAG_DEADZONE_PX) {
-      drag.active = true;
-      tracksGridRef.current?.setPointerCapture(e.pointerId);
+    if (drag && drag.pointerId === e.pointerId) {
+      drag.curX = e.clientX;
+      if (!drag.active && Math.abs(e.clientX - drag.startX) >= DRAG_DEADZONE_PX) {
+        drag.active = true;
+        tracksGridRef.current?.setPointerCapture(e.pointerId);
+      }
+      if (drag.active) {
+        const p1 = Math.max(0, Math.min(100, ((drag.startX - drag.rectLeft) / drag.rectWidth) * 100));
+        const p2 = Math.max(0, Math.min(100, ((drag.curX - drag.rectLeft) / drag.rectWidth) * 100));
+        const loPct = Math.min(p1, p2);
+        const hiPct = Math.max(p1, p2);
+        const startIdx = pctToGlobalIdx(loPct);
+        const endIdx = pctToGlobalIdx(hiPct);
+        setDragSelection({
+          leftPct: loPct,
+          widthPct: Math.max(0.5, hiPct - loPct),
+          startIdx: Math.min(startIdx, endIdx),
+          endIdx: Math.max(startIdx, endIdx),
+        });
+        return;
+      }
     }
-    if (drag.active) {
-      const p1 = Math.max(0, Math.min(100, ((drag.startX - drag.rectLeft) / drag.rectWidth) * 100));
-      const p2 = Math.max(0, Math.min(100, ((drag.curX - drag.rectLeft) / drag.rectWidth) * 100));
-      const loPct = Math.min(p1, p2);
-      const hiPct = Math.max(p1, p2);
-      const startIdx = pctToGlobalIdx(loPct);
-      const endIdx = pctToGlobalIdx(hiPct);
-      setDragSelection({
-        leftPct: loPct,
-        widthPct: Math.max(0.5, hiPct - loPct),
-        startIdx: Math.min(startIdx, endIdx),
-        endIdx: Math.max(startIdx, endIdx),
-      });
-    }
+    setHovered(hitTestSegment(e.clientX, e.clientY));
   };
 
   const handleTrackPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -394,7 +458,11 @@ export function StepSwimlaneMinimap({
       }
       setZoomRange([lo, hi]);
       setDragSelection(null);
+      return;
     }
+
+    const hit = hitTestSegment(e.clientX, e.clientY);
+    if (hit) handleGuardedJump(hit.stepIndex, hit.seq);
   };
 
   const handleTrackPointerCancel = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -405,6 +473,35 @@ export function StepSwimlaneMinimap({
       tracksGridRef.current.releasePointerCapture(e.pointerId);
     }
     setDragSelection(null);
+  };
+
+  const handleCanvasKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (segments.length === 0) return;
+    const cur = focusedLocalIdx ?? Math.max(0, segments.length - 1);
+    if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      const next = Math.max(0, cur - 1);
+      setFocusedLocalIdx(next);
+      setHovered(segments[next]!.item);
+    } else if (e.key === 'ArrowRight') {
+      e.preventDefault();
+      const next = Math.min(segments.length - 1, cur + 1);
+      setFocusedLocalIdx(next);
+      setHovered(segments[next]!.item);
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      setFocusedLocalIdx(0);
+      setHovered(segments[0]!.item);
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      const next = segments.length - 1;
+      setFocusedLocalIdx(next);
+      setHovered(segments[next]!.item);
+    } else if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      const item = segments[cur]?.item;
+      if (item) handleGuardedJump(item.stepIndex, item.seq);
+    }
   };
 
   // Mobile/touch dual-handle Range scrubber
@@ -495,15 +592,13 @@ export function StepSwimlaneMinimap({
 
   if (minimap.length === 0) return null;
 
-  const hasSubcalls = subcallByStep.size > 0;
-  const trackRows = hasSubcalls ? 4 : 3;
   const zoomStartStep = minimap[visibleStartIdx]?.stepIndex ?? 0;
   const zoomEndStep = minimap[visibleEndIdx]?.stepIndex ?? 0;
   const isFullSpan = !zoomRange || (visibleStartIdx === 0 && visibleEndIdx === minimap.length - 1);
 
   return (
     <div
-      className={`p-3 rounded-xl border space-y-2 transition-opacity ${isUpdating ? 'opacity-70' : ''}`}
+      className={`p-3 rounded-xl border space-y-2 ${isUpdating ? 'is-revalidating' : ''}`}
       style={{ background: 'var(--agy-card)' }}
     >
       <div className="flex items-center justify-between gap-2 flex-wrap sm:flex-nowrap min-h-[24px] text-[11px]">
@@ -592,19 +687,54 @@ export function StepSwimlaneMinimap({
             onPointerMove={handleTrackPointerMove}
             onPointerUp={handleTrackPointerUp}
             onPointerCancel={handleTrackPointerCancel}
+            onPointerLeave={() => {
+              if (!dragRef.current?.active) setHovered(null);
+            }}
             onDoubleClick={() => {
               if (zoomRange) setZoomRange(null);
             }}
-            className={`grid grid-cols-[3.5rem_1fr] gap-x-2 gap-y-1 relative select-none ${dragSelection ? 'cursor-crosshair' : ''}`}
+            className={`grid grid-cols-[3.5rem_1fr] gap-x-2 gap-y-1 relative select-none ${dragSelection ? 'cursor-crosshair' : 'cursor-pointer'}`}
           >
-            <MinimapTracks
-              segments={segments}
-              subcallByStep={subcallByStep}
-              activeStepIndex={activeStepIndex}
-              activeSeq={activeSeq}
-              onJump={handleGuardedJump}
-              onHover={setHovered}
-            />
+            {/* Track labels */}
+            <span className="col-start-1 row-start-1 text-[10px] font-mono self-center leading-3 h-3" style={{ color: 'var(--agy-fg-faint)' }}>
+              Input
+            </span>
+            <span className="col-start-1 row-start-2 text-[10px] font-mono self-center leading-3 h-3" style={{ color: 'var(--agy-fg-faint)' }}>
+              Model
+            </span>
+            <span className="col-start-1 row-start-3 text-[10px] font-mono self-center leading-3 h-3" style={{ color: 'var(--agy-fg-faint)' }}>
+              Tools
+            </span>
+            {hasSubcalls && (
+              <span className="col-start-1 row-start-4 text-[10px] font-mono self-center leading-3 h-3" style={{ color: 'var(--agy-fg-faint)' }}>
+                Subcalls
+              </span>
+            )}
+
+            {/* DPR-aware canvas track renderer */}
+            <div
+              ref={canvasWrapRef}
+              tabIndex={0}
+              role="group"
+              aria-label={`Step swimlane minimap with ${minimap.length} steps. Use Left and Right arrow keys to browse steps, Home and End for edges, Enter to jump.`}
+              onKeyDown={handleCanvasKeyDown}
+              onFocus={() => {
+                if (focusedLocalIdx === null && segments.length > 0) {
+                  const idx = segments.length - 1;
+                  setFocusedLocalIdx(idx);
+                  setHovered(segments[idx]!.item);
+                }
+              }}
+              onBlur={() => setFocusedLocalIdx(null)}
+              className="col-start-2 row-start-1 relative rounded focus:outline-none focus-visible:ring-2"
+              style={{ gridRowEnd: trackRows + 1, height: `${totalCanvasHeight}px` }}
+            >
+              <canvas
+                ref={canvasRef}
+                className="block w-full h-full rounded"
+                aria-hidden="true"
+              />
+            </div>
 
             {/* Loaded sliding-window viewport bracket overlay */}
             {bracket && (
@@ -735,4 +865,4 @@ export function StepSwimlaneMinimap({
       )}
     </div>
   );
-}
+});

@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -520,5 +520,84 @@ describe('InspectorReader pairing, order=desc, errorsOnly & minimap (Bug #13, FR
       snippet: fullBody,
     });
     expect(sentMatch).toEqual({ conversationId: senderCid, matched: true, stepIndex: 10, seq: 0 });
+  });
+
+  it('uses fast line-skipping in getFullStep and unified compositionCache across includeItems=false/true', async () => {
+    const appData = makeTmp();
+    const cid = '44444444-5555-6666-7777-888888888888';
+    const logsDir = join(appData, 'brain', cid, '.system_generated', 'logs');
+    mkdirSync(logsDir, { recursive: true });
+    const fullPath = join(logsDir, 'transcript_full.jsonl');
+
+    const lines = [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', status: 'DONE', content: 'prompt zero' }),
+      JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'reply one' }),
+      JSON.stringify({ step_index: 10, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'reply ten' }),
+      '{ "step_index" : 11 , "type": "PLANNER_RESPONSE", "status": "DONE", "content": "spaced eleven" }',
+      JSON.stringify({
+        step_index: 12,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        input_tokens: 100,
+        cache_read_tokens: 200,
+        output_tokens: 20,
+        content: 'final twelve',
+      }),
+    ];
+    writeFileSync(fullPath, `${lines.join('\n')}\n`);
+
+    const reader = new InspectorReader(appData);
+
+    // Fast path by seq
+    const bySeq = (await reader.getFullStep(cid, 10, 2))!;
+    expect(bySeq.steps).toHaveLength(1);
+    expect(bySeq.steps[0]!.content).toBe('reply ten');
+
+    // Mismatched stepIndex with seq falls back to scanning by stepIndex
+    const byMismatch = (await reader.getFullStep(cid, 11, 0))!;
+    expect(byMismatch.steps).toHaveLength(1);
+    expect(byMismatch.steps[0]!.content).toBe('spaced eleven');
+
+    // Lookup without seq finds exact stepIndex=1 (not 10, 11, or 12)
+    const byIdx1 = (await reader.getFullStep(cid, 1))!;
+    expect(byIdx1.steps).toHaveLength(1);
+    expect(byIdx1.steps[0]!.content).toBe('reply one');
+
+    // Fix mtime to whole seconds so ext4 nanosecond truncation doesn't invalidate the mtimeMs comparison in the test
+    const fixedTime = new Date(1700000000 * 1000);
+    utimesSync(fullPath, fixedTime, fixedTime);
+
+    // Unified composition cache: includeItems=false populates cache used by includeItems=true
+    const summaryFirst = (await reader.getContextComposition(cid))!;
+    expect(summaryFirst.items).toBeUndefined();
+    expect(summaryFirst.actualContextTokens).toBe(300);
+
+    // Overwrite file content with EXACT same byte size & mtime: cache hit must return cached items without re-parsing
+    const origStat = statSync(fullPath);
+    writeFileSync(fullPath, 'X'.repeat(origStat.size));
+    utimesSync(fullPath, fixedTime, fixedTime);
+
+    const itemsFromCache = (await reader.getContextComposition(cid, { includeItems: true }))!;
+    expect(itemsFromCache.items).toBeDefined();
+    expect(itemsFromCache.items!.length).toBe(5);
+    expect(itemsFromCache.items![0]!.preview).toContain('prompt zero');
+  });
+
+  it('skips malformed lines prior to seq in getFullStep fast path', async () => {
+    const appData = makeTmp();
+    const cid = '55555555-6666-7777-8888-999999999999';
+    const logsDir = join(appData, 'brain', cid, '.system_generated', 'logs');
+    mkdirSync(logsDir, { recursive: true });
+    writeFileSync(
+      join(logsDir, 'transcript_full.jsonl'),
+      [
+        '{corrupt json line 0',
+        JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'target after corrupt' }),
+      ].join('\n') + '\n',
+    );
+    const reader = new InspectorReader(appData);
+    const res = (await reader.getFullStep(cid, 1, 1))!;
+    expect(res.steps).toHaveLength(1);
+    expect(res.steps[0]!.content).toBe('target after corrupt');
   });
 });

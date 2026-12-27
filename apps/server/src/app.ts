@@ -2,6 +2,8 @@ import { execFile } from 'node:child_process';
 import { createReadStream, existsSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
+import { constants as zlibConstants } from 'node:zlib';
+import fastifyCompress from '@fastify/compress';
 import fastifyStatic from '@fastify/static';
 import {
   type AnalyticsWindow,
@@ -68,6 +70,15 @@ export async function buildApp(config: AppConfig, opts?: { startPoller?: boolean
     reply.header('X-Content-Type-Options', 'nosniff');
   });
 
+  await app.register(fastifyCompress, {
+    threshold: 1024,
+    brotliOptions: {
+      params: {
+        [zlibConstants.BROTLI_PARAM_QUALITY]: 4,
+      },
+    },
+  });
+
   // Initial synchronous scan so first HTTP request has live data
   state.refresh();
   if (opts?.startPoller) {
@@ -86,8 +97,8 @@ export async function buildApp(config: AppConfig, opts?: { startPoller?: boolean
 
   const p = (sub: string) => `${bp}${sub}`;
 
-  // SSE Live Stream
-  app.get(p('/api/stream'), async (req, reply) => {
+  // SSE Live Stream (never compressed or buffered)
+  app.get(p('/api/stream'), { config: { compress: false } }, async (req, reply) => {
     reply.hijack();
     reply.raw.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
@@ -479,10 +490,13 @@ export async function buildApp(config: AppConfig, opts?: { startPoller?: boolean
       prefix: bp ? `${bp}/` : '/',
       index: false,
       wildcard: false,
+      cacheControl: false,
       globIgnore: ['index.html'],
       setHeaders: (res, filePath) => {
         if (filePath.includes('/assets/') || filePath.includes('\\assets\\')) {
           res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+        } else {
+          res.setHeader('Cache-Control', 'no-cache');
         }
       },
     });

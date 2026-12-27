@@ -19,6 +19,8 @@ const MAX_RAW_TAIL = 60;
 const CLI_LOG_COLD_BYTES = 256 * 1024;
 const CRASH_NAME_RE = /^[A-Za-z0-9_.-]+\.log$/;
 const STREAM_TIMEOUT_RE = /stream idle timeout|context deadline exceeded|unexpected EOF|streamGenerateContent[^\n]*EOF/i;
+const MCP_CACHE_TTL_MS = 5_000;
+const MAX_MCP_CACHE_ENTRIES = 16;
 
 function parseGlogTimestamp(mmddTime: string): string {
   // e.g. "1224 09:55:41.524495"
@@ -156,6 +158,10 @@ export class HealthReader {
   private lastEventAt: string | null = null;
   private cachedPendingVersionKey = '';
   private cachedPendingVersion: string | null = null;
+  private mcpCache = new Map<
+    string,
+    { cachedAtMs: number; value: { servers: McpServerInfo[]; unmountedWorkspaces: string[] } }
+  >();
 
   constructor(appDataDir: string, configDir: string) {
     this.appDataDir = appDataDir;
@@ -673,6 +679,15 @@ export class HealthReader {
     servers: McpServerInfo[];
     unmountedWorkspaces: string[];
   } {
+    const uriKey = [...new Set(projects.flatMap((p) => p.folderUris))].sort().join('\0');
+    const nowMs = Date.now();
+    const cachedMcp = this.mcpCache.get(uriKey);
+    if (cachedMcp && nowMs - cachedMcp.cachedAtMs < MCP_CACHE_TTL_MS) {
+      this.mcpCache.delete(uriKey);
+      this.mcpCache.set(uriKey, cachedMcp);
+      return cachedMcp.value;
+    }
+
     const configured = new Map<
       string,
       { scope: McpServerInfo['scope']; sourcePath: string; transportSummary: string | null }
@@ -781,7 +796,15 @@ export class HealthReader {
       if (a.status !== b.status) return a.status === 'active' ? -1 : 1;
       return a.name.localeCompare(b.name);
     });
-    return { servers, unmountedWorkspaces };
+    const result = { servers, unmountedWorkspaces };
+    this.mcpCache.delete(uriKey);
+    this.mcpCache.set(uriKey, { cachedAtMs: nowMs, value: result });
+    while (this.mcpCache.size > MAX_MCP_CACHE_ENTRIES) {
+      const oldest = this.mcpCache.keys().next().value;
+      if (oldest !== undefined) this.mcpCache.delete(oldest);
+      else break;
+    }
+    return result;
   }
 
   getRemoteControlSnapshot(daemon?: SystemHealthResponse['daemon']): SystemHealthResponse['remoteControl'] {

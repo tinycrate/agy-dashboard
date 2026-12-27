@@ -46,6 +46,74 @@ import { WalSnapshotReader } from './readers/walSnapshot.js';
 const STALL_THRESHOLD_MS = 4 * 60 * 1000;
 const RUNAWAY_BURN_10M = 1_500_000;
 const RUNAWAY_TURNS_10M = 15;
+const ANALYTICS_CACHE_TTL_MS = 5_000;
+const PULSE_CACHE_TTL_MS = 2_000;
+const MAX_AGG_CACHE_ENTRIES = 24;
+
+interface AggCacheEntry<T> {
+  stateVersion: number;
+  cachedAtMs: number;
+  value: T;
+}
+
+function setBoundedAggCache<T>(map: Map<string, AggCacheEntry<T>>, key: string, entry: AggCacheEntry<T>): void {
+  map.delete(key);
+  map.set(key, entry);
+  while (map.size > MAX_AGG_CACHE_ENTRIES) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+    else break;
+  }
+}
+
+interface KpiAccum {
+  turns: number;
+  inputTokens: number;
+  cacheReadTokens: number;
+  outputTokens: number;
+  nonCachedAndOutput: number;
+  hitInp: number;
+  hitCr: number;
+  compactions: number;
+  quotaHits: number;
+  estimatedUsd: number;
+  usdGemini: number;
+  usd3p: number;
+}
+
+function createKpiAccum(): KpiAccum {
+  return {
+    turns: 0,
+    inputTokens: 0,
+    cacheReadTokens: 0,
+    outputTokens: 0,
+    nonCachedAndOutput: 0,
+    hitInp: 0,
+    hitCr: 0,
+    compactions: 0,
+    quotaHits: 0,
+    estimatedUsd: 0,
+    usdGemini: 0,
+    usd3p: 0,
+  };
+}
+
+function finalizeKpiAccum(acc: KpiAccum): UsageAnalyticsKpis {
+  const totalPrompt = acc.hitInp + acc.hitCr;
+  return {
+    turns: acc.turns,
+    inputTokens: acc.inputTokens,
+    cacheReadTokens: acc.cacheReadTokens,
+    outputTokens: acc.outputTokens,
+    nonCachedAndOutput: acc.nonCachedAndOutput,
+    totalTokens: acc.inputTokens + acc.cacheReadTokens + acc.outputTokens,
+    cacheHitPct: totalPrompt > 0 ? Math.round((acc.hitCr / totalPrompt) * 1000) / 10 : 0,
+    compactions: acc.compactions,
+    quotaHits: acc.quotaHits,
+    estimatedUsd: acc.estimatedUsd,
+    usdByPool: { gemini: acc.usdGemini, '3p': acc.usd3p },
+  };
+}
 
 function emptyTokens(): TokenTotals {
   return { inputTokens: 0, cacheReadTokens: 0, outputTokens: 0, nonCachedAndOutput: 0, turns: 0 };
@@ -83,6 +151,8 @@ export class DashboardState {
   private sseListeners = new Set<(stateVersion: number) => void>();
   private timer: NodeJS.Timeout | null = null;
   private closed = false;
+  private analyticsCache = new Map<string, AggCacheEntry<UsageAnalyticsResponse>>();
+  private pulseCache = new Map<string, AggCacheEntry<PulseResponse>>();
 
   constructor(config: AppConfig) {
     this.config = config;
@@ -105,6 +175,8 @@ export class DashboardState {
 
   notifyStateChange(): void {
     this.stateVersion += 1;
+    this.analyticsCache.clear();
+    this.pulseCache.clear();
     for (const listener of this.sseListeners) {
       try {
         listener(this.stateVersion);
@@ -547,6 +619,19 @@ export class DashboardState {
   }
 
   getAnalytics(window: AnalyticsWindow, tzOffsetMin = 0): UsageAnalyticsResponse {
+    const nowMs = Date.now();
+    const cacheKey = `${window}:${tzOffsetMin}`;
+    const cached = this.analyticsCache.get(cacheKey);
+    if (
+      cached &&
+      cached.stateVersion === this.stateVersion &&
+      nowMs - cached.cachedAtMs < ANALYTICS_CACHE_TTL_MS
+    ) {
+      this.analyticsCache.delete(cacheKey);
+      this.analyticsCache.set(cacheKey, cached);
+      return cached.value;
+    }
+
     const daemon = this.healthReader.readDaemon();
     const rc = this.healthReader.getRemoteControlSnapshot(daemon);
     const extraQuota: QuotaHitEvent[] = rc.quotaErrors.map((e, i) => ({
@@ -558,14 +643,20 @@ export class DashboardState {
       snippet: e.message,
       source: 'cli_log',
     }));
-    return computeUsageAnalytics(
+    const result = computeUsageAnalytics(
       this.conversations,
       this.transcriptIndexer.getAllStats(),
       window,
-      Date.now(),
+      nowMs,
       extraQuota,
       tzOffsetMin,
     );
+    setBoundedAggCache(this.analyticsCache, cacheKey, {
+      stateVersion: this.stateVersion,
+      cachedAtMs: nowMs,
+      value: result,
+    });
+    return result;
   }
 
   getQuotaAttribution(opts: {
@@ -688,56 +779,57 @@ export class DashboardState {
     };
   }
 
-  private computeRangeKpis(rangeCutoffMs: number | null, nowMs: number): UsageAnalyticsKpis {
-    let turns = 0;
-    let inputTokens = 0;
-    let cacheReadTokens = 0;
-    let outputTokens = 0;
-    let nonCachedAndOutput = 0;
-    let hitInp = 0;
-    let hitCr = 0;
-    let compactions = 0;
-    let quotaHits = 0;
-    let estimatedUsd = 0;
-    let usdGemini = 0;
-    let usd3p = 0;
+  private computePulseKpis(rangeCutoffMs: number | null, nowMs: number, reuse24h: boolean): {
+    w5Kpis: UsageAnalyticsKpis;
+    w24Kpis: UsageAnalyticsKpis;
+    wRangeKpis: UsageAnalyticsKpis;
+  } {
+    const cut5h = nowMs - 5 * 3600_000;
+    const cut24h = nowMs - 24 * 3600_000;
+    const acc5 = createKpiAccum();
+    const acc24 = createKpiAccum();
+    const accRange = reuse24h ? acc24 : createKpiAccum();
 
     for (const stats of this.transcriptIndexer.getAllStats().values()) {
       for (const entry of stats.turnLedger) {
-        if (rangeCutoffMs !== null && entry.tsMs < rangeCutoffMs) continue;
         if (entry.tsMs > nowMs) continue;
-        if (entry.isQuotaError) quotaHits += 1;
-        if (entry.isCheckpoint) compactions += 1;
-        if (!entry.isCheckpoint && (entry.inputTokens > 0 || entry.cacheReadTokens > 0 || entry.outputTokens > 0)) {
-          turns += 1;
-          hitInp += entry.inputTokens;
-          hitCr += entry.cacheReadTokens;
-        }
-        inputTokens += entry.inputTokens;
-        cacheReadTokens += entry.cacheReadTokens;
-        outputTokens += entry.outputTokens;
-        nonCachedAndOutput += entry.inputTokens + entry.outputTokens;
+        const in5 = entry.tsMs >= cut5h;
+        const in24 = in5 || entry.tsMs >= cut24h;
+        const inRange = !reuse24h && (rangeCutoffMs === null || entry.tsMs >= rangeCutoffMs);
+        if (!in5 && !in24 && !inRange) continue;
+
+        const isActiveTurn = !entry.isCheckpoint && (entry.inputTokens > 0 || entry.cacheReadTokens > 0 || entry.outputTokens > 0);
+        const nonCachedOut = entry.inputTokens + entry.outputTokens;
         const usd = estimateTokenCostUsd(entry.model, entry.inputTokens, entry.cacheReadTokens, entry.outputTokens);
-        estimatedUsd += usd;
-        if (getModelInfo(entry.model).quotaPool === '3p') usd3p += usd;
-        else usdGemini += usd;
+        const is3p = getModelInfo(entry.model).quotaPool === '3p';
+
+        const addTo = (acc: KpiAccum) => {
+          if (entry.isQuotaError) acc.quotaHits += 1;
+          if (entry.isCheckpoint) acc.compactions += 1;
+          if (isActiveTurn) {
+            acc.turns += 1;
+            acc.hitInp += entry.inputTokens;
+            acc.hitCr += entry.cacheReadTokens;
+          }
+          acc.inputTokens += entry.inputTokens;
+          acc.cacheReadTokens += entry.cacheReadTokens;
+          acc.outputTokens += entry.outputTokens;
+          acc.nonCachedAndOutput += nonCachedOut;
+          acc.estimatedUsd += usd;
+          if (is3p) acc.usd3p += usd;
+          else acc.usdGemini += usd;
+        };
+
+        if (in5) addTo(acc5);
+        if (in24) addTo(acc24);
+        if (inRange) addTo(accRange);
       }
     }
 
-    const totalPrompt = hitInp + hitCr;
-    return {
-      turns,
-      inputTokens,
-      cacheReadTokens,
-      outputTokens,
-      nonCachedAndOutput,
-      totalTokens: inputTokens + cacheReadTokens + outputTokens,
-      cacheHitPct: totalPrompt > 0 ? Math.round((hitCr / totalPrompt) * 1000) / 10 : 0,
-      compactions,
-      quotaHits,
-      estimatedUsd,
-      usdByPool: { gemini: usdGemini, '3p': usd3p },
-    };
+    const w5Kpis = finalizeKpiAccum(acc5);
+    const w24Kpis = finalizeKpiAccum(acc24);
+    const wRangeKpis = reuse24h ? w24Kpis : finalizeKpiAccum(accRange);
+    return { w5Kpis, w24Kpis, wRangeKpis };
   }
 
   private getPulseHealth() {
@@ -752,14 +844,24 @@ export class DashboardState {
     const nowMs = Date.now();
     const parsedRange = parseTimeRange(range) ?? parseTimeRange('7d')!;
     const normalizedRange = parsedRange.range;
+
+    const cached = this.pulseCache.get(normalizedRange);
+    if (
+      cached &&
+      cached.stateVersion === this.stateVersion &&
+      nowMs - cached.cachedAtMs < PULSE_CACHE_TTL_MS
+    ) {
+      this.pulseCache.delete(normalizedRange);
+      this.pulseCache.set(normalizedRange, cached);
+      return cached.value;
+    }
+
     const span = parsedRange.durationMs;
     const cutoffMs = span !== null ? nowMs - span : null;
 
     const health = this.getPulseHealth();
     const allStats = this.transcriptIndexer.getAllStats();
-    const w5Kpis = this.computeRangeKpis(nowMs - 5 * 3600_000, nowMs);
-    const w24Kpis = this.computeRangeKpis(nowMs - 24 * 3600_000, nowMs);
-    const wRangeKpis = normalizedRange === '24h' ? w24Kpis : this.computeRangeKpis(cutoffMs, nowMs);
+    const { w5Kpis, w24Kpis, wRangeKpis } = this.computePulseKpis(cutoffMs, nowMs, normalizedRange === '24h');
     const velocity5h = compute5hVelocityAndRollOff(allStats, nowMs);
 
     const convsInRange = this.conversations.filter((c) => {
@@ -916,7 +1018,7 @@ export class DashboardState {
 
     const activeSwarms = swarmsInRange.filter((s) => s.activeCount > 0 || s.waitingCount > 0).length;
 
-    return {
+    const result: PulseResponse = {
       generatedAt: new Date(nowMs).toISOString(),
       range: normalizedRange,
       daemon: health.daemon,
@@ -939,5 +1041,11 @@ export class DashboardState {
       hotSessions,
       recentSwarms: swarmsInRange.slice(0, 6),
     };
+    setBoundedAggCache(this.pulseCache, normalizedRange, {
+      stateVersion: this.stateVersion,
+      cachedAtMs: nowMs,
+      value: result,
+    });
+    return result;
   }
 }

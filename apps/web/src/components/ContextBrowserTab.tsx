@@ -18,6 +18,7 @@ import {
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { apiFetch } from '../lib/api';
 import { formatTokens } from '../lib/format';
+import { useDelayedFlag } from '../lib/useDelayedFlag';
 import {
   copyTextToClipboard,
   isDefaultMarkdownContextCategory,
@@ -90,6 +91,7 @@ export function ContextBrowserTab({
   const [renderModeOverrides, setRenderModeOverrides] = useState<Record<string, 'md' | 'raw'>>({});
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const copyTimerRef = useRef<number | null>(null);
+  const showColdLoading = useDelayedFlag(loading, 120);
 
   // Reset local caches when conversation changes
   useEffect(() => {
@@ -380,17 +382,21 @@ export function ContextBrowserTab({
 
   if (loading && !data) {
     return (
-      <div className="space-y-3" aria-label="Loading context browser">
-        <div className="h-24 rounded-xl animate-pulse" style={{ background: 'var(--agy-card)' }} />
-        <div className="h-12 rounded-xl animate-pulse" style={{ background: 'var(--agy-card)' }} />
-        <div className="h-40 rounded-xl animate-pulse" style={{ background: 'var(--agy-card)' }} />
+      <div className="space-y-3 min-h-[360px]" aria-label="Loading context browser">
+        {showColdLoading && (
+          <>
+            <div className="h-24 rounded-xl animate-pulse" style={{ background: 'var(--agy-card)' }} />
+            <div className="h-12 rounded-xl animate-pulse" style={{ background: 'var(--agy-card)' }} />
+            <div className="h-44 rounded-xl animate-pulse" style={{ background: 'var(--agy-card)' }} />
+          </>
+        )}
       </div>
     );
   }
 
   if (error && !data) {
     return (
-      <div className="p-6 rounded-xl border text-[13px]" style={{ background: 'var(--agy-card)', color: 'var(--agy-error)' }}>
+      <div className="p-6 rounded-xl border text-[13px] min-h-[160px]" style={{ background: 'var(--agy-card)', color: 'var(--agy-error)' }}>
         Failed to load context breakdown: {error}
       </div>
     );
@@ -410,7 +416,12 @@ export function ContextBrowserTab({
   });
 
   return (
-    <div className="space-y-3.5">
+    <div className={`space-y-3.5 relative min-h-[360px] ${showColdLoading ? 'is-revalidating' : ''}`}>
+      {showColdLoading && (
+        <div className="cold-loading-bar-overlay" role="status" aria-label="Updating context browser">
+          <div className="cold-loading-bar" />
+        </div>
+      )}
       {/* Top Interactive Context Composition Bar Card */}
       <div className="p-4 rounded-xl border" style={{ background: 'var(--agy-card)' }}>
         <ContextCompositionBar

@@ -28,7 +28,6 @@ import { TimeRangePicker } from '../components/TimeRangePicker';
 import { TokenBreakdownTooltip } from '../components/TokenBreakdownTooltip';
 import { apiFetchSWR, getCached } from '../lib/api';
 import {
-  formatCountdownMs,
   formatLocalBucketLabel,
   formatShortDateTime,
   formatTokens,
@@ -487,69 +486,33 @@ export function AnalyticsPage({ streamVersion }: AnalyticsPageProps) {
             </div>
           </div>
 
-          {/* FR #7: 15m Velocity & 5h Rolling Roll-Off Banner */}
+          {/* 15m Burn Velocity & Window Baseline Pace Banner */}
           {showVelocityBanner && data.velocity && (
             <div className="px-4 py-2.5 rounded-xl border flex flex-wrap items-center justify-between gap-2 text-[12px]" style={{ background: 'var(--agy-card)' }}>
-              <span className="tabular-nums" style={{ color: 'var(--agy-fg-2)' }}>
-                <strong>15m burn velocity:</strong> {formatTokens(data.velocity.burnVelocity15mPerMin)}/min ({formatUsd(data.velocity.burnVelocity15mUsdPerHr)}/hr)
+              <span
+                className="tabular-nums"
+                style={{ color: 'var(--agy-fg-2)' }}
+                title={`15m rolling pace: ${formatTokens(data.velocity.burnVelocity15mPerMin)} non-cached+out/min · ${formatTokens(data.velocity.burnVelocity15mOutputPerMin)} output/min · Est. ${formatUsd(data.velocity.burnVelocity15mUsdPerHr)}/hr`}
+              >
+                <strong>15m burn velocity:</strong> {formatTokens(data.velocity.burnVelocity15mPerMin)}/min · {formatTokens(data.velocity.burnVelocity15mOutputPerMin)}/min output ({formatUsd(data.velocity.burnVelocity15mUsdPerHr)}/hr)
               </span>
               {(() => {
-                const v = data.velocity;
-                const nowMs = Date.now();
-                const peakRemMs = v.peakHourEndDropAt ? Math.max(0, Date.parse(v.peakHourEndDropAt) - nowMs) : null;
-                const bannerTitle =
-                  'Computed from the local 5h rolling transcript window. Antigravity server-side 5h quota may refresh as a single window — use Quota Calculator for exact server reset.';
-                if (v.next1hTokens > 0) {
-                  const showPeak =
-                    peakRemMs !== null &&
-                    peakRemMs > 65 * 60_000 &&
-                    v.peakHourTokens > v.next1hTokens * 1.15;
-                  return (
-                    <span
-                      className="flex flex-wrap items-center gap-x-2.5 gap-y-1 tabular-nums cursor-help"
-                      style={{ color: 'var(--agy-fg-muted)' }}
-                      title={bannerTitle}
-                    >
-                      <span>
-                        Next 1h roll-off: <strong>{formatTokens(v.next1hTokens)}</strong> ({formatUsd(v.next1hUsd)})
-                      </span>
-                      {showPeak && v.peakHourEndDropAt && (
-                        <span>
-                          · Peak 1h ({formatTokens(v.peakHourTokens)} · {formatUsd(v.peakHourUsd)}) clears{' '}
-                          <strong>{formatCountdownMs(peakRemMs)}</strong> ({formatShortDateTime(v.peakHourEndDropAt)})
-                        </span>
-                      )}
-                    </span>
-                  );
+                const winMins = parsedWindow.durationMs ? Math.max(1, parsedWindow.durationMs / 60_000) : null;
+                if (!winMins || data.kpis.turns === 0) {
+                  return <span style={{ color: 'var(--agy-fg-faint)' }}>No turns in {parsedWindow.label} window</span>;
                 }
-                if (v.rollOffStartsAt) {
-                  const startRemMs = Math.max(0, Date.parse(v.rollOffStartsAt) - nowMs);
-                  const showPeak =
-                    peakRemMs !== null &&
-                    v.peakHourEndDropAt !== null &&
-                    Date.parse(v.peakHourEndDropAt) - Date.parse(v.rollOffStartsAt) > 65 * 60_000 &&
-                    v.peakHourTokens > v.firstHourTokens * 1.15;
-                  return (
-                    <span
-                      className="flex flex-wrap items-center gap-x-2.5 gap-y-1 tabular-nums cursor-help"
-                      style={{ color: 'var(--agy-fg-muted)' }}
-                      title={bannerTitle}
-                    >
-                      <span>
-                        Roll-off starts <strong>{formatCountdownMs(startRemMs)}</strong> ({formatShortDateTime(v.rollOffStartsAt)})
-                      </span>
-                      <span>
-                        · First 1h: <strong>{formatTokens(v.firstHourTokens)}</strong> ({formatUsd(v.firstHourUsd)})
-                      </span>
-                      {showPeak && (
-                        <span>
-                          · Peak 1h ({formatTokens(v.peakHourTokens)}) clears <strong>{formatCountdownMs(peakRemMs)}</strong>
-                        </span>
-                      )}
-                    </span>
-                  );
-                }
-                return <span style={{ color: 'var(--agy-fg-faint)' }}>No 5h rolling burn pending drop-off</span>;
+                const avgNonCachedPerMin = Math.round(data.kpis.nonCachedAndOutput / winMins);
+                const avgOutputPerMin = Math.round(data.kpis.outputTokens / winMins);
+                const avgPerTurn = Math.round(data.kpis.nonCachedAndOutput / data.kpis.turns);
+                return (
+                  <span
+                    className="tabular-nums"
+                    style={{ color: 'var(--agy-fg-muted)' }}
+                    title={`Average across ${parsedWindow.label}: ${formatTokens(avgNonCachedPerMin)} non-cached+out/min · ${formatTokens(avgOutputPerMin)} output/min · ${formatTokens(avgPerTurn)} non-cached+out/turn`}
+                  >
+                    <strong>{parsedWindow.label} avg:</strong> {formatTokens(avgNonCachedPerMin)}/min · {formatTokens(avgOutputPerMin)}/min output · {formatTokens(avgPerTurn)}/turn
+                  </span>
+                );
               })()}
             </div>
           )}

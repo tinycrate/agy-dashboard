@@ -23,7 +23,13 @@ interface CacheEntry {
 
 const cacheMap = new Map<string, CacheEntry>();
 const inflightMap = new Map<string, Promise<unknown>>();
-const MAX_CACHE_ENTRIES = 64;
+const MAX_CACHE_ENTRIES = 160;
+const DEFAULT_SWR_MAX_AGE_MS = 30_000;
+
+export function isCacheFresh(path: string, streamVersion: number, maxAgeMs = DEFAULT_SWR_MAX_AGE_MS): boolean {
+  const entry = cacheMap.get(path);
+  return Boolean(entry && entry.version === streamVersion && Date.now() - entry.fetchedAt < maxAgeMs);
+}
 
 export function getCached<T>(path: string): T | null {
   const entry = cacheMap.get(path);
@@ -61,13 +67,29 @@ export async function apiFetch<T>(path: string, signal?: AbortSignal): Promise<T
   return (await res.json()) as T;
 }
 
+export interface FetchSWROptions {
+  force?: boolean;
+  maxAgeMs?: number;
+}
+
 /**
- * In-memory SWR fetch with in-flight promise deduplication.
+ * In-memory SWR fetch with freshness short-circuit & in-flight promise deduplication.
  * Safe to invoke without aborting shared prefetch promises.
  */
-export async function apiFetchSWR<T>(path: string, streamVersion = 0): Promise<T> {
-  const existingInflight = inflightMap.get(path);
-  if (existingInflight) return existingInflight as Promise<T>;
+export async function apiFetchSWR<T>(
+  path: string,
+  streamVersion = 0,
+  options?: FetchSWROptions,
+): Promise<T> {
+  if (!options?.force) {
+    const entry = cacheMap.get(path);
+    const maxAgeMs = options?.maxAgeMs ?? DEFAULT_SWR_MAX_AGE_MS;
+    if (entry && entry.version === streamVersion && Date.now() - entry.fetchedAt < maxAgeMs) {
+      return entry.data as T;
+    }
+    const existingInflight = inflightMap.get(path);
+    if (existingInflight) return existingInflight as Promise<T>;
+  }
 
   const p = apiFetch<T>(path)
     .then((data) => {
@@ -75,21 +97,20 @@ export async function apiFetchSWR<T>(path: string, streamVersion = 0): Promise<T
       return data;
     })
     .finally(() => {
-      inflightMap.delete(path);
+      if (inflightMap.get(path) === p) {
+        inflightMap.delete(path);
+      }
     });
   inflightMap.set(path, p);
   return p;
 }
 
 /**
- * Guarded hover/focus prefetch (strictly for the 5 top-level nav links).
+ * Guarded hover/focus prefetch (top-level nav links & session list rows).
  * Skips if cache is already fresh for this streamVersion or request is in flight.
  */
 export function prefetch(path: string, streamVersion: number): void {
-  const entry = cacheMap.get(path);
-  if (entry && entry.version === streamVersion && Date.now() - entry.fetchedAt < 30_000) {
-    return;
-  }
+  if (isCacheFresh(path, streamVersion)) return;
   if (inflightMap.has(path)) return;
   void apiFetchSWR(path, streamVersion).catch(() => {});
 }

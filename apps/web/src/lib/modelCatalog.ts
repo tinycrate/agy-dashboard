@@ -92,6 +92,7 @@ export function useModelCatalogProvider(streamVersion: number): ModelCatalogCont
       }>('/api/models/refresh', 'POST');
       syncCatalogState(res.catalog);
       setCatalog({ ...res.catalog, overrides: { ...res.catalog.overrides, ...readLocalOverrides() } });
+      invalidateCachePrefix('/api/models');
       invalidateCachePrefix('/api/analytics');
       invalidateCachePrefix('/api/pulse');
       setVersion((v) => v + 1);
@@ -124,6 +125,7 @@ export function useModelCatalogProvider(streamVersion: number): ModelCatalogCont
         setCatalog({ ...catalog, overrides: merged });
       }
     }
+    invalidateCachePrefix('/api/models');
     invalidateCachePrefix('/api/analytics');
     invalidateCachePrefix('/api/pulse');
     setVersion((v) => v + 1);
@@ -150,6 +152,7 @@ export function useModelCatalogProvider(streamVersion: number): ModelCatalogCont
         setCatalog({ ...catalog, overrides: { ...nextOv, ...localOv } });
       }
     }
+    invalidateCachePrefix('/api/models');
     invalidateCachePrefix('/api/analytics');
     invalidateCachePrefix('/api/pulse');
     setVersion((v) => v + 1);

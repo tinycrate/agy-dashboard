@@ -420,3 +420,82 @@ dialog.lightbox-dialog {
     animation: agy-jump-flash 1.4s ease-out 1;
   }
 }
+
+/* Non-blocking cold-fetch loading hairline & gentle revalidation dim */
+@keyframes agy-cold-slide {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(350%); }
+}
+
+.cold-loading-bar-wrap {
+  position: relative;
+  height: 2px;
+  width: 100%;
+  overflow: hidden;
+  pointer-events: none;
+  background: color-mix(in srgb, var(--agy-primary) 18%, transparent);
+}
+
+.cold-loading-bar-overlay {
+  position: sticky;
+  top: 0;
+  z-index: 25;
+  height: 2px;
+  margin-bottom: -2px;
+  width: 100%;
+  overflow: hidden;
+  pointer-events: none;
+  background: color-mix(in srgb, var(--agy-primary) 16%, transparent);
+}
+
+.cold-loading-bar {
+  height: 100%;
+  width: 30%;
+  border-radius: 999px;
+  background: var(--agy-primary);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .cold-loading-bar {
+    animation: agy-cold-slide 1.1s ease-in-out infinite;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cold-loading-bar {
+    width: 100%;
+    opacity: 0.6;
+  }
+}
+
+.is-revalidating {
+  opacity: 0.72;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .is-revalidating {
+    transition: opacity 100ms ease;
+  }
+}
+
+/* Below-the-fold rendering deferral & layout containment (Modern Web Guidance) */
+.cv-auto-step {
+  content-visibility: auto;
+  contain-intrinsic-size: auto none auto 110px;
+}
+
+.cv-auto-row {
+  content-visibility: auto;
+  contain-intrinsic-size: auto none auto 56px;
+}
+
+@supports not (content-visibility: auto) {
+  .cv-auto-step,
+  .cv-auto-row {
+    contain: layout style paint;
+  }
+}
+
+.panel-contain {
+  contain: layout style;
+}

@@ -22,7 +22,6 @@ import {
   ChevronRight,
   ChevronUp,
   Clock3,
-  Copy,
   ExternalLink,
   FileCode2,
   FileText,
@@ -30,13 +29,11 @@ import {
   Image as ImageIcon,
   Layers,
   Mail,
-  Maximize2,
-  Minimize2,
   Network,
   PieChart,
   Terminal,
 } from 'lucide-react';
-import { Fragment, type MouseEvent, type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, type MouseEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { CacheHitPopover } from '../components/CacheHitPopover';
 import { CacheTtlTab } from '../components/CacheTtlTab';
@@ -51,8 +48,9 @@ import { ModelBadge } from '../components/ModelBadge';
 import { SessionGanttChart } from '../components/SessionGanttChart';
 import { StatusDot } from '../components/StatusDot';
 import { StepSwimlaneMinimap } from '../components/StepSwimlaneMinimap';
+import { TimelineStepCard } from '../components/TimelineStepCard';
 import { TokenBreakdownTooltip } from '../components/TokenBreakdownTooltip';
-import { apiFetch, apiFetchSWR, getBasePath, getCached } from '../lib/api';
+import { apiFetch, apiFetchSWR, getBasePath, getCached, prefetch } from '../lib/api';
 import {
   formatBytes,
   formatRelativeTime,
@@ -62,12 +60,8 @@ import {
   hitRateColor,
   hitRateSoftBg,
 } from '../lib/format';
-import {
-  copyTextToClipboard,
-  estimateContentTokens,
-  isDefaultMarkdownStep,
-  prepareMarkdownContent,
-} from '../lib/markdownHelpers';
+import { copyTextToClipboard } from '../lib/markdownHelpers';
+import { useDelayedFlag } from '../lib/useDelayedFlag';
 
 interface SessionsPageProps {
   streamVersion: number;
@@ -190,56 +184,6 @@ function readSavedShowUndone(): boolean {
 
 const UUID_LIKE_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-function unwrapToolArg(raw: unknown): string {
-  if (typeof raw !== 'string') return '';
-  let s = raw.trim();
-  if (s.length >= 2 && s.startsWith('"') && s.endsWith('"')) {
-    try {
-      const parsed = JSON.parse(s);
-      if (typeof parsed === 'string') return parsed;
-    } catch {
-      s = s.slice(1, -1);
-    }
-  } else if (s.startsWith('"')) {
-    s = s
-      .slice(1)
-      .replace(/\s*<truncated\s+\d+\s+bytes>\s*$/i, '')
-      .replace(/\\([nrt"\\])/g, (_, ch: string) =>
-        ch === 'n' ? '\n' : ch === 'r' ? '\r' : ch === 't' ? '\t' : ch,
-      );
-  }
-  return s;
-}
-
-function parseSystemMessageMeta(
-  content: string,
-): { timestamp: string | undefined; sender: string; content: string } | null {
-  if (!content.includes('[Message]')) return null;
-  const senderMatch = /sender=([^\s\]]+)/i.exec(content);
-  const sender = senderMatch?.[1] ?? '';
-  if (!UUID_LIKE_RE.test(sender)) return null;
-  const tsMatch = /timestamp=([^ \n]+)/i.exec(content);
-  const bodyMatch = /content=([\s\S]*)$/i.exec(content);
-  return {
-    timestamp: tsMatch?.[1],
-    sender,
-    content: bodyMatch?.[1]?.trim() ?? content,
-  };
-}
-
-function extractSpawnedConvId(content: string): string | null {
-  const m = /"conversationId"\s*:\s*"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"/i.exec(content);
-  return m?.[1] ?? null;
-}
-
-function formatCompactArgs(args: Record<string, unknown> | undefined): string {
-  if (!args) return '';
-  const summary = args.toolSummary ?? args.Path ?? args.CommandLine ?? args.query;
-  if (typeof summary === 'string') return summary.replace(/^"|"$/g, '').slice(0, 60);
-  const first = Object.entries(args)[0];
-  return first ? `${first[0]}=${String(first[1]).slice(0, 40)}` : '';
-}
-
 /**
  * Programmatically scrolls the single active scroller to an exact offset
  * and resolves on scrollend, 120ms scroll-idle debounce, or 900ms safety cap.
@@ -337,6 +281,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
   );
   const [undoneCount, setUndoneCount] = useState(0);
   const lastMinimapIncludeUndoneRef = useRef<boolean | null>(null);
+  const lastMinimapConvIdRef = useRef<string | null>(null);
   const [stepSearch, setStepSearch] = useState('');
   const [debouncedStepSearch, setDebouncedStepSearch] = useState('');
   const [stepOrder, setStepOrder] = useState<TimelineOrder>(readSavedOrder);
@@ -409,12 +354,15 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
   const loadingInitialRef = useRef(false);
   const pendingEdgeScrollRef = useRef<'top' | 'bottom' | null>(null);
   const isJumpScrollingRef = useRef(false);
+  const rowHoverTimerRef = useRef<number | null>(null);
+  const streamVersionRef = useRef<number>(streamVersion);
 
   minimapRef.current = minimap;
   timelineWindowRef.current = timelineWindow;
   loadingAboveRef.current = loadingAbove;
   loadingBelowRef.current = loadingBelow;
   loadingInitialRef.current = loadingInitial;
+  streamVersionRef.current = streamVersion;
 
   const effectiveIncludeUndone = showUndone || undoneOnly;
   const queryKey = `${selectedId ?? ''}|${stepOrder}|${stepTypeFilter}|${errorsOnly ? (includeNonZeroExits ? 'e1' : 'e0') : '0'}|${undoneOnly ? 'u1' : 'u0'}|${effectiveIncludeUndone ? 'i1' : 'i0'}|${debouncedStepSearch.trim()}`;
@@ -452,7 +400,35 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
   useEffect(() => {
     return () => {
       if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current);
+      if (rowHoverTimerRef.current !== null) window.clearTimeout(rowHoverTimerRef.current);
     };
+  }, []);
+
+  const scheduleSessionPrefetch = useCallback(
+    (id: string) => {
+      if (id === selectedId) return;
+      if (rowHoverTimerRef.current !== null) window.clearTimeout(rowHoverTimerRef.current);
+      rowHoverTimerRef.current = window.setTimeout(() => {
+        const ver = streamVersionRef.current;
+        prefetch(`/api/conversations/${encodeURIComponent(id)}`, ver);
+        const params = new URLSearchParams({
+          offset: '0',
+          limit: String(STEP_CHUNK_SIZE),
+          order: stepOrder,
+          includeMinimap: 'true',
+        });
+        if (showUndone) params.set('includeUndone', 'true');
+        prefetch(`/api/conversations/${encodeURIComponent(id)}/steps?${params.toString()}`, ver);
+      }, 80);
+    },
+    [selectedId, stepOrder, showUndone],
+  );
+
+  const cancelSessionPrefetch = useCallback(() => {
+    if (rowHoverTimerRef.current !== null) {
+      window.clearTimeout(rowHoverTimerRef.current);
+      rowHoverTimerRef.current = null;
+    }
   }, []);
 
   const getTimelineScroller = useCallback((): HTMLElement | null => {
@@ -645,6 +621,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
       setDetail(cached);
       setDetailLoaded(true);
     } else {
+      // Zero-jump UX: keep prior detail mounted while cold-fetching the new session
       setDetailLoaded(false);
     }
     let active = true;
@@ -656,7 +633,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
       })
       .catch(() => {
         if (!active) return;
-        setDetail(null);
+        if (!cached) setDetail((prev) => prev ?? null);
         setDetailLoaded(true);
       });
     return () => {
@@ -668,6 +645,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
   const prevSelectedRef = useRef<string | undefined>(selectedId);
   const searchParamsStr = searchParams.toString();
   const prevLinkKeyRef = useRef<string>(`${selectedId ?? ''}?${searchParamsStr}`);
+  const pendingSelfLinkKeyRef = useRef<string | null>(null);
   useEffect(() => {
     const convChanged = prevSelectedRef.current !== selectedId;
     const linkKey = `${selectedId ?? ''}?${searchParamsStr}`;
@@ -677,6 +655,13 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
     prevSelectedRef.current = selectedId;
     prevLinkKeyRef.current = linkKey;
 
+    // Ignore the deferred React Router commit triggered by our own selectTab / jumpToErrors / handleStepBadgeClick
+    if (!convChanged && pendingSelfLinkKeyRef.current === linkKey) {
+      pendingSelfLinkKeyRef.current = null;
+      return;
+    }
+    pendingSelfLinkKeyRef.current = null;
+
     const paramUndone = searchParams.get('undone') === '1' || searchParams.get('undone') === 'true';
     const paramUndoneOnly =
       searchParams.get('undoneOnly') === '1' || searchParams.get('undoneOnly') === 'true';
@@ -684,19 +669,66 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
       fetchGenRef.current += 1;
       scrollAnchorRef.current = null;
       pendingEdgeScrollRef.current = null;
-      setTimelineWindow(null);
+      const nextShowUndone = readSavedShowUndone() || paramUndone;
+      const nextIncludeUndone = nextShowUndone || paramUndoneOnly;
+      const nextCompCached = selectedId
+        ? getCached<ContextCompositionResponse>(`/api/conversations/${selectedId}/context-composition`)
+        : null;
+      const nextBrowserCached = selectedId
+        ? getCached<ContextCompositionResponse>(`/api/conversations/${selectedId}/context-composition?includeItems=true`)
+        : null;
+      const nextTasksCached = selectedId
+        ? getCached<{ tasks: TaskLogSummary[] }>(`/api/conversations/${selectedId}/tasks`)
+        : null;
+      const nextMessagesCached = selectedId
+        ? getCached<{ messages: AgentMessageItem[] }>(`/api/conversations/${selectedId}/messages`)
+        : null;
+      const nextArtifactsCached = selectedId
+        ? getCached<{ artifacts: BrainArtifact[] }>(`/api/conversations/${selectedId}/artifacts`)
+        : null;
+
+      // Synchronously hydrate default /steps + minimap if already cached (0ms instant cut)
+      const defaultStepsParams = new URLSearchParams({
+        offset: '0',
+        limit: String(STEP_CHUNK_SIZE),
+        order: stepOrder,
+        includeMinimap: 'true',
+      });
+      if (nextIncludeUndone) defaultStepsParams.set('includeUndone', 'true');
+      if (paramUndoneOnly) defaultStepsParams.set('undoneOnly', '1');
+      const nextStepsCached = selectedId
+        ? getCached<StepsResponse>(`/api/conversations/${selectedId}/steps?${defaultStepsParams.toString()}`)
+        : null;
+      if (nextStepsCached) {
+        const nextQueryKey = `${selectedId ?? ''}|${stepOrder}||0|${paramUndoneOnly ? 'u1' : '0'}|${nextIncludeUndone ? 'i1' : '0'}|`;
+        setTimelineWindow({
+          steps: dedupeBySeq(nextStepsCached.steps),
+          startOffset: nextStepsCached.offset,
+          totalSteps: nextStepsCached.totalSteps,
+          order: stepOrder,
+          queryKey: nextQueryKey,
+        });
+        if (nextStepsCached.minimap) {
+          setMinimap(nextStepsCached.minimap);
+          lastMinimapIncludeUndoneRef.current = nextIncludeUndone;
+          lastMinimapConvIdRef.current = selectedId ?? null;
+        }
+        setUndoneCount(nextStepsCached.undoneCount ?? 0);
+        setExecErrorCount(nextStepsCached.executionErrorCount ?? null);
+        setNonZeroExitCount(nextStepsCached.nonZeroExitCount ?? 0);
+      } else {
+        setUndoneCount(0);
+        setExecErrorCount(null);
+        setNonZeroExitCount(0);
+      }
+
       setLoadingInitial(false);
       setLoadingAbove(false);
       setLoadingBelow(false);
       setPendingNewSteps(0);
       setJumpRequest(null);
-      setMinimap([]);
-      lastMinimapIncludeUndoneRef.current = null;
-      setShowUndone(readSavedShowUndone() || paramUndone);
+      setShowUndone(nextShowUndone);
       setUndoneOnly(paramUndoneOnly);
-      setUndoneCount(0);
-      setExecErrorCount(null);
-      setNonZeroExitCount(0);
       setIncludeNonZeroExits(true);
       setHighlightedSeq(null);
       setExpandedStepFull({});
@@ -710,19 +742,19 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
       setShowGantt(false);
       setSubagentFilter('all');
       setCompositionOpen(false);
-      setCompositionData(null);
+      setCompositionData(nextCompCached);
       setCompositionLoading(false);
       setCompositionError(null);
       lastCompositionFetchRef.current = null;
       setContextFocusRequest(null);
-      setContextBrowserData(null);
+      setContextBrowserData(nextBrowserCached);
       setContextBrowserLoading(false);
       setContextBrowserError(null);
       lastContextBrowserFetchRef.current = null;
-      setTasks(null);
+      setTasks(nextTasksCached ? nextTasksCached.tasks : null);
       setSelectedTask(null);
-      setMessages(null);
-      setArtifacts(null);
+      setMessages(nextMessagesCached ? nextMessagesCached.messages : null);
+      setArtifacts(nextArtifactsCached ? nextArtifactsCached.artifacts : null);
       setSelectedMd(null);
       setErrorsOpen(false);
       setActionError(null);
@@ -742,7 +774,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
     const paramTab = searchParams.get('tab') as InspectorTab | null;
     if (paramTab && ['overview', 'timeline', 'context', 'cache_ttl', 'tasks', 'messages', 'files', 'artifacts'].includes(paramTab)) {
       setTab(paramTab);
-    } else if (convChanged) {
+    } else {
       setTab('overview');
     }
     const pStep = searchParams.get('step');
@@ -805,18 +837,14 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
   // Initial / filter / sort / jump Timeline load (explicit offset & limit, keeps prior window visible to avoid flicker)
   useEffect(() => {
     if (!selectedId || tab !== 'timeline') return;
-    const ctrl = new AbortController();
+    let active = true;
     const myGen = ++fetchGenRef.current;
     const isJump = jumpRequest !== null && jumpRequest.seq > 0;
     const reqOffset = isJump ? jumpRequest.offset : 0;
     const wantMinimap =
+      lastMinimapConvIdRef.current !== selectedId ||
       minimapRef.current.length === 0 ||
       lastMinimapIncludeUndoneRef.current !== effectiveIncludeUndone;
-
-    setLoadingInitial(true);
-    setLoadingAbove(false);
-    setLoadingBelow(false);
-    autoLoadUnlockAtRef.current = Date.now() + (isJump ? 600 : 350);
 
     const params = new URLSearchParams({
       offset: String(reqOffset),
@@ -833,13 +861,40 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
     }
     if (debouncedStepSearch.trim()) params.set('search', debouncedStepSearch.trim());
 
-    apiFetch<StepsResponse>(`/api/conversations/${selectedId}/steps?${params.toString()}`, ctrl.signal)
+    const stepsPath = `/api/conversations/${selectedId}/steps?${params.toString()}`;
+    const cached = getCached<StepsResponse>(stepsPath);
+    if (cached) {
+      if (cached.minimap) {
+        setMinimap(cached.minimap);
+        lastMinimapIncludeUndoneRef.current = effectiveIncludeUndone;
+        lastMinimapConvIdRef.current = selectedId;
+      }
+      if (typeof cached.undoneCount === 'number') setUndoneCount(cached.undoneCount);
+      if (typeof cached.executionErrorCount === 'number') setExecErrorCount(cached.executionErrorCount);
+      if (typeof cached.nonZeroExitCount === 'number') setNonZeroExitCount(cached.nonZeroExitCount);
+      setTimelineWindow({
+        steps: dedupeBySeq(cached.steps),
+        startOffset: cached.offset,
+        totalSteps: cached.totalSteps,
+        order: stepOrder,
+        queryKey,
+      });
+      setLoadingInitial(false);
+    } else {
+      setLoadingInitial(true);
+    }
+    setLoadingAbove(false);
+    setLoadingBelow(false);
+    autoLoadUnlockAtRef.current = Date.now() + (isJump ? 600 : 350);
+
+    apiFetchSWR<StepsResponse>(stepsPath, streamVersionRef.current)
       .then((res) => {
-        if (ctrl.signal.aborted || myGen !== fetchGenRef.current) return;
+        if (!active || myGen !== fetchGenRef.current) return;
         const nextMinimap = res.minimap && res.minimap.length > 0 ? res.minimap : minimapRef.current;
         if (res.minimap) {
           setMinimap(res.minimap);
           lastMinimapIncludeUndoneRef.current = effectiveIncludeUndone;
+          lastMinimapConvIdRef.current = selectedId;
         }
         if (typeof res.undoneCount === 'number') setUndoneCount(res.undoneCount);
         if (typeof res.executionErrorCount === 'number') setExecErrorCount(res.executionErrorCount);
@@ -921,12 +976,14 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
         }
       })
       .catch(() => {
-        if (!ctrl.signal.aborted && myGen === fetchGenRef.current) {
+        if (active && myGen === fetchGenRef.current) {
           setLoadingInitial(false);
         }
       });
 
-    return () => ctrl.abort();
+    return () => {
+      active = false;
+    };
   }, [selectedId, tab, queryKey, stepOrder, stepTypeFilter, errorsOnly, includeNonZeroExits, undoneOnly, effectiveIncludeUndone, debouncedStepSearch, jumpRequest?.seq, getTimelineScroller, scrollAndFlashStep]);
 
   // Bidirectional sliding-window loaders
@@ -957,7 +1014,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
     }
     if (debouncedStepSearch.trim()) params.set('search', debouncedStepSearch.trim());
 
-    apiFetch<StepsResponse>(`/api/conversations/${selectedId}/steps?${params.toString()}`)
+    apiFetchSWR<StepsResponse>(`/api/conversations/${selectedId}/steps?${params.toString()}`, streamVersionRef.current)
       .then((res) => {
         if (myGen !== fetchGenRef.current) return;
         const cur = timelineWindowRef.current;
@@ -1010,7 +1067,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
     }
     if (debouncedStepSearch.trim()) params.set('search', debouncedStepSearch.trim());
 
-    apiFetch<StepsResponse>(`/api/conversations/${selectedId}/steps?${params.toString()}`)
+    apiFetchSWR<StepsResponse>(`/api/conversations/${selectedId}/steps?${params.toString()}`, streamVersionRef.current)
       .then((res) => {
         if (myGen !== fetchGenRef.current) return;
         const cur = timelineWindowRef.current;
@@ -1047,17 +1104,18 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
   // Live SSE updates for Timeline without scroll yank
   useEffect(() => {
     if (!selectedId || tab !== 'timeline' || liveRefreshTick === 0) return;
-    const ctrl = new AbortController();
+    let active = true;
     const myGen = fetchGenRef.current;
 
     // 1. Lightweight minimap refresh
     const mmUrl = `/api/conversations/${selectedId}/steps/minimap${effectiveIncludeUndone ? '?includeUndone=true' : ''}`;
-    apiFetch<{ minimap: StepMinimapItem[]; undoneCount?: number }>(mmUrl, ctrl.signal)
+    apiFetchSWR<{ minimap: StepMinimapItem[]; undoneCount?: number }>(mmUrl, streamVersionRef.current, { force: true })
       .then((res) => {
-        if (ctrl.signal.aborted || myGen !== fetchGenRef.current) return;
+        if (!active || myGen !== fetchGenRef.current) return;
         const prevLen = minimapRef.current.length;
         setMinimap(res.minimap);
         lastMinimapIncludeUndoneRef.current = effectiveIncludeUndone;
+        lastMinimapConvIdRef.current = selectedId;
         if (typeof res.undoneCount === 'number') setUndoneCount(res.undoneCount);
 
         const win = timelineWindowRef.current;
@@ -1097,14 +1155,18 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
       loadingBelowRef.current ||
       isJumpScrollingRef.current
     ) {
-      return () => ctrl.abort();
+      return () => {
+        active = false;
+      };
     }
     const atLiveEdge =
       win.order === 'desc'
         ? win.startOffset === 0
         : win.startOffset + win.steps.length >= win.totalSteps;
     if (!atLiveEdge) {
-      return () => ctrl.abort();
+      return () => {
+        active = false;
+      };
     }
 
     const reqOffset =
@@ -1124,9 +1186,9 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
     }
     if (debouncedStepSearch.trim()) params.set('search', debouncedStepSearch.trim());
 
-    apiFetch<StepsResponse>(`/api/conversations/${selectedId}/steps?${params.toString()}`, ctrl.signal)
+    apiFetchSWR<StepsResponse>(`/api/conversations/${selectedId}/steps?${params.toString()}`, streamVersionRef.current, { force: true })
       .then((res) => {
-        if (ctrl.signal.aborted || myGen !== fetchGenRef.current) return;
+        if (!active || myGen !== fetchGenRef.current) return;
         const cur = timelineWindowRef.current;
         if (!cur || cur.queryKey !== queryKey) return;
         if (typeof res.undoneCount === 'number') setUndoneCount(res.undoneCount);
@@ -1169,7 +1231,9 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
       })
       .catch(() => {});
 
-    return () => ctrl.abort();
+    return () => {
+      active = false;
+    };
   }, [selectedId, tab, liveRefreshTick, queryKey, stepTypeFilter, errorsOnly, includeNonZeroExits, undoneOnly, effectiveIncludeUndone, debouncedStepSearch, detail?.stepCount, getTimelineScroller, captureVisibleAnchor]);
 
   // On-demand fetch for context composition breakdown (only when opened)
@@ -1182,32 +1246,37 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
       !prev || prev.id !== selectedId || isRunning || prev.stepCount !== stepCount;
     if (!needFetch) return;
 
-    const ctrl = new AbortController();
+    let active = true;
+    const compPath = `/api/conversations/${selectedId}/context-composition`;
     const isInitialForConv = !prev || prev.id !== selectedId;
-    if (isInitialForConv) {
+    const cached = isInitialForConv ? getCached<ContextCompositionResponse>(compPath) : null;
+    if (cached) {
+      setCompositionData(cached);
+      setCompositionLoading(false);
+      setCompositionError(null);
+    } else if (isInitialForConv) {
       setCompositionLoading(true);
       setCompositionError(null);
     }
 
-    apiFetch<ContextCompositionResponse>(
-      `/api/conversations/${selectedId}/context-composition`,
-      ctrl.signal,
-    )
+    apiFetchSWR<ContextCompositionResponse>(compPath, streamVersion, { force: isRunning && !isInitialForConv })
       .then((res) => {
-        if (ctrl.signal.aborted) return;
+        if (!active) return;
         setCompositionData(res);
         setCompositionError(null);
         lastCompositionFetchRef.current = { id: selectedId, stepCount };
       })
       .catch((err) => {
-        if (ctrl.signal.aborted) return;
-        if (isInitialForConv) setCompositionError((err as Error).message || 'Failed to load breakdown');
+        if (!active) return;
+        if (isInitialForConv && !cached) setCompositionError((err as Error).message || 'Failed to load breakdown');
       })
       .finally(() => {
-        if (!ctrl.signal.aborted && isInitialForConv) setCompositionLoading(false);
+        if (active && isInitialForConv) setCompositionLoading(false);
       });
 
-    return () => ctrl.abort();
+    return () => {
+      active = false;
+    };
   }, [selectedId, compositionOpen, streamVersion, detail?.status, detail?.stepCount]);
 
   // On-demand fetch for full Context Browser tab (includeItems=true)
@@ -1220,52 +1289,81 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
       !prev || prev.id !== selectedId || isRunning || prev.stepCount !== stepCount;
     if (!needFetch) return;
 
-    const ctrl = new AbortController();
+    let active = true;
+    const browserPath = `/api/conversations/${selectedId}/context-composition?includeItems=true`;
     const isInitialForConv = !prev || prev.id !== selectedId;
-    if (isInitialForConv) {
+    const cached = isInitialForConv ? getCached<ContextCompositionResponse>(browserPath) : null;
+    if (cached) {
+      setContextBrowserData(cached);
+      setContextBrowserLoading(false);
+      setContextBrowserError(null);
+    } else if (isInitialForConv) {
       setContextBrowserLoading(true);
       setContextBrowserError(null);
     }
 
-    apiFetch<ContextCompositionResponse>(
-      `/api/conversations/${selectedId}/context-composition?includeItems=true`,
-      ctrl.signal,
-    )
+    apiFetchSWR<ContextCompositionResponse>(browserPath, streamVersion, { force: isRunning && !isInitialForConv })
       .then((res) => {
-        if (ctrl.signal.aborted) return;
+        if (!active) return;
         setContextBrowserData(res);
         setContextBrowserError(null);
         lastContextBrowserFetchRef.current = { id: selectedId, stepCount };
       })
       .catch((err) => {
-        if (ctrl.signal.aborted) return;
-        if (isInitialForConv) setContextBrowserError((err as Error).message || 'Failed to load context browser');
+        if (!active) return;
+        if (isInitialForConv && !cached) setContextBrowserError((err as Error).message || 'Failed to load context browser');
       })
       .finally(() => {
-        if (!ctrl.signal.aborted && isInitialForConv) setContextBrowserLoading(false);
+        if (active && isInitialForConv) setContextBrowserLoading(false);
       });
 
-    return () => ctrl.abort();
+    return () => {
+      active = false;
+    };
   }, [selectedId, tab, streamVersion, detail?.status, detail?.stepCount]);
 
   // Lazy load non-Timeline tabs (Tasks / Messages / Artifacts)
   useEffect(() => {
     if (!selectedId || tab === 'overview' || tab === 'timeline' || tab === 'context' || tab === 'cache_ttl' || tab === 'files') return;
-    const ctrl = new AbortController();
+    let active = true;
+    const ver = streamVersionRef.current;
     if (tab === 'tasks' && (!tasks || liveRefreshTick > 0)) {
-      apiFetch<{ tasks: TaskLogSummary[] }>(`/api/conversations/${selectedId}/tasks`, ctrl.signal)
-        .then((res) => setTasks(res.tasks))
-        .catch(() => setTasks((prev) => prev ?? []));
+      const path = `/api/conversations/${selectedId}/tasks`;
+      const cached = getCached<{ tasks: TaskLogSummary[] }>(path);
+      if (cached && !tasks) setTasks(cached.tasks);
+      apiFetchSWR<{ tasks: TaskLogSummary[] }>(path, ver, { force: liveRefreshTick > 0 })
+        .then((res) => {
+          if (active) setTasks(res.tasks);
+        })
+        .catch(() => {
+          if (active) setTasks((prev) => prev ?? []);
+        });
     } else if (tab === 'messages' && (!messages || liveRefreshTick > 0)) {
-      apiFetch<{ messages: AgentMessageItem[] }>(`/api/conversations/${selectedId}/messages`, ctrl.signal)
-        .then((res) => setMessages(res.messages))
-        .catch(() => setMessages((prev) => prev ?? []));
+      const path = `/api/conversations/${selectedId}/messages`;
+      const cached = getCached<{ messages: AgentMessageItem[] }>(path);
+      if (cached && !messages) setMessages(cached.messages);
+      apiFetchSWR<{ messages: AgentMessageItem[] }>(path, ver, { force: liveRefreshTick > 0 })
+        .then((res) => {
+          if (active) setMessages(res.messages);
+        })
+        .catch(() => {
+          if (active) setMessages((prev) => prev ?? []);
+        });
     } else if (tab === 'artifacts' && (!artifacts || liveRefreshTick > 0)) {
-      apiFetch<{ artifacts: BrainArtifact[] }>(`/api/conversations/${selectedId}/artifacts`, ctrl.signal)
-        .then((res) => setArtifacts(res.artifacts))
-        .catch(() => setArtifacts((prev) => prev ?? []));
+      const path = `/api/conversations/${selectedId}/artifacts`;
+      const cached = getCached<{ artifacts: BrainArtifact[] }>(path);
+      if (cached && !artifacts) setArtifacts(cached.artifacts);
+      apiFetchSWR<{ artifacts: BrainArtifact[] }>(path, ver, { force: liveRefreshTick > 0 })
+        .then((res) => {
+          if (active) setArtifacts(res.artifacts);
+        })
+        .catch(() => {
+          if (active) setArtifacts((prev) => prev ?? []);
+        });
     }
-    return () => ctrl.abort();
+    return () => {
+      active = false;
+    };
   }, [selectedId, tab, tasks === null, messages === null, artifacts === null, liveRefreshTick]);
 
   // Bottom IntersectionObserver for automatic forward loading
@@ -1493,6 +1591,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
     const next = new URLSearchParams(searchParams);
     next.set('tab', 'timeline');
     next.set('errorsOnly', '1');
+    pendingSelfLinkKeyRef.current = `${selectedId ?? ''}?${next.toString()}`;
     setSearchParams(next, { replace: true });
   };
 
@@ -1501,6 +1600,90 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
     if (!peer) return convId.slice(0, 8);
     return peer.subagentRole || peer.title || convId.slice(0, 8);
   };
+
+  // Stable refs & memoized callbacks so StepSwimlaneMinimap & TimelineStepCard skip unnecessary re-renders
+  const byIdRef = useRef(byId);
+  byIdRef.current = byId;
+  const jumpToStepRef = useRef(jumpToStep);
+  const handleStepBadgeClickRef = useRef<(e: MouseEvent, step: StepItem) => void>(() => {});
+  const handleCopyStepContentRef = useRef<(seq: number, text: string) => Promise<void>>(async () => {});
+  const loadFullStepRef = useRef<(stepIndex: number, seq: number) => Promise<void>>(async () => {});
+  const stampHistoryRef = useRef<(stepIndex: number, undone?: boolean) => void>(() => {});
+  const resolvePeerMsgRef = useRef<
+    (
+      linkKey: string,
+      targetId: string,
+      direction: 'received' | 'sent',
+      peerId: string,
+      timestamp?: string,
+      snippet?: string,
+      originStep?: { stepIndex: number; undone?: boolean },
+    ) => Promise<void>
+  >(async () => {});
+
+  const stableFormatPeerLabel = useCallback((convId: string): string => {
+    const peer = byIdRef.current.get(convId);
+    if (!peer) return convId.slice(0, 8);
+    return peer.subagentRole || peer.title || convId.slice(0, 8);
+  }, []);
+  const stableHasKnownPeer = useCallback((convId: string): boolean => byIdRef.current.has(convId), []);
+  const stableMinimapJump = useCallback((idx: number, seq?: number) => jumpToStepRef.current(idx, false, seq), []);
+  const stableStepBadgeClick = useCallback((e: MouseEvent, step: StepItem) => handleStepBadgeClickRef.current(e, step), []);
+  const stableToggleCompactExpand = useCallback((seq: number, expand: boolean) => {
+    setExpandedCompactSeqs((prev) => {
+      const next = new Set(prev);
+      if (expand) next.add(seq);
+      else next.delete(seq);
+      return next;
+    });
+  }, []);
+  const stableToggleRenderMode = useCallback((seq: number, nextMode: 'md' | 'raw') => {
+    setStepRenderMode((prev) => ({ ...prev, [seq]: nextMode }));
+  }, []);
+  const stableToggleHeight = useCallback((seq: number) => {
+    setStepExpandedHeight((prev) => {
+      const next = new Set(prev);
+      if (next.has(seq)) next.delete(seq);
+      else next.add(seq);
+      return next;
+    });
+  }, []);
+  const stableToggleThinking = useCallback((seq: number) => {
+    setOpenThinkingSeqs((prev) => {
+      const next = new Set(prev);
+      if (next.has(seq)) next.delete(seq);
+      else next.add(seq);
+      return next;
+    });
+  }, []);
+  const stableCopyContent = useCallback((seq: number, text: string) => {
+    void handleCopyStepContentRef.current(seq, text);
+  }, []);
+  const stableLoadFullStep = useCallback((stepIndex: number, seq: number) => {
+    void loadFullStepRef.current(stepIndex, seq);
+  }, []);
+  const stableStampHistory = useCallback((stepIndex: number, undone?: boolean) => {
+    stampHistoryRef.current(stepIndex, undone);
+  }, []);
+  const stableResolvePeerMessage = useCallback(
+    (
+      linkKey: string,
+      targetId: string,
+      direction: 'received' | 'sent',
+      peerId: string,
+      timestamp?: string,
+      snippet?: string,
+      originStep?: { stepIndex: number; undone?: boolean },
+    ) => {
+      void resolvePeerMsgRef.current(linkKey, targetId, direction, peerId, timestamp, snippet, originStep);
+    },
+    [],
+  );
+
+  const minimapChildrenList = useMemo(
+    () => (detail ? [...detail.children, ...detail.sideQuestions] : []),
+    [detail],
+  );
 
   const handleStepBadgeClick = (e: MouseEvent, step: StepItem) => {
     e.stopPropagation();
@@ -1516,11 +1699,71 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
     const next = new URLSearchParams(searchParams);
     next.set('tab', 'timeline');
     next.set('step', String(step.stepIndex));
-    prevLinkKeyRef.current = `${selectedId ?? ''}?${next.toString()}`;
+    pendingSelfLinkKeyRef.current = `${selectedId ?? ''}?${next.toString()}`;
     setSearchParams(next, { replace: true });
   };
 
   const selectTab = (nextTab: InspectorTab) => {
+    // Synchronously hydrate target tab from SWR cache for 0ms Frame-0 switching
+    if (selectedId) {
+      if (nextTab === 'context') {
+        const cached = getCached<ContextCompositionResponse>(
+          `/api/conversations/${selectedId}/context-composition?includeItems=true`,
+        );
+        if (cached) {
+          setContextBrowserData(cached);
+          setContextBrowserLoading(false);
+          setContextBrowserError(null);
+        }
+      } else if (nextTab === 'tasks') {
+        const cached = getCached<{ tasks: TaskLogSummary[] }>(`/api/conversations/${selectedId}/tasks`);
+        if (cached) setTasks(cached.tasks);
+      } else if (nextTab === 'messages') {
+        const cached = getCached<{ messages: AgentMessageItem[] }>(`/api/conversations/${selectedId}/messages`);
+        if (cached) setMessages(cached.messages);
+      } else if (nextTab === 'artifacts') {
+        const cached = getCached<{ artifacts: BrainArtifact[] }>(`/api/conversations/${selectedId}/artifacts`);
+        if (cached) setArtifacts(cached.artifacts);
+      } else if (nextTab === 'timeline') {
+        const curWin = timelineWindowRef.current;
+        if (!curWin || !curWin.queryKey.startsWith(`${selectedId}|`)) {
+          const params = new URLSearchParams({
+            offset: '0',
+            limit: String(STEP_CHUNK_SIZE),
+            order: stepOrder,
+            includeMinimap: 'true',
+          });
+          if (effectiveIncludeUndone) params.set('includeUndone', 'true');
+          if (undoneOnly) params.set('undoneOnly', '1');
+          if (stepTypeFilter) params.set('type', stepTypeFilter);
+          if (errorsOnly) {
+            params.set('errorsOnly', 'true');
+            if (!includeNonZeroExits) params.set('includeNonZeroExits', 'false');
+          }
+          if (debouncedStepSearch.trim()) params.set('search', debouncedStepSearch.trim());
+          const cached = getCached<StepsResponse>(`/api/conversations/${selectedId}/steps?${params.toString()}`);
+          if (cached) {
+            setTimelineWindow({
+              steps: dedupeBySeq(cached.steps),
+              startOffset: cached.offset,
+              totalSteps: cached.totalSteps,
+              order: stepOrder,
+              queryKey,
+            });
+            if (cached.minimap) {
+              setMinimap(cached.minimap);
+              lastMinimapIncludeUndoneRef.current = effectiveIncludeUndone;
+              lastMinimapConvIdRef.current = selectedId;
+            }
+            if (typeof cached.undoneCount === 'number') setUndoneCount(cached.undoneCount);
+            if (typeof cached.executionErrorCount === 'number') setExecErrorCount(cached.executionErrorCount);
+            if (typeof cached.nonZeroExitCount === 'number') setNonZeroExitCount(cached.nonZeroExitCount);
+            setLoadingInitial(false);
+          }
+        }
+      }
+    }
+
     setTab(nextTab);
     const next = new URLSearchParams(searchParams);
     if (nextTab === 'overview') {
@@ -1538,7 +1781,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
         next.delete('undoneOnly');
       }
     }
-    prevLinkKeyRef.current = `${selectedId ?? ''}?${next.toString()}`;
+    pendingSelfLinkKeyRef.current = `${selectedId ?? ''}?${next.toString()}`;
     setSearchParams(next, { replace: true });
   };
 
@@ -1551,7 +1794,6 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
     const bp = getBasePath();
     const stampedUrl = `${bp}/sessions/${encodeURIComponent(selectedId)}?${params.toString()}`;
     window.history.replaceState(window.history.state, '', stampedUrl);
-    prevLinkKeyRef.current = `${selectedId}?${params.toString()}`;
   };
 
   const resolveAndJumpToPeerMessage = async (
@@ -1646,20 +1888,41 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
     }
   };
 
+  jumpToStepRef.current = jumpToStep;
+  handleStepBadgeClickRef.current = handleStepBadgeClick;
+  handleCopyStepContentRef.current = handleCopyStepContent;
+  loadFullStepRef.current = loadFullStep;
+  stampHistoryRef.current = stampCurrentTimelineStepInHistory;
+  resolvePeerMsgRef.current = resolveAndJumpToPeerMessage;
+
   const showListOnMobile = !selectedId;
-  const startOffset = timelineWindow?.startOffset ?? 0;
-  const loadedSteps = timelineWindow?.steps ?? [];
-  const totalSteps = timelineWindow?.totalSteps ?? 0;
+  // Never flash a different session's steps while opening Timeline for a newly selected cold session
+  const visibleTimelineWindow =
+    timelineWindow && timelineWindow.queryKey.startsWith(`${selectedId ?? ''}|`)
+      ? timelineWindow
+      : null;
+  const startOffset = visibleTimelineWindow?.startOffset ?? 0;
+  const loadedSteps = visibleTimelineWindow?.steps ?? [];
+  const totalSteps = visibleTimelineWindow?.totalSteps ?? 0;
   const endOffset = startOffset + loadedSteps.length;
   const hasMoreAbove = startOffset > 0;
   const hasMoreBelow = endOffset < totalSteps;
   const isAwayFromLiveEdge =
-    timelineWindow !== null && (stepOrder === 'desc' ? startOffset > 0 : hasMoreBelow);
+    visibleTimelineWindow !== null && (stepOrder === 'desc' ? startOffset > 0 : hasMoreBelow);
+
+  // 120ms deferred cold-loading flags so fast 10–80ms responses never flash skeletons or bars
+  const showInitialDetailSkeleton = useDelayedFlag(Boolean(selectedId && !detailLoaded && detail === null), 120);
+  const showDetailColdLoading = useDelayedFlag(Boolean(selectedId && !detailLoaded && detail !== null), 120);
+  const showTimelineSkeleton = useDelayedFlag(tab === 'timeline' && visibleTimelineWindow === null, 120);
+  const showTimelineColdLoading = useDelayedFlag(loadingInitial && visibleTimelineWindow !== null, 120);
+  const showTasksSkeleton = useDelayedFlag(tab === 'tasks' && tasks === null, 120);
+  const showMessagesSkeleton = useDelayedFlag(tab === 'messages' && messages === null, 120);
+  const showArtifactsSkeleton = useDelayedFlag(tab === 'artifacts' && artifacts === null, 120);
   const loadedSeqRange = useMemo(() => {
     if (
-      !timelineWindow ||
-      timelineWindow.steps.length === 0 ||
-      timelineWindow.steps.length >= minimap.length ||
+      !visibleTimelineWindow ||
+      visibleTimelineWindow.steps.length === 0 ||
+      visibleTimelineWindow.steps.length >= minimap.length ||
       stepTypeFilter ||
       errorsOnly ||
       undoneOnly ||
@@ -1669,12 +1932,12 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
     }
     let min = Infinity;
     let max = -Infinity;
-    for (const s of timelineWindow.steps) {
+    for (const s of visibleTimelineWindow.steps) {
       if (s.seq < min) min = s.seq;
       if (s.seq > max) max = s.seq;
     }
     return Number.isFinite(min) && Number.isFinite(max) ? { min, max } : null;
-  }, [timelineWindow, minimap.length, stepTypeFilter, errorsOnly, undoneOnly, debouncedStepSearch]);
+  }, [visibleTimelineWindow, minimap.length, stepTypeFilter, errorsOnly, undoneOnly, debouncedStepSearch]);
   const loadedRangeLabel = useMemo(() => {
     if (loadedSteps.length === 0) return null;
     const first = loadedSteps[0]!.stepIndex;
@@ -1688,7 +1951,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
     <div className="flex flex-col md:flex-row h-full md:h-dvh md:-mb-6">
       {/* Left Conversation Tree Pane */}
       <div
-        className={`${showListOnMobile ? 'flex' : 'hidden'} md:flex flex-col md:w-80 lg:w-96 md:shrink-0 border-r min-h-0 md:h-dvh`}
+        className={`${showListOnMobile ? 'flex' : 'hidden'} md:flex flex-col md:w-80 lg:w-96 md:shrink-0 border-r min-h-0 md:h-dvh panel-contain`}
         style={{ background: 'var(--agy-card)', borderColor: 'var(--agy-border)' }}
       >
         <div className="p-3 border-b space-y-2" style={{ borderColor: 'var(--agy-border)' }}>
@@ -1740,7 +2003,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
               <div className="h-12 rounded-lg animate-pulse" style={{ background: 'var(--agy-bg)' }} />
             </div>
           )}
-          {topLevel.map((c) => {
+          {topLevel.map((c, topIdx) => {
             const kids = [...c.childIds, ...c.sideQuestionIds]
               .map((cid) => byId.get(cid))
               .filter((x): x is ConversationSummary => Boolean(x))
@@ -1748,11 +2011,15 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
             const isExp = expanded.has(c.id) || kids.some((k) => k.id === selectedId);
             const isSel = c.id === selectedId;
             return (
-              <div key={c.id}>
+              <div key={c.id} className={topIdx >= 15 ? 'cv-auto-row' : undefined}>
                 <div
                   className="flex items-start gap-1.5 px-2.5 py-2.5 transition-colors cursor-pointer"
                   style={{ background: isSel ? 'var(--agy-primary-soft)' : 'transparent' }}
                   onClick={() => navigate(`/sessions/${c.id}`)}
+                  onMouseEnter={() => scheduleSessionPrefetch(c.id)}
+                  onMouseLeave={cancelSessionPrefetch}
+                  onFocus={() => scheduleSessionPrefetch(c.id)}
+                  onBlur={cancelSessionPrefetch}
                 >
                   {kids.length > 0 ? (
                     <button
@@ -1830,6 +2097,10 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                           role="button"
                           tabIndex={0}
                           onClick={() => navigate(`/sessions/${k.id}`)}
+                          onMouseEnter={() => scheduleSessionPrefetch(k.id)}
+                          onMouseLeave={cancelSessionPrefetch}
+                          onFocus={() => scheduleSessionPrefetch(k.id)}
+                          onBlur={cancelSessionPrefetch}
                           onKeyDown={(e) => {
                             if (e.key === 'Enter' || e.key === ' ') navigate(`/sessions/${k.id}`);
                           }}
@@ -1872,12 +2143,16 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
       {/* Right Detail & Inspector Pane */}
       <div
         ref={rightPaneRef}
-        className={`${showListOnMobile ? 'hidden md:flex' : 'flex'} flex-1 flex-col min-w-0 overflow-x-hidden md:h-dvh md:overflow-y-auto`}
+        className={`${showListOnMobile ? 'hidden md:flex' : 'flex'} flex-1 flex-col min-w-0 overflow-x-hidden md:h-dvh md:overflow-y-auto relative`}
       >
-        {selectedId && !detailLoaded ? (
+        {selectedId && !detailLoaded && detail === null ? (
           <div className="p-6 max-w-5xl w-full mx-auto space-y-4">
-            <div className="h-24 rounded-xl animate-pulse" style={{ background: 'var(--agy-card)' }} />
-            <div className="h-64 rounded-xl animate-pulse" style={{ background: 'var(--agy-card)' }} />
+            {showInitialDetailSkeleton && (
+              <>
+                <div className="h-24 rounded-xl animate-pulse" style={{ background: 'var(--agy-card)' }} />
+                <div className="h-64 rounded-xl animate-pulse" style={{ background: 'var(--agy-card)' }} />
+              </>
+            )}
           </div>
         ) : !detail ? (
           <div className="flex-1 flex items-center justify-center p-8 text-center">
@@ -1890,7 +2165,13 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
             </div>
           </div>
         ) : (
-          <div className="p-4 md:p-6 max-w-5xl w-full min-w-0 mx-auto space-y-4 inspector-sticky-parent">
+          <>
+            {showDetailColdLoading && (
+              <div className="cold-loading-bar-overlay" role="status" aria-label="Loading session">
+                <div className="cold-loading-bar" />
+              </div>
+            )}
+            <div className={`p-4 md:p-6 max-w-5xl w-full min-w-0 mx-auto space-y-4 inspector-sticky-parent ${showDetailColdLoading ? 'is-revalidating' : ''}`}>
             {/* Mobile back button */}
             <button
               type="button"
@@ -2124,19 +2405,20 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                       <StepSwimlaneMinimap
                         conversationId={selectedId}
                         minimap={minimap}
-                        childrenList={[...detail.children, ...detail.sideQuestions]}
-                        onJumpToStep={(idx, seq) => jumpToStep(idx, false, seq)}
+                        childrenList={minimapChildrenList}
+                        onJumpToStep={stableMinimapJump}
                         activeStepIndex={highlightedStep}
                         activeSeq={highlightedSeq}
                         loadedSeqRange={loadedSeqRange}
                         isUpdating={
-                          loadingInitial &&
-                          lastMinimapIncludeUndoneRef.current !== effectiveIncludeUndone
+                          showTimelineColdLoading &&
+                          (lastMinimapConvIdRef.current !== selectedId ||
+                            lastMinimapIncludeUndoneRef.current !== effectiveIncludeUndone)
                         }
                       />
                     ) : (detail?.stepCount ?? 0) > 0 ? (
                       <div
-                        className="min-h-[96px] rounded-xl border animate-pulse"
+                        className={`min-h-[96px] rounded-xl border ${showTimelineSkeleton ? 'animate-pulse' : ''}`}
                         style={{ background: 'var(--agy-card)', borderColor: 'var(--agy-border)' }}
                         aria-hidden="true"
                       />
@@ -2341,12 +2623,12 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                       </div>
                     </div>
 
-                    {timelineWindow && (
+                    {visibleTimelineWindow && (
                       <div className="flex items-center justify-between gap-2 text-[11.5px] tabular-nums" style={{ color: 'var(--agy-fg-faint)' }}>
                         <span>
                           Loaded {loadedSteps.length} of {totalSteps}
                           {loadedRangeLabel ? ` (${loadedRangeLabel} · ${stepOrder === 'desc' ? 'newest first' : 'oldest first'})` : ` (${stepOrder === 'desc' ? 'newest first' : 'oldest first'})`}
-                          {loadingInitial ? ' · Updating…' : ''}
+                          {showTimelineColdLoading ? ' · Updating…' : ''}
                         </span>
                         <div className="flex items-center gap-1.5">
                           {pendingNewSteps > 0 ? (
@@ -2905,9 +3187,21 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
 
             {/* Tab: Continuous Sliding-Window Timeline (controls & minimap parked/pinned above) */}
             {tab === 'timeline' && (
-              <div className="space-y-3 min-w-0">
-                {!timelineWindow ? (
-                  <div className="p-6 text-center text-[13px]" style={{ color: 'var(--agy-fg-muted)' }}>Loading steps…</div>
+              <div className={`space-y-3 min-w-0 relative ${showTimelineColdLoading ? 'is-revalidating' : ''}`}>
+                {showTimelineColdLoading && (
+                  <div className="cold-loading-bar-overlay" role="status" aria-label="Updating timeline">
+                    <div className="cold-loading-bar" />
+                  </div>
+                )}
+                {!visibleTimelineWindow ? (
+                  <div className="space-y-2 min-h-[240px]" aria-label="Loading steps">
+                    {showTimelineSkeleton && (
+                      <>
+                        <div className="h-24 rounded-xl animate-pulse" style={{ background: 'var(--agy-card)' }} />
+                        <div className="h-24 rounded-xl animate-pulse" style={{ background: 'var(--agy-card)' }} />
+                      </>
+                    )}
+                  </div>
                 ) : loadedSteps.length === 0 ? (
                   <div className="p-8 rounded-xl border text-center text-[13px]" style={{ background: 'var(--agy-card)', color: 'var(--agy-fg-faint)' }}>
                     No steps match the active filter.
@@ -2939,598 +3233,39 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                     <div className={compactMode ? 'divide-y rounded-xl border overflow-hidden min-w-0' : 'space-y-2 min-w-0'} style={compactMode ? { background: 'var(--agy-card)', borderColor: 'var(--agy-border)' } : undefined}>
                       {loadedSteps.map((s, idx) => {
                         const prevStep = idx > 0 ? loadedSteps[idx - 1]! : null;
-                        const isModelSwitch =
-                          prevStep && s.model && prevStep.model && s.model !== prevStep.model;
-                        const isHandoff = s.toolCalls.some((tc) => tc.name === 'exit_plan_mode' || tc.name === 'enter_plan_mode');
                         const isHighlighted = highlightedSeq !== null ? highlightedSeq === s.seq : highlightedStep === s.stepIndex;
-                        const isFlashing = jumpFlash?.seq === s.seq;
-                        const isExpandedCompact = expandedCompactSeqs.has(s.seq);
-                        const hasErr = Boolean(s.error || s.status === 'ERROR' || (s.exitCode !== null && s.exitCode !== 0));
-                        const isUndone = Boolean(s.undone);
-                        const displayContent = expandedStepFull[s.seq] ?? s.content;
-                        const hasContent = Boolean(displayContent);
-                        const isTruncatedContent = Boolean(s.truncatedFields?.includes('content') && !expandedStepFull[s.seq]);
-                        const renderOverride = stepRenderMode[s.seq];
-                        const shouldRenderMd = renderOverride ? renderOverride === 'md' : (timelineMarkdown && isDefaultMarkdownStep(s.type));
-                        const shouldRenderThinkingMd = renderOverride ? renderOverride === 'md' : timelineMarkdown;
-                        const isThinkingOpen = openThinkingSeqs.has(s.seq);
-                        const isHeightExpanded = stepExpandedHeight.has(s.seq);
-                        const isTallContent = hasContent && (displayContent.length > 420 || displayContent.split('\n').length > 10);
-                        const showEstTok = s.type !== 'PLANNER_RESPONSE' && s.inputTokens === null && hasContent;
-                        const hasLoadedFull = Boolean(expandedStepFull[s.seq]);
-                        const heightCapClass = isHeightExpanded
-                          ? ''
-                          : hasLoadedFull
-                            ? 'max-h-[32rem] overflow-y-auto'
-                            : 'max-h-80 overflow-y-auto';
-
-                        const links: ReactNode[] = [];
-                        if (!(compactMode && !isExpandedCompact)) {
-                          if (s.type === 'PLANNER_RESPONSE') {
-                            s.toolCalls.forEach((tc, i) => {
-                              if (tc.name !== 'send_message') return;
-                              const recipientId = unwrapToolArg(tc.args?.Recipient);
-                              if (!UUID_LIKE_RE.test(recipientId)) return;
-                              const msgSnippet = unwrapToolArg(tc.args?.Message);
-                              const resMeta = s.pairedResultSteps?.[i];
-                              const failed = Boolean(resMeta?.isError);
-                              const peerLabel = formatPeerLabel(recipientId);
-                              const linkKey = `sent-${s.seq}-${i}`;
-                              if (failed) {
-                                links.push(
-                                  <div
-                                    key={linkKey}
-                                    className="inline-flex items-center gap-1.5 flex-wrap px-2 py-1 rounded-md border text-[11px]"
-                                    style={{
-                                      background: 'var(--agy-error-soft)',
-                                      borderColor: 'var(--agy-error)',
-                                      color: 'var(--agy-error)',
-                                    }}
-                                  >
-                                    <span className="font-mono text-[10px] px-1.5 py-0.2 rounded" style={{ background: 'rgba(248, 113, 113, 0.16)', color: 'var(--agy-error)' }}>
-                                      send_message
-                                    </span>
-                                    {byId.has(recipientId) ? (
-                                      <Link
-                                        to={`/sessions/${recipientId}`}
-                                        onClick={() => stampCurrentTimelineStepInHistory(s.stepIndex, s.undone)}
-                                        className="font-medium hover:underline"
-                                        style={{ color: 'var(--agy-error)' }}
-                                      >
-                                        Failed → {peerLabel}
-                                      </Link>
-                                    ) : (
-                                      <span className="font-medium">Failed → {peerLabel}</span>
-                                    )}
-                                  </div>,
-                                );
-                              } else {
-                                links.push(
-                                  <button
-                                    key={linkKey}
-                                    type="button"
-                                    disabled={resolvingLinkKey === linkKey}
-                                    title={`Jump to received message in ${peerLabel}`}
-                                    onClick={() =>
-                                      void resolveAndJumpToPeerMessage(
-                                        linkKey,
-                                        recipientId,
-                                        'received',
-                                        detail.id,
-                                        resMeta?.completedAt ?? s.createdAt ?? undefined,
-                                        msgSnippet,
-                                        { stepIndex: s.stepIndex, undone: s.undone },
-                                      )
-                                    }
-                                    className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md border text-[11px] font-medium hover:opacity-90 cursor-pointer disabled:opacity-60"
-                                    style={{
-                                      background: 'var(--agy-bg)',
-                                      borderColor: 'var(--agy-border)',
-                                      color: 'var(--agy-primary)',
-                                    }}
-                                  >
-                                    <span className="font-mono text-[10px] px-1.5 py-0.2 rounded font-normal" style={{ background: 'var(--agy-elevated)', color: 'var(--agy-fg-muted)' }}>
-                                      send_message
-                                    </span>
-                                    <span className="hover:underline">
-                                      {resolvingLinkKey === linkKey ? 'Locating…' : `→ To ${peerLabel} ↗`}
-                                    </span>
-                                  </button>,
-                                );
-                              }
-                            });
-                          } else if (s.type === 'GENERIC' && s.pairedToolCall?.name === 'invoke_subagent') {
-                            const childId = extractSpawnedConvId(expandedStepFull[s.seq] ?? s.content);
-                            if (childId) {
-                              links.push(
-                                <Link
-                                  key={`spawn-${s.seq}`}
-                                  to={`/sessions/${childId}`}
-                                  onClick={() => stampCurrentTimelineStepInHistory(s.stepIndex, s.undone)}
-                                  className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md border text-[11px] font-medium hover:underline"
-                                  style={{ background: 'var(--agy-bg)', borderColor: 'var(--agy-border)', color: 'var(--agy-primary)' }}
-                                >
-                                  <span className="font-mono text-[10px] px-1.5 py-0.2 rounded font-normal" style={{ background: 'var(--agy-elevated)', color: 'var(--agy-fg-muted)' }}>
-                                    invoke_subagent
-                                  </span>
-                                  <span>Spawned {formatPeerLabel(childId)} ↗</span>
-                                </Link>,
-                              );
-                            }
-                          } else if (s.type === 'GENERIC' && s.pairedToolCall?.name === 'send_message') {
-                            const recipientId = unwrapToolArg(s.pairedToolCall.args?.Recipient);
-                            if (UUID_LIKE_RE.test(recipientId)) {
-                              const msgSnippet = unwrapToolArg(s.pairedToolCall.args?.Message).slice(0, 100);
-                              const completedAt =
-                                /Completed At:\s*(\d{4}-\d{2}-\d{2}T[0-9:.]+Z)/i.exec(s.content)?.[1] ??
-                                s.createdAt ??
-                                undefined;
-                              const peerLabel = formatPeerLabel(recipientId);
-                              const linkKey = `gen-sent-${s.seq}`;
-                              if (hasErr) {
-                                links.push(
-                                  <div
-                                    key={linkKey}
-                                    className="inline-flex items-center gap-1.5 flex-wrap px-2 py-1 rounded-md border text-[11px]"
-                                    style={{
-                                      background: 'var(--agy-error-soft)',
-                                      borderColor: 'var(--agy-error)',
-                                      color: 'var(--agy-error)',
-                                    }}
-                                  >
-                                    <span className="font-mono text-[10px] px-1.5 py-0.2 rounded" style={{ background: 'rgba(248, 113, 113, 0.16)', color: 'var(--agy-error)' }}>
-                                      send_message
-                                    </span>
-                                    {byId.has(recipientId) ? (
-                                      <Link
-                                        to={`/sessions/${recipientId}`}
-                                        onClick={() => stampCurrentTimelineStepInHistory(s.stepIndex, s.undone)}
-                                        className="font-medium hover:underline"
-                                        style={{ color: 'var(--agy-error)' }}
-                                      >
-                                        Failed → {peerLabel}
-                                      </Link>
-                                    ) : (
-                                      <span className="font-medium">Failed → {peerLabel}</span>
-                                    )}
-                                  </div>,
-                                );
-                              } else {
-                                links.push(
-                                  <button
-                                    key={linkKey}
-                                    type="button"
-                                    disabled={resolvingLinkKey === linkKey}
-                                    title={`Jump to received message in ${peerLabel}`}
-                                    onClick={() =>
-                                      void resolveAndJumpToPeerMessage(
-                                        linkKey,
-                                        recipientId,
-                                        'received',
-                                        detail.id,
-                                        completedAt,
-                                        msgSnippet,
-                                        { stepIndex: s.stepIndex, undone: s.undone },
-                                      )
-                                    }
-                                    className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md border text-[11px] font-medium hover:opacity-90 cursor-pointer disabled:opacity-60"
-                                    style={{
-                                      background: 'var(--agy-bg)',
-                                      borderColor: 'var(--agy-border)',
-                                      color: 'var(--agy-primary)',
-                                    }}
-                                  >
-                                    <span className="font-mono text-[10px] px-1.5 py-0.2 rounded font-normal" style={{ background: 'var(--agy-elevated)', color: 'var(--agy-fg-muted)' }}>
-                                      send_message
-                                    </span>
-                                    <span className="hover:underline">
-                                      {resolvingLinkKey === linkKey ? 'Locating…' : `→ To ${peerLabel} ↗`}
-                                    </span>
-                                  </button>,
-                                );
-                              }
-                            }
-                          } else if (s.type === 'SYSTEM_MESSAGE') {
-                            const meta = parseSystemMessageMeta(expandedStepFull[s.seq] ?? s.content);
-                            if (meta) {
-                              const senderLabel = formatPeerLabel(meta.sender);
-                              const linkKey = `recv-${s.seq}`;
-                              links.push(
-                                <button
-                                  key={linkKey}
-                                  type="button"
-                                  disabled={resolvingLinkKey === linkKey}
-                                  title={`Jump to sending step in ${senderLabel}`}
-                                  onClick={() =>
-                                    void resolveAndJumpToPeerMessage(
-                                      linkKey,
-                                      meta.sender,
-                                      'sent',
-                                      detail.id,
-                                      meta.timestamp ?? s.createdAt ?? undefined,
-                                      meta.content,
-                                      { stepIndex: s.stepIndex, undone: s.undone },
-                                    )
-                                  }
-                                  className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md border text-[11px] font-medium hover:opacity-90 cursor-pointer disabled:opacity-60"
-                                  style={{
-                                    background: 'var(--agy-bg)',
-                                    borderColor: 'var(--agy-border)',
-                                    color: 'var(--agy-primary)',
-                                  }}
-                                >
-                                  <span className="font-mono text-[10px] px-1.5 py-0.2 rounded font-normal" style={{ background: 'var(--agy-elevated)', color: 'var(--agy-fg-muted)' }}>
-                                    message
-                                  </span>
-                                  <span className="hover:underline">
-                                    {resolvingLinkKey === linkKey ? 'Locating…' : `← From ${senderLabel} ↗`}
-                                  </span>
-                                </button>,
-                              );
-                            }
-                          }
-                        }
-
-                        const contentControls = hasContent ? (
-                          <div className="inline-flex items-center gap-1 shrink-0">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setStepRenderMode((prev) => ({
-                                  ...prev,
-                                  [s.seq]: shouldRenderMd ? 'raw' : 'md',
-                                }))
-                              }
-                              title={shouldRenderMd ? 'Show raw text' : 'Render Markdown'}
-                              aria-label={shouldRenderMd ? 'Show raw text' : 'Render Markdown'}
-                              className="px-1.5 py-0.5 rounded text-[10px] font-medium text-[var(--agy-fg-muted)] hover:text-[var(--agy-fg)] transition-colors cursor-pointer"
-                              style={{ background: 'var(--agy-bg)', border: '1px solid var(--agy-border)' }}
-                            >
-                              {shouldRenderMd ? 'Raw' : 'MD'}
-                            </button>
-                            {isTallContent && (
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setStepExpandedHeight((prev) => {
-                                    const next = new Set(prev);
-                                    if (next.has(s.seq)) next.delete(s.seq);
-                                    else next.add(s.seq);
-                                    return next;
-                                  })
-                                }
-                                title={isHeightExpanded ? 'Limit height' : 'Full height'}
-                                aria-label={isHeightExpanded ? 'Limit height' : 'Full height'}
-                                className="p-1 rounded text-[var(--agy-fg-muted)] hover:text-[var(--agy-fg)] transition-colors cursor-pointer"
-                                style={{ background: 'var(--agy-bg)', border: '1px solid var(--agy-border)' }}
-                              >
-                                {isHeightExpanded ? (
-                                  <Minimize2 className="h-3 w-3" aria-hidden="true" />
-                                ) : (
-                                  <Maximize2 className="h-3 w-3" aria-hidden="true" />
-                                )}
-                              </button>
-                            )}
-                            <button
-                              type="button"
-                              onClick={() => void handleCopyStepContent(s.seq, displayContent)}
-                              title={copiedStepSeq === s.seq ? 'Copied' : 'Copy content'}
-                              aria-label={copiedStepSeq === s.seq ? 'Copied' : 'Copy content'}
-                              className="p-1 rounded text-[var(--agy-fg-muted)] hover:text-[var(--agy-fg)] transition-colors cursor-pointer"
-                              style={{ background: 'var(--agy-bg)', border: '1px solid var(--agy-border)' }}
-                            >
-                              {copiedStepSeq === s.seq ? (
-                                <Check className="h-3 w-3" style={{ color: 'var(--agy-success)' }} aria-hidden="true" />
-                              ) : (
-                                <Copy className="h-3 w-3" aria-hidden="true" />
-                              )}
-                            </button>
-                          </div>
-                        ) : null;
-
-                        if (compactMode && !isExpandedCompact) {
-                          const preview = s.pairedToolCall
-                            ? `${s.pairedToolCall.name} {${formatCompactArgs(s.pairedToolCall.args)}} → ${(s.error || s.content || '').replace(/\s+/g, ' ').slice(0, 90)}`
-                            : s.toolCalls.length > 0
-                              ? `${s.toolCalls.map((c) => c.name).join(', ')} ${(s.content || '').replace(/\s+/g, ' ').slice(0, 60)}`
-                              : (s.error || s.content || '').replace(/\s+/g, ' ').slice(0, 120);
-                          return (
-                            <div
-                              key={s.seq}
-                              id={`step-seq-${s.seq}`}
-                              role="button"
-                              tabIndex={-1}
-                              onClick={() =>
-                                setExpandedCompactSeqs((prev) => {
-                                  const next = new Set(prev);
-                                  next.add(s.seq);
-                                  return next;
-                                })
-                              }
-                              onKeyDown={(e) => {
-                                if (e.key === 'Enter' || e.key === ' ') {
-                                  e.preventDefault();
-                                  setExpandedCompactSeqs((prev) => {
-                                    const next = new Set(prev);
-                                    next.add(s.seq);
-                                    return next;
-                                  });
-                                }
-                              }}
-                              className={`w-full h-9 px-3 flex items-center gap-2 text-left text-[11.5px] hover:opacity-90 cursor-pointer ${isUndone ? 'opacity-75' : ''} ${isFlashing ? 'step-jump-flash' : ''}`}
-                              style={{
-                                background: isHighlighted ? 'var(--agy-primary-soft)' : hasErr ? 'var(--agy-error-soft)' : 'transparent',
-                              }}
-                            >
-                              <button
-                                type="button"
-                                onClick={(e) => handleStepBadgeClick(e, s)}
-                                title={`Show #${s.stepIndex} in full Timeline (All)`}
-                                className="font-mono text-[10.5px] w-10 shrink-0 tabular-nums text-left hover:underline cursor-pointer"
-                                style={{ color: 'var(--agy-fg-faint)' }}
-                              >
-                                #{s.stepIndex}
-                              </button>
-                              {isUndone && (
-                                <span
-                                  className="px-1 py-0.2 rounded text-[9.5px] font-semibold uppercase shrink-0"
-                                  style={{ background: 'rgba(245, 158, 11, 0.14)', color: '#fbbf24' }}
-                                >
-                                  UNDONE
-                                </span>
-                              )}
-                              <span
-                                className="px-1.5 py-0.5 rounded text-[10px] font-semibold uppercase shrink-0"
-                                style={{
-                                  background: hasErr ? 'var(--agy-error-soft)' : 'var(--agy-elevated)',
-                                  color: hasErr ? 'var(--agy-error)' : 'var(--agy-fg-2)',
-                                }}
-                              >
-                                {s.type === 'PLANNER_RESPONSE' ? 'PLAN' : s.type === 'USER_INPUT' ? 'USER' : s.type === 'SYSTEM_MESSAGE' ? 'SYS' : s.type === 'CHECKPOINT' ? 'CMP' : 'TOOL'}
-                              </span>
-                              {s.model && <span className="hidden sm:inline shrink-0"><ModelBadge model={s.model} /></span>}
-                              <span className="flex-1 min-w-0 truncate font-mono" style={{ color: 'var(--agy-fg-2)' }}>
-                                {preview || '(empty)'}
-                              </span>
-                              <span className="text-[10.5px] tabular-nums shrink-0 hidden md:inline" style={{ color: 'var(--agy-fg-faint)' }}>
-                                {formatShortDateTime(s.createdAt)}
-                              </span>
-                            </div>
-                          );
-                        }
-
                         return (
-                          <div key={s.seq} className="min-w-0">
-                            {(isModelSwitch || isHandoff) && (
-                              <div className="my-1 px-3 py-1 text-[10.5px] font-medium flex items-center gap-2" style={{ color: '#22d3ee' }}>
-                                <span className="flex-1 border-t border-dashed" style={{ borderColor: 'rgba(34, 211, 238, 0.4)' }} />
-                                <span>
-                                  {isHandoff
-                                    ? 'Plan/Execute handoff'
-                                    : `Model switch (${stepOrder === 'desc' ? `${s.model} → ${prevStep?.model}` : `${prevStep?.model} → ${s.model}`})`}
-                                </span>
-                                <span className="flex-1 border-t border-dashed" style={{ borderColor: 'rgba(34, 211, 238, 0.4)' }} />
-                              </div>
-                            )}
-                            <div
-                              key={`card-${s.seq}`}
-                              id={`step-seq-${s.seq}`}
-                              tabIndex={-1}
-                              className={`p-3 rounded-xl border space-y-2 min-w-0 max-w-full overflow-hidden focus:outline-none ${isUndone ? 'opacity-75 border-dashed' : ''} ${isFlashing ? 'step-jump-flash' : ''}`}
-                            style={{
-                              background: 'var(--agy-card)',
-                              borderColor: isHighlighted ? 'var(--agy-primary)' : hasErr ? 'var(--agy-error)' : isUndone ? '#f59e0b' : 'var(--agy-border)',
-                            }}
-                          >
-                            <div className="flex items-center justify-between gap-2 flex-wrap">
-                              <div className="flex items-center gap-2 text-[12px] flex-wrap">
-                                {compactMode && (
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      setExpandedCompactSeqs((prev) => {
-                                        const next = new Set(prev);
-                                        next.delete(s.seq);
-                                        return next;
-                                      })
-                                    }
-                                    className="text-[10.5px] underline cursor-pointer"
-                                    style={{ color: 'var(--agy-primary)' }}
-                                  >
-                                    collapse
-                                  </button>
-                                )}
-                                <button
-                                  type="button"
-                                  onClick={(e) => handleStepBadgeClick(e, s)}
-                                  title={`Show #${s.stepIndex} in full Timeline (All)`}
-                                  className="font-mono text-[11px] px-1.5 py-0.5 rounded hover:underline cursor-pointer"
-                                  style={{ background: 'var(--agy-elevated)' }}
-                                >
-                                  #{s.stepIndex}
-                                </button>
-                                {isUndone && (
-                                  <span
-                                    className="px-1.5 py-0.5 rounded text-[10px] font-semibold uppercase"
-                                    style={{ background: 'rgba(245, 158, 11, 0.14)', color: '#fbbf24' }}
-                                    title="Rewound / undone step (tokens still counted in quota)"
-                                  >
-                                    UNDONE
-                                  </span>
-                                )}
-                                <span className="font-semibold">{s.type}</span>
-                                {s.pairedToolCall && (
-                                  <span className="font-mono text-[11px] px-1.5 py-0.5 rounded" style={{ background: 'rgba(251, 146, 60, 0.14)', color: '#fb923c' }}>
-                                    {s.pairedToolCall.name}
-                                  </span>
-                                )}
-                                {s.pairedPlannerStepIndex !== undefined && (
-                                  <button
-                                    type="button"
-                                    onClick={() => jumpToStep(s.pairedPlannerStepIndex!, false, s.pairedPlannerSeq)}
-                                    className="font-mono text-[10.5px] px-1.5 py-0.5 rounded border hover:underline cursor-pointer"
-                                    style={{
-                                      background: 'var(--agy-bg)',
-                                      borderColor: 'var(--agy-border)',
-                                      color: 'var(--agy-primary)',
-                                    }}
-                                    title={`Jump to ${s.pairedOriginLabel ?? 'Called by'} step #${s.pairedPlannerStepIndex}`}
-                                  >
-                                    ← {s.pairedOriginLabel ?? 'Called by'} #{s.pairedPlannerStepIndex}
-                                  </button>
-                                )}
-                                {s.model && <ModelBadge model={s.model} />}
-                                {s.exitCode !== null && s.exitCode !== 0 && (
-                                  <span className="text-[11px] px-1.5 py-0.5 rounded" style={{ background: 'var(--agy-error-soft)', color: 'var(--agy-error)' }}>
-                                    exit {s.exitCode}
-                                  </span>
-                                )}
-                              </div>
-                              <span className="inline-flex items-center gap-1.5 text-[11px] tabular-nums" style={{ color: 'var(--agy-fg-faint)' }}>
-                                {showEstTok && (
-                                  <span
-                                    className="px-1.5 py-0.2 rounded text-[10px] font-mono"
-                                    style={{ background: 'var(--agy-bg)', color: 'var(--agy-fg-muted)' }}
-                                    title={
-                                      isTruncatedContent
-                                        ? 'Estimated tokens (~chars/4) of preview only — content truncated'
-                                        : 'Estimated tokens (~chars/4)'
-                                    }
-                                  >
-                                    ~{formatTokens(estimateContentTokens(displayContent))}{isTruncatedContent ? '+' : ''} tok
-                                  </span>
-                                )}
-                                <span>
-                                  {s.inputTokens !== null ? `in ${formatTokens(s.inputTokens)} · cr ${formatTokens(s.cacheReadTokens)} · out ${formatTokens(s.outputTokens)} · ` : ''}
-                                  {formatShortDateTime(s.createdAt)}
-                                </span>
-                                {hasContent && (
-                                  <span
-                                    className="inline-flex items-center border-l pl-2"
-                                    style={{ borderColor: 'color-mix(in srgb, var(--agy-border) 60%, transparent)' }}
-                                  >
-                                    {contentControls}
-                                  </span>
-                                )}
-                              </span>
-                            </div>
-
-                            {s.thinking && (
-                              <div className="text-[12px] min-w-0 max-w-full">
-                                <button
-                                  type="button"
-                                  aria-expanded={isThinkingOpen}
-                                  onClick={() =>
-                                    setOpenThinkingSeqs((prev) => {
-                                      const next = new Set(prev);
-                                      if (next.has(s.seq)) next.delete(s.seq);
-                                      else next.add(s.seq);
-                                      return next;
-                                    })
-                                  }
-                                  className="inline-flex items-center gap-1 select-none cursor-pointer hover:opacity-90"
-                                  style={{ color: 'var(--agy-fg-muted)' }}
-                                >
-                                  <ChevronRight
-                                    className={`w-3.5 h-3.5 shrink-0 transition-transform ${isThinkingOpen ? 'rotate-90' : ''}`}
-                                    aria-hidden="true"
-                                  />
-                                  <span>Thinking trace</span>
-                                </button>
-                                {isThinkingOpen && (
-                                  shouldRenderThinkingMd ? (
-                                    <div className="mt-1.5 p-2.5 rounded-lg min-w-0 max-w-full max-h-80 overflow-y-auto overflow-x-auto" style={{ background: 'var(--agy-bg)' }}>
-                                      <MarkdownView content={s.thinking} compact />
-                                    </div>
-                                  ) : (
-                                    <pre className="mt-1.5 p-2.5 rounded-lg min-w-0 max-w-full overflow-x-auto whitespace-pre-wrap [overflow-wrap:anywhere] text-[11.5px]" style={{ background: 'var(--agy-bg)', color: 'var(--agy-fg-2)' }}>
-                                      {s.thinking}
-                                    </pre>
-                                  )
-                                )}
-                              </div>
-                            )}
-
-                            {s.toolCalls.length > 0 && (
-                              <div className="flex flex-wrap gap-1.5 min-w-0 max-w-full">
-                                {s.toolCalls.map((tc, i) => {
-                                  const resStep = s.pairedResultSteps?.[i];
-                                  return (
-                                    <div key={i} className="inline-flex items-start flex-wrap gap-1 min-w-0 max-w-full has-[details[open]]:w-full">
-                                      <details className="group text-[11.5px] min-w-0 max-w-full open:w-full">
-                                        <summary
-                                          title="Click to inspect tool arguments"
-                                          className="inline-flex items-center gap-1 list-none [&::-webkit-details-marker]:hidden cursor-pointer px-2 py-0.5 rounded border font-mono max-w-full transition-colors hover:opacity-90"
-                                          style={{ background: 'var(--agy-elevated)', borderColor: 'var(--agy-border)', color: 'var(--agy-fg-2)' }}
-                                        >
-                                          <span className="truncate">{tc.name}</span>
-                                          <ChevronDown className="w-3 h-3 shrink-0 transition-transform group-open:rotate-180" style={{ color: 'var(--agy-fg-muted)' }} aria-hidden="true" />
-                                        </summary>
-                                        <pre className="mt-1 p-2 rounded min-w-0 max-w-full overflow-x-auto whitespace-pre-wrap [overflow-wrap:anywhere] text-[11px]" style={{ background: 'var(--agy-bg)' }}>
-                                          {JSON.stringify(tc.args, null, 2)}
-                                        </pre>
-                                      </details>
-                                      {resStep && (
-                                        <button
-                                          type="button"
-                                          onClick={() => jumpToStep(resStep.stepIndex, false, resStep.seq)}
-                                          className="font-mono text-[10.5px] px-1.5 py-0.5 rounded border hover:underline cursor-pointer shrink-0"
-                                          style={{
-                                            background: resStep.isError ? 'var(--agy-error-soft)' : 'var(--agy-bg)',
-                                            borderColor: resStep.isError ? 'var(--agy-error)' : 'var(--agy-border)',
-                                            color: resStep.isError ? 'var(--agy-error)' : 'var(--agy-primary)',
-                                          }}
-                                          title={`Jump to ${resStep.toolName} result at step #${resStep.stepIndex}`}
-                                        >
-                                          → #{resStep.stepIndex}
-                                        </button>
-                                      )}
-                                    </div>
-                                  );
-                                })}
-                              </div>
-                            )}
-
-                            {links.length > 0 && (
-                              <div className="flex flex-wrap gap-1.5 min-w-0 max-w-full">{links}</div>
-                            )}
-
-                            {s.error && (
-                              <div className="p-2 rounded-lg text-[12px] font-mono min-w-0 max-w-full overflow-x-auto whitespace-pre-wrap [overflow-wrap:anywhere]" style={{ background: 'var(--agy-error-soft)', color: 'var(--agy-error)' }}>
-                                {s.error}
-                              </div>
-                            )}
-
-                            {hasContent && (
-                              shouldRenderMd ? (
-                                <div
-                                  className={`p-2.5 rounded-lg min-w-0 max-w-full overflow-x-auto ${heightCapClass}`}
-                                  style={{ background: 'var(--agy-bg)' }}
-                                >
-                                  <MarkdownView content={prepareMarkdownContent(displayContent, s.type)} compact />
-                                </div>
-                              ) : (
-                                <pre
-                                  className={`p-2.5 rounded-lg text-[12px] min-w-0 max-w-full overflow-x-auto whitespace-pre-wrap [overflow-wrap:anywhere] ${heightCapClass}`}
-                                  style={{ background: 'var(--agy-bg)', color: 'var(--agy-fg-2)' }}
-                                >
-                                  {displayContent}
-                                </pre>
-                              )
-                            )}
-
-                            {isTruncatedContent && (
-                              <button
-                                type="button"
-                                onClick={() => loadFullStep(s.stepIndex, s.seq)}
-                                className="text-[11px] cursor-pointer hover:underline"
-                                style={{ color: 'var(--agy-primary)' }}
-                              >
-                                Load full untruncated content
-                              </button>
-                            )}
-                          </div>
-                        </div>
+                          <TimelineStepCard
+                            key={s.seq}
+                            step={s}
+                            prevModel={prevStep?.model ?? null}
+                            stepOrder={stepOrder}
+                            detailId={detail.id}
+                            compactMode={compactMode}
+                            timelineMarkdown={timelineMarkdown}
+                            isHighlighted={isHighlighted}
+                            isFlashing={jumpFlash?.seq === s.seq}
+                            isExpandedCompact={expandedCompactSeqs.has(s.seq)}
+                            expandedFullContent={expandedStepFull[s.seq]}
+                            renderOverride={stepRenderMode[s.seq]}
+                            isThinkingOpen={openThinkingSeqs.has(s.seq)}
+                            isHeightExpanded={stepExpandedHeight.has(s.seq)}
+                            isCopied={copiedStepSeq === s.seq}
+                            resolvingLinkKey={resolvingLinkKey}
+                            deferRender={idx >= 8}
+                            formatPeerLabel={stableFormatPeerLabel}
+                            hasKnownPeer={stableHasKnownPeer}
+                            onStepBadgeClick={stableStepBadgeClick}
+                            onToggleCompactExpand={stableToggleCompactExpand}
+                            onToggleRenderMode={stableToggleRenderMode}
+                            onToggleHeight={stableToggleHeight}
+                            onToggleThinking={stableToggleThinking}
+                            onCopyContent={stableCopyContent}
+                            onJumpToStep={stableMinimapJump}
+                            onLoadFullStep={stableLoadFullStep}
+                            onStampHistory={stableStampHistory}
+                            onResolvePeerMessage={stableResolvePeerMessage}
+                          />
                         );
                       })}
                     </div>
@@ -3565,9 +3300,18 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
 
             {/* Tab: Task Logs */}
             {tab === 'tasks' && (
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-4 min-h-[200px]">
                 <div className="rounded-xl border divide-y" style={{ background: 'var(--agy-card)' }}>
-                  {!tasks && <div className="p-4 text-[12.5px]" style={{ color: 'var(--agy-fg-muted)' }}>Loading…</div>}
+                  {!tasks && (
+                    <div className="p-4 space-y-2 min-h-[120px]" aria-label="Loading task logs">
+                      {showTasksSkeleton && (
+                        <>
+                          <div className="h-10 rounded-lg animate-pulse" style={{ background: 'var(--agy-bg)' }} />
+                          <div className="h-10 rounded-lg animate-pulse" style={{ background: 'var(--agy-bg)' }} />
+                        </>
+                      )}
+                    </div>
+                  )}
                   {tasks?.length === 0 && <div className="p-4 text-[12.5px]" style={{ color: 'var(--agy-fg-faint)' }}>No background task logs.</div>}
                   {tasks?.map((t) => (
                     <button
@@ -3608,8 +3352,17 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
 
             {/* Tab: Messages */}
             {tab === 'messages' && (
-              <div className="space-y-2">
-                {!messages && <div className="p-4 text-[12.5px]" style={{ color: 'var(--agy-fg-muted)' }}>Loading…</div>}
+              <div className="space-y-2 min-h-[200px]">
+                {!messages && (
+                  <div className="space-y-2 min-h-[180px]" aria-label="Loading messages">
+                    {showMessagesSkeleton && (
+                      <>
+                        <div className="h-20 rounded-xl animate-pulse" style={{ background: 'var(--agy-card)' }} />
+                        <div className="h-20 rounded-xl animate-pulse" style={{ background: 'var(--agy-card)' }} />
+                      </>
+                    )}
+                  </div>
+                )}
                 {messages?.length === 0 && (
                   <div className="p-8 rounded-xl border text-center text-[13px]" style={{ background: 'var(--agy-card)', color: 'var(--agy-fg-faint)' }}>
                     No inter-agent messages recorded.
@@ -3691,8 +3444,17 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
 
             {/* Tab: Artifacts (Bug #11 fix: pass img.url directly without double BASE_PATH prefixing) */}
             {tab === 'artifacts' && (
-              <div className="space-y-4">
-                {!artifacts && <div className="p-4 text-[12.5px]" style={{ color: 'var(--agy-fg-muted)' }}>Loading…</div>}
+              <div className="space-y-4 min-h-[200px]">
+                {!artifacts && (
+                  <div className="space-y-2 min-h-[180px]" aria-label="Loading artifacts">
+                    {showArtifactsSkeleton && (
+                      <>
+                        <div className="h-12 rounded-xl animate-pulse" style={{ background: 'var(--agy-card)' }} />
+                        <div className="h-32 rounded-xl animate-pulse" style={{ background: 'var(--agy-card)' }} />
+                      </>
+                    )}
+                  </div>
+                )}
                 {artifacts?.length === 0 && (
                   <div className="p-8 rounded-xl border text-center text-[13px]" style={{ background: 'var(--agy-card)', color: 'var(--agy-fg-faint)' }}>
                     No Markdown or image artifacts in this conversation&apos;s brain directory.
@@ -3769,6 +3531,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
               </div>
             )}
           </div>
+          </>
         )}
       </div>
 
