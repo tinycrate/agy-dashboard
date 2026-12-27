@@ -135,9 +135,30 @@ function formatMetric(val: number, metric: MetricKey): string {
   return formatTokens(val);
 }
 
+const ANALYTICS_SUBTAB_KEY = 'agy-analytics-subtab';
+const VALID_ANALYTICS_SUBTABS = new Set<AnalyticsSubTab>(['usage', 'cache_ttl', 'quota_calc', 'models']);
+
+function readInitialSubTab(): AnalyticsSubTab {
+  try {
+    const saved = localStorage.getItem(ANALYTICS_SUBTAB_KEY) as AnalyticsSubTab | null;
+    if (saved && VALID_ANALYTICS_SUBTABS.has(saved)) return saved;
+  } catch {
+    // ignore
+  }
+  return 'usage';
+}
+
 export function AnalyticsPage({ streamVersion }: AnalyticsPageProps) {
   const { version: catalogVersion } = useModelCatalog();
-  const [subTab, setSubTab] = useState<AnalyticsSubTab>('usage');
+  const [subTab, setSubTab] = useState<AnalyticsSubTab>(readInitialSubTab);
+  const changeSubTab = (next: AnalyticsSubTab) => {
+    setSubTab(next);
+    try {
+      localStorage.setItem(ANALYTICS_SUBTAB_KEY, next);
+    } catch {
+      // ignore
+    }
+  };
   const [windowKey, setWindowKey] = useState<AnalyticsWindow>(readInitialWindow);
   const [metric, setMetric] = useState<MetricKey>(readInitialMetric);
   const [hoveredModelKey, setHoveredModelKey] = useState<string | null>(null);
@@ -391,7 +412,7 @@ export function AnalyticsPage({ streamVersion }: AnalyticsPageProps) {
               type="button"
               role="tab"
               aria-selected={active}
-              onClick={() => setSubTab(key)}
+              onClick={() => changeSubTab(key)}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-t-lg text-[12.5px] font-medium whitespace-nowrap cursor-pointer"
               style={{
                 color: active ? 'var(--agy-primary)' : 'var(--agy-fg-muted)',

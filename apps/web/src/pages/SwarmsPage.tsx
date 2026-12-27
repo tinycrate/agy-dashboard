@@ -37,7 +37,46 @@ type SwarmStatusFilter = 'all' | 'active' | 'attention';
 type BoardOrder = 'desc' | 'asc';
 
 const BOARD_ORDER_KEY = 'agy-swarm-board-order';
+const SWARMS_LAST_ID_KEY = 'agy-swarms-last-id';
+const SWARMS_LAST_TAB_KEY = 'agy-swarms-last-tab';
 const BOARD_PAGE_LIMIT = 200;
+
+function readSavedSwarmTab(): SwarmTab {
+  try {
+    const raw = localStorage.getItem(SWARMS_LAST_TAB_KEY);
+    if (raw === 'overview' || raw === 'roster' || raw === 'board' || raw === 'graph' || raw === 'screenshots') {
+      return raw;
+    }
+  } catch {
+    // ignore
+  }
+  return 'overview';
+}
+
+function saveSwarmTab(next: SwarmTab): void {
+  try {
+    localStorage.setItem(SWARMS_LAST_TAB_KEY, next);
+  } catch {
+    // ignore
+  }
+}
+
+function readSavedSwarmId(): string | null {
+  try {
+    const raw = localStorage.getItem(SWARMS_LAST_ID_KEY);
+    return raw && raw.trim() ? raw.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveSwarmId(id: string): void {
+  try {
+    localStorage.setItem(SWARMS_LAST_ID_KEY, id);
+  } catch {
+    // ignore
+  }
+}
 
 function readInitialBoardOrder(): BoardOrder {
   try {
@@ -113,7 +152,12 @@ export function SwarmsPage({ streamVersion }: SwarmsPageProps) {
   }, [sortedSwarms, swarmSearch, swarmStatusFilter]);
 
   const showListOnMobile = !routeId;
-  const activeId = routeId || (isDesktop ? sortedSwarms[0]?.id : undefined);
+  const savedSwarmId = readSavedSwarmId();
+  const fallbackSwarmId =
+    savedSwarmId && sortedSwarms.some((s) => s.id === savedSwarmId)
+      ? savedSwarmId
+      : sortedSwarms[0]?.id;
+  const activeId = routeId || (isDesktop ? fallbackSwarmId : undefined);
   const detailEndpoint = activeId ? `/api/swarms/${activeId}` : null;
   const [detail, setDetail] = useState<SwarmDetail | null>(() =>
     detailEndpoint ? getCached<SwarmDetail>(detailEndpoint) : null,
@@ -137,8 +181,16 @@ export function SwarmsPage({ streamVersion }: SwarmsPageProps) {
     const t = searchParams.get('tab');
     if (t === 'overview' || t === 'roster' || t === 'board' || t === 'graph' || t === 'screenshots') return t;
     if (searchParams.get('msg')) return 'board';
-    return 'overview';
+    return readSavedSwarmTab();
   });
+
+  useEffect(() => {
+    if (routeId) saveSwarmId(routeId);
+  }, [routeId]);
+
+  useEffect(() => {
+    saveSwarmTab(tab);
+  }, [tab]);
   const [channel, setChannel] = useState('all');
   const [agentFilter, setAgentFilter] = useState('');
   const [boardQuery, setBoardQuery] = useState('');

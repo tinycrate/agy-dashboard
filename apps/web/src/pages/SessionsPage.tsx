@@ -33,7 +33,7 @@ import {
   Terminal,
 } from 'lucide-react';
 import { Fragment, type MouseEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { CacheHitPopover, type CacheHitSection } from '../components/CacheHitPopover';
 import { CacheTtlTab } from '../components/CacheTtlTab';
 import { ContextBrowserTab } from '../components/ContextBrowserTab';
@@ -75,6 +75,18 @@ const TIMELINE_ORDER_KEY = 'agy-timeline-order';
 const TIMELINE_COMPACT_KEY = 'agy-timeline-compact';
 const TIMELINE_MARKDOWN_KEY = 'agy-timeline-markdown';
 const TIMELINE_SHOW_UNDONE_KEY = 'agy-timeline-show-undone';
+const SESSIONS_LAST_ID_KEY = 'agy-sessions-last-id';
+const SESSIONS_LAST_TAB_KEY = 'agy-sessions-last-tab';
+const VALID_INSPECTOR_TABS: ReadonlySet<InspectorTab> = new Set<InspectorTab>([
+  'overview',
+  'timeline',
+  'context',
+  'cache_ttl',
+  'tasks',
+  'messages',
+  'files',
+  'artifacts',
+]);
 const STEP_CHUNK_SIZE = 60;
 const STEP_MAX_WINDOW = 240;
 
@@ -183,6 +195,41 @@ function readSavedShowUndone(): boolean {
   }
 }
 
+function readSavedSessionTab(): InspectorTab {
+  try {
+    const raw = localStorage.getItem(SESSIONS_LAST_TAB_KEY) as InspectorTab | null;
+    if (raw && VALID_INSPECTOR_TABS.has(raw)) return raw;
+  } catch {
+    // ignore
+  }
+  return 'overview';
+}
+
+function saveSessionTab(next: InspectorTab): void {
+  try {
+    localStorage.setItem(SESSIONS_LAST_TAB_KEY, next);
+  } catch {
+    // ignore
+  }
+}
+
+function readSavedSessionId(): string | null {
+  try {
+    const raw = localStorage.getItem(SESSIONS_LAST_ID_KEY);
+    return raw && raw.trim() ? raw.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveSessionId(id: string): void {
+  try {
+    localStorage.setItem(SESSIONS_LAST_ID_KEY, id);
+  } catch {
+    // ignore
+  }
+}
+
 const UUID_LIKE_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /**
@@ -232,6 +279,7 @@ function sortByLastActiveDesc(a: ConversationSummary, b: ConversationSummary): n
 
 export function SessionsPage({ streamVersion }: SessionsPageProps) {
   const { id: selectedId } = useParams();
+  const location = useLocation();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
 
@@ -253,9 +301,9 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
 
   const initialTabParam = searchParams.get('tab') as InspectorTab | null;
   const [tab, setTab] = useState<InspectorTab>(() =>
-    initialTabParam && ['overview', 'timeline', 'context', 'cache_ttl', 'tasks', 'messages', 'files', 'artifacts'].includes(initialTabParam)
+    initialTabParam && VALID_INSPECTOR_TABS.has(initialTabParam)
       ? initialTabParam
-      : 'overview',
+      : readSavedSessionTab(),
   );
 
   // Lazy inspector states (Sliding-window Timeline, errorsOnly, undone, search, order, compact, minimap)
@@ -784,10 +832,14 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
       setUndoneOnly(paramUndoneOnly);
     }
     const paramTab = searchParams.get('tab') as InspectorTab | null;
-    if (paramTab && ['overview', 'timeline', 'context', 'cache_ttl', 'tasks', 'messages', 'files', 'artifacts'].includes(paramTab)) {
+    if (paramTab && VALID_INSPECTOR_TABS.has(paramTab)) {
       setTab(paramTab);
+      saveSessionTab(paramTab);
+    } else if (convChanged) {
+      setTab(readSavedSessionTab());
     } else {
       setTab('overview');
+      saveSessionTab('overview');
     }
     const rawMsgStep = searchParams.get('msgStep') ?? (paramTab === 'messages' ? searchParams.get('step') : null);
     const msgStepNum = rawMsgStep !== null && /^\d+$/.test(rawMsgStep) ? Number.parseInt(rawMsgStep, 10) : null;
@@ -1412,6 +1464,29 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
     return m;
   }, [list]);
 
+  // Remember the active session ID across page switches, and restore it synchronously when returning to /sessions
+  useEffect(() => {
+    if (selectedId) saveSessionId(selectedId);
+  }, [selectedId]);
+
+  const showListExplicit = Boolean((location.state as { showList?: boolean } | null)?.showList);
+  useLayoutEffect(() => {
+    if (selectedId || showListExplicit || !listLoaded) return;
+    const savedId = readSavedSessionId();
+    if (!savedId || !byId.has(savedId)) return;
+    const savedTab = readSavedSessionTab();
+    const suffix = savedTab !== 'overview' ? `?tab=${encodeURIComponent(savedTab)}` : '';
+    navigate(`/sessions/${encodeURIComponent(savedId)}${suffix}`, { replace: true });
+  }, [selectedId, showListExplicit, listLoaded, byId, navigate]);
+
+  const sessionRowHref = useCallback(
+    (id: string) =>
+      tab !== 'overview'
+        ? `/sessions/${encodeURIComponent(id)}?tab=${encodeURIComponent(tab)}`
+        : `/sessions/${encodeURIComponent(id)}`,
+    [tab],
+  );
+
   const projects = useMemo(() => {
     const set = new Set<string>();
     for (const c of list) if (c.projectName) set.add(c.projectName);
@@ -1791,6 +1866,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
     }
 
     setTab(nextTab);
+    saveSessionTab(nextTab);
     const next = new URLSearchParams(searchParams);
     if (nextTab === 'overview') {
       next.delete('tab');
@@ -2060,7 +2136,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                 <div
                   className="flex items-start gap-1.5 px-2.5 py-2.5 transition-colors cursor-pointer"
                   style={{ background: isSel ? 'var(--agy-primary-soft)' : 'transparent' }}
-                  onClick={() => navigate(`/sessions/${c.id}`)}
+                  onClick={() => navigate(sessionRowHref(c.id))}
                   onMouseEnter={() => scheduleSessionPrefetch(c.id)}
                   onMouseLeave={cancelSessionPrefetch}
                   onFocus={() => scheduleSessionPrefetch(c.id)}
@@ -2088,7 +2164,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                       <div className="flex items-center gap-1.5 min-w-0">
                         <StatusDot status={c.stalled ? 'stuck' : c.status === 'RUNNING' ? 'running' : c.killed ? 'killed' : 'idle'} />
                         <Link
-                          to={`/sessions/${c.id}`}
+                          to={sessionRowHref(c.id)}
                           onClick={(e) => e.stopPropagation()}
                           className="text-[13px] font-medium truncate hover:underline"
                           style={c.killed ? { color: 'var(--agy-fg-muted)' } : { color: 'var(--agy-fg)' }}
@@ -2215,13 +2291,13 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                           key={k.id}
                           role="button"
                           tabIndex={0}
-                          onClick={() => navigate(`/sessions/${k.id}`)}
+                          onClick={() => navigate(sessionRowHref(k.id))}
                           onMouseEnter={() => scheduleSessionPrefetch(k.id)}
                           onMouseLeave={cancelSessionPrefetch}
                           onFocus={() => scheduleSessionPrefetch(k.id)}
                           onBlur={cancelSessionPrefetch}
                           onKeyDown={(e) => {
-                            if (e.key === 'Enter' || e.key === ' ') navigate(`/sessions/${k.id}`);
+                            if (e.key === 'Enter' || e.key === ' ') navigate(sessionRowHref(k.id));
                           }}
                           className="w-full text-left px-2 py-1.5 rounded-md transition-colors cursor-pointer"
                           style={{ background: kSel ? 'var(--agy-primary-soft)' : 'var(--agy-bg)' }}
@@ -2230,7 +2306,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                             <span className="flex items-center gap-1.5 min-w-0 text-[12px]">
                               <StatusDot status={k.status === 'RUNNING' ? 'running' : k.killed ? 'killed' : 'idle'} />
                               <Link
-                                to={`/sessions/${k.id}`}
+                                to={sessionRowHref(k.id)}
                                 onClick={(e) => e.stopPropagation()}
                                 className="truncate font-medium hover:underline"
                                 style={k.killed ? { color: 'var(--agy-fg-muted)' } : { color: 'var(--agy-fg)' }}
@@ -2336,6 +2412,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
             <div className="md:hidden">
               <Link
                 to="/sessions"
+                state={{ showList: true }}
                 className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-[12.5px] font-medium"
                 style={{ background: 'var(--agy-card)', borderColor: 'var(--agy-border)', color: 'var(--agy-fg-2)' }}
               >
