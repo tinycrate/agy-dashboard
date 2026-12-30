@@ -3185,43 +3185,208 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                   );
                 })()}
 
-                {/* FR #2 & #11: Per-model / Planner vs Worker breakdown */}
-                {detail.cacheHitByModel.length > 0 && (
-                  <section className="p-4 rounded-xl border space-y-2.5" style={{ background: 'var(--agy-card)' }}>
-                    <h3 className="text-[13.5px] font-semibold">Models Used &amp; Cache Breakdown</h3>
-                    <div className="table-wrapper responsive-table">
-                      <table>
-                        <thead>
-                          <tr className="text-left text-[11.5px]" style={{ color: 'var(--agy-fg-muted)' }}>
-                            <th className="py-2 px-2">Model</th>
-                            <th className="py-2 px-2 text-right">Turns</th>
-                            <th className="py-2 px-2 text-right">Non-Cached+Out</th>
-                            <th className="py-2 px-2 text-right">Est. USD</th>
-                            <th className="py-2 px-2 text-right">Cache Hit %</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y" style={{ borderColor: 'var(--agy-border)' }}>
-                          {detail.cacheHitByModel.map((m) => (
-                            <tr key={m.model} className="text-[12.5px]">
-                              <td className="py-2 px-2"><ModelBadge model={m.model} short={false} /></td>
-                              <td className="py-2 px-2 text-right tabular-nums" data-label="Turns">{m.turns.toLocaleString()}</td>
-                              <td className="py-2 px-2 text-right tabular-nums" data-label="Non-Cached+Out">{formatTokens(m.nonCachedAndOutput)}</td>
-                              <td className="py-2 px-2 text-right tabular-nums" data-label="Est. USD">{formatUsd(m.estimatedUsd)}</td>
-                              <td className="py-2 px-2 text-right tabular-nums" data-label="Cache Hit %">
-                                <span
-                                  className="px-1.5 py-0.5 rounded font-semibold text-[11.5px]"
-                                  style={{ background: hitRateSoftBg(m.cacheHitPct), color: hitRateColor(m.cacheHitPct) }}
-                                >
-                                  {m.cacheHitPct.toFixed(1)}%
-                                </span>
-                              </td>
+                {/* FR #2 & #11: Per-model / Planner vs Worker breakdown (with Tree Rollup for parent sessions) */}
+                {(detail.cacheHitByModel.length > 0 || (detail.treeCacheHit?.descendantsByModel.length ?? 0) > 0) && (() => {
+                  const tree = detail.treeCacheHit;
+                  const hasTreeRollup = Boolean(tree && tree.descendantsByModel.length > 0);
+                  const sumModels = (rows: typeof detail.cacheHitByModel) => {
+                    let turns = 0;
+                    let nonCachedAndOutput = 0;
+                    let estimatedUsd = 0;
+                    let inputTokens = 0;
+                    let cacheReadTokens = 0;
+                    for (const m of rows) {
+                      turns += m.turns;
+                      nonCachedAndOutput += m.nonCachedAndOutput;
+                      estimatedUsd += m.estimatedUsd;
+                      inputTokens += m.inputTokens;
+                      cacheReadTokens += m.cacheReadTokens;
+                    }
+                    const prompt = inputTokens + cacheReadTokens;
+                    const cacheHitPct = prompt > 0 ? (cacheReadTokens / prompt) * 100 : 0;
+                    return { turns, nonCachedAndOutput, estimatedUsd, inputTokens, cacheReadTokens, cacheHitPct };
+                  };
+                  const parentTotals = sumModels(detail.cacheHitByModel);
+                  const subTotals = hasTreeRollup && tree ? sumModels(tree.descendantsByModel) : null;
+                  const renderModelRow = (m: (typeof detail.cacheHitByModel)[number], rowKey: string, indented: boolean) => (
+                    <tr key={rowKey} className="text-[12.5px]">
+                      <td className={indented ? 'py-2 px-2 sm:pl-4' : 'py-2 px-2'}><ModelBadge model={m.model} short={false} /></td>
+                      <td className="py-2 px-2 text-right tabular-nums" data-label="Turns">{m.turns.toLocaleString()}</td>
+                      <td className="py-2 px-2 text-right tabular-nums" data-label="Non-Cached+Out">{formatTokens(m.nonCachedAndOutput)}</td>
+                      <td className="py-2 px-2 text-right tabular-nums" data-label="Est. USD">{formatUsd(m.estimatedUsd)}</td>
+                      <td className="py-2 px-2 text-right tabular-nums" data-label="Cache Hit %">
+                        <span
+                          className="px-1.5 py-0.5 rounded font-semibold text-[11.5px]"
+                          style={{ background: hitRateSoftBg(m.cacheHitPct), color: hitRateColor(m.cacheHitPct) }}
+                        >
+                          {m.cacheHitPct.toFixed(1)}%
+                        </span>
+                      </td>
+                    </tr>
+                  );
+                  const renderSectionRow = (
+                    label: string,
+                    turns: number,
+                    nonCachedAndOutput: number,
+                    estimatedUsd: number,
+                    cacheHitPct: number,
+                  ) => (
+                    <tr style={{ background: 'color-mix(in srgb, var(--agy-elevated) 55%, transparent)' }}>
+                      <td
+                        className="py-1.5 px-2 text-[11px] font-semibold uppercase tracking-wide"
+                        style={{ color: 'var(--agy-fg-muted)' }}
+                      >
+                        {label}
+                      </td>
+                      <td
+                        className="py-1.5 px-2 text-right tabular-nums text-[11.5px] font-medium"
+                        style={{ color: 'var(--agy-fg-muted)' }}
+                        data-label="Turns"
+                      >
+                        {turns.toLocaleString()}
+                      </td>
+                      <td
+                        className="py-1.5 px-2 text-right tabular-nums text-[11.5px] font-medium"
+                        style={{ color: 'var(--agy-fg-muted)' }}
+                        data-label="Non-Cached+Out"
+                      >
+                        {formatTokens(nonCachedAndOutput)}
+                      </td>
+                      <td
+                        className="py-1.5 px-2 text-right tabular-nums text-[11.5px] font-medium"
+                        style={{ color: 'var(--agy-fg-muted)' }}
+                        data-label="Est. USD"
+                      >
+                        {formatUsd(estimatedUsd)}
+                      </td>
+                      <td
+                        className="py-1.5 px-2 text-right tabular-nums text-[11.5px] font-medium"
+                        style={{ color: 'var(--agy-fg-muted)' }}
+                        data-label="Cache Hit %"
+                      >
+                        {cacheHitPct.toFixed(1)}%
+                      </td>
+                    </tr>
+                  );
+                  const renderTotalRow = (
+                    label: string,
+                    turns: number,
+                    nonCachedAndOutput: number,
+                    estimatedUsd: number,
+                    cacheHitPct: number,
+                  ) => (
+                    <tfoot style={{ background: 'color-mix(in srgb, var(--agy-elevated) 75%, transparent)' }}>
+                      <tr className="text-[12.5px] font-semibold">
+                        <td className="py-2 px-2 border-t" style={{ borderColor: 'var(--agy-border-strong)' }}>
+                          {label}
+                        </td>
+                        <td
+                          className="py-2 px-2 text-right tabular-nums border-t"
+                          style={{ borderColor: 'var(--agy-border-strong)' }}
+                          data-label="Turns"
+                        >
+                          {turns.toLocaleString()}
+                        </td>
+                        <td
+                          className="py-2 px-2 text-right tabular-nums border-t"
+                          style={{ borderColor: 'var(--agy-border-strong)' }}
+                          data-label="Non-Cached+Out"
+                        >
+                          {formatTokens(nonCachedAndOutput)}
+                        </td>
+                        <td
+                          className="py-2 px-2 text-right tabular-nums border-t"
+                          style={{ borderColor: 'var(--agy-border-strong)' }}
+                          data-label="Est. USD"
+                        >
+                          {formatUsd(estimatedUsd)}
+                        </td>
+                        <td
+                          className="py-2 px-2 text-right tabular-nums border-t"
+                          style={{ borderColor: 'var(--agy-border-strong)' }}
+                          data-label="Cache Hit %"
+                        >
+                          <span
+                            className="px-1.5 py-0.5 rounded font-semibold text-[11.5px]"
+                            style={{ background: hitRateSoftBg(cacheHitPct), color: hitRateColor(cacheHitPct) }}
+                          >
+                            {cacheHitPct.toFixed(1)}%
+                          </span>
+                        </td>
+                      </tr>
+                    </tfoot>
+                  );
+                  return (
+                    <section className="p-4 rounded-xl border space-y-2.5" style={{ background: 'var(--agy-card)' }}>
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <h3 className="text-[13.5px] font-semibold">Models Used &amp; Cache Breakdown</h3>
+                        {hasTreeRollup && tree && (
+                          <span className="text-[11.5px] tabular-nums" style={{ color: 'var(--agy-fg-muted)' }}>
+                            Tree · {tree.sessionCount} sessions
+                          </span>
+                        )}
+                      </div>
+                      <div className="table-wrapper responsive-table">
+                        <table>
+                          <thead>
+                            <tr className="text-left text-[11.5px]" style={{ color: 'var(--agy-fg-muted)' }}>
+                              <th className="py-2 px-2">Model</th>
+                              <th className="py-2 px-2 text-right">Turns</th>
+                              <th className="py-2 px-2 text-right">Non-Cached+Out</th>
+                              <th className="py-2 px-2 text-right">Est. USD</th>
+                              <th className="py-2 px-2 text-right">Cache Hit %</th>
                             </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                  </section>
-                )}
+                          </thead>
+                          <tbody className="divide-y" style={{ borderColor: 'var(--agy-border)' }}>
+                            {hasTreeRollup && tree && subTotals ? (
+                              <>
+                                {detail.cacheHitByModel.length > 0 && (
+                                  <>
+                                    {renderSectionRow(
+                                      'Parent (this session)',
+                                      parentTotals.turns,
+                                      parentTotals.nonCachedAndOutput,
+                                      parentTotals.estimatedUsd,
+                                      parentTotals.cacheHitPct,
+                                    )}
+                                    {detail.cacheHitByModel.map((m) => renderModelRow(m, `parent:${m.model}`, true))}
+                                  </>
+                                )}
+                                {renderSectionRow(
+                                  `Subagents (${tree.descendantSessionCount} ${tree.descendantSessionCount === 1 ? 'session' : 'sessions'})`,
+                                  subTotals.turns,
+                                  subTotals.nonCachedAndOutput,
+                                  subTotals.estimatedUsd,
+                                  tree.descendantsCacheHitPct,
+                                )}
+                                {tree.descendantsByModel.map((m) => renderModelRow(m, `sub:${m.model}`, true))}
+                              </>
+                            ) : (
+                              detail.cacheHitByModel.map((m) => renderModelRow(m, m.model, false))
+                            )}
+                          </tbody>
+                          {hasTreeRollup && tree && subTotals
+                            ? renderTotalRow(
+                                `Total (${tree.sessionCount} sessions)`,
+                                tree.turns,
+                                parentTotals.nonCachedAndOutput + subTotals.nonCachedAndOutput,
+                                parentTotals.estimatedUsd + subTotals.estimatedUsd,
+                                tree.cacheHitPct,
+                              )
+                            : detail.cacheHitByModel.length > 1
+                              ? renderTotalRow(
+                                  'Total',
+                                  parentTotals.turns,
+                                  parentTotals.nonCachedAndOutput,
+                                  parentTotals.estimatedUsd,
+                                  parentTotals.cacheHitPct,
+                                )
+                              : null}
+                        </table>
+                      </div>
+                    </section>
+                  );
+                })()}
 
                 {/* A1: Slim Per-Session Cache Retention Glance Strip */}
                 {hasTtlEvents && (
