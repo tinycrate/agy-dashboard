@@ -107,4 +107,35 @@ describe('subagentReader mtime+size caching', () => {
     expect(readAllSubagentMetas(appData).size).toBe(0);
     expect(readAllProjects(configDir).size).toBe(0);
   });
+
+  it('extracts folderUris from gitFolder, folder, and top-level folderUri shapes with deduplication', () => {
+    const configDir = makeTmp();
+    const projDir = join(configDir, 'projects');
+    mkdirSync(projDir, { recursive: true });
+
+    writeFileSync(
+      join(projDir, 'mixed.json'),
+      JSON.stringify({
+        id: 'proj-mixed',
+        name: 'Mixed',
+        projectResources: {
+          resources: [
+            { gitFolder: { folderUri: 'file:///git-repo' } },
+            { folder: { folderUri: 'file:///nested-folder' } },
+            { folderUri: 'file:///top-level-folder' },
+            { folderUri: 'file:///git-repo' },
+            { gitFolder: { folderUri: 'file:///nested-folder' } },
+            { folderUri: '' },
+          ],
+        },
+      }),
+    );
+
+    const projects = readAllProjects(configDir);
+    expect(projects.get('proj-mixed')?.folderUris).toEqual([
+      'file:///git-repo',
+      'file:///nested-folder',
+      'file:///top-level-folder',
+    ]);
+  });
 });

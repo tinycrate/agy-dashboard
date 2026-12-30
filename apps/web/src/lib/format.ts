@@ -14,6 +14,14 @@ const shortDateTimeFmt = new Intl.DateTimeFormat(UI_LOCALE, {
   minute: '2-digit',
   hour12: false,
 });
+const shortDateTimeWithSecondsFmt = new Intl.DateTimeFormat(UI_LOCALE, {
+  month: 'short',
+  day: 'numeric',
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+  hourCycle: 'h23',
+});
 
 export function parseTimestampMs(raw: string | null | undefined): number {
   const iso = normalizeUtcIso(raw);
@@ -89,6 +97,12 @@ export function formatShortDateTime(iso: string | null | undefined): string {
   const ms = parseTimestampMs(iso);
   if (!Number.isFinite(ms) || ms <= 0) return '—';
   return shortDateTimeFmt.format(new Date(ms));
+}
+
+export function formatShortDateTimeWithSeconds(iso: string | null | undefined): string {
+  const ms = parseTimestampMs(iso);
+  if (!Number.isFinite(ms) || ms <= 0) return '—';
+  return shortDateTimeWithSecondsFmt.format(new Date(ms));
 }
 
 export function formatLocalBucketLabel(

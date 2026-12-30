@@ -13,7 +13,7 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { formatDurationMs, formatTokens } from '../lib/format';
+import { formatDurationMs, formatShortDateTimeWithSeconds, formatTokens } from '../lib/format';
 import { useModelCatalog } from '../lib/modelCatalog';
 import { BAR_CHART_CURSOR, CHART_TOOLTIP_CONTENT_STYLE } from './ChartTooltip';
 
@@ -503,9 +503,10 @@ export function ContextTrajectoryChart({
                 if (isDraggingSelection || !active || !payload?.length) return null;
                 const d = payload[0]?.payload as EnrichedPoint | undefined;
                 if (!d) return null;
+                const tsLabel = formatShortDateTimeWithSeconds(d.timestamp);
                 return (
                   <div style={{ ...CHART_TOOLTIP_CONTENT_STYLE, padding: '8px 10px', maxWidth: 280 }}>
-                    <div className="flex items-center justify-between gap-3 mb-1">
+                    <div className={`flex items-center justify-between gap-3 ${tsLabel !== '—' ? 'mb-0.5' : 'mb-1'}`}>
                       <span className="font-semibold" style={{ color: 'var(--agy-fg)' }}>
                         Step #{d.stepIndex} {d.isCheckpoint ? '· COMPACT' : ''}
                       </span>
@@ -514,6 +515,11 @@ export function ContextTrajectoryChart({
                         {d.modelLabel}
                       </span>
                     </div>
+                    {tsLabel !== '—' && (
+                      <div className="text-[11px] tabular-nums mb-1" style={{ color: 'var(--agy-fg-faint)' }}>
+                        {tsLabel}
+                      </div>
+                    )}
                     <div className="space-y-0.5 tabular-nums text-[11.5px]">
                       <div style={{ color: 'var(--agy-fg-2)' }}>
                         Cached: <strong style={{ color: 'var(--agy-fg)' }}>{formatTokens(d.cacheReadTokens)}</strong> · Fresh:{' '}

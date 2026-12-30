@@ -294,7 +294,7 @@ export function SystemPage({ streamVersion }: SystemPageProps) {
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
         <section className="p-4 rounded-xl border space-y-2.5" style={{ background: 'var(--agy-card)' }}>
           <h2 className="text-[14px] font-semibold flex items-center gap-1.5"><FolderOpen className="w-4 h-4" /> Projects ({data.projects.length})</h2>
-          <div className="space-y-2">
+          <div className="space-y-2 max-h-80 overflow-y-auto overscroll-contain pr-1">
             {data.projects.map((p) => (
               <div key={p.id} className="p-2.5 rounded-lg" style={{ background: 'var(--agy-bg)' }}>
                 <div className="flex items-center justify-between text-[12.5px] font-medium">
@@ -302,7 +302,7 @@ export function SystemPage({ streamVersion }: SystemPageProps) {
                   <span className="text-[11px] tabular-nums" style={{ color: 'var(--agy-fg-faint)' }}>{p.conversationCount} chats</span>
                 </div>
                 {p.folderUris.map((u) => (
-                  <div key={u} className="text-[11px] font-mono truncate" style={{ color: 'var(--agy-fg-muted)' }}>{u}</div>
+                  <div key={u} className="text-[11px] font-mono truncate" style={{ color: 'var(--agy-fg-muted)' }} title={u}>{u}</div>
                 ))}
               </div>
             ))}
@@ -345,7 +345,7 @@ export function SystemPage({ streamVersion }: SystemPageProps) {
         {/* Bug #14: Active MCP Servers in main list; removed cache_only leftovers tucked behind collapsed disclosure */}
         <section className="p-4 rounded-xl border space-y-2.5" style={{ background: 'var(--agy-card)' }}>
           <h2 className="text-[14px] font-semibold flex items-center gap-1.5"><Plug className="w-4 h-4" /> MCP Servers ({activeMcp.length})</h2>
-          <div className="space-y-2">
+          <div className="space-y-2 max-h-80 overflow-y-auto overscroll-contain pr-1">
             {activeMcp.length === 0 && (
               <div className="text-[12.5px]" style={{ color: 'var(--agy-fg-faint)' }}>No active MCP servers configured.</div>
             )}

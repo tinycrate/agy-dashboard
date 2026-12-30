@@ -215,7 +215,11 @@ export function readAllProjects(configDir: string): Map<string, { id: string; na
           id?: string;
           name?: string;
           projectResources?: {
-            resources?: Array<{ gitFolder?: { folderUri?: string }; folder?: { folderUri?: string } }>;
+            resources?: Array<{
+              gitFolder?: { folderUri?: string };
+              folder?: { folderUri?: string };
+              folderUri?: string;
+            }>;
           };
         };
         if (!raw.id) {
@@ -224,8 +228,8 @@ export function readAllProjects(configDir: string): Map<string, { id: string; na
         }
         const uris: string[] = [];
         for (const r of raw.projectResources?.resources ?? []) {
-          const u = r.gitFolder?.folderUri || r.folder?.folderUri;
-          if (u) uris.push(u);
+          const u = r.gitFolder?.folderUri || r.folder?.folderUri || r.folderUri;
+          if (u && !uris.includes(u)) uris.push(u);
         }
         const value = {
           id: raw.id,
