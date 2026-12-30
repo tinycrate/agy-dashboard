@@ -465,7 +465,7 @@ export function SwarmsPage({ streamVersion }: SwarmsPageProps) {
     }
   };
 
-  // Bug #9 fix: Dynamic viewBox/radius, trimmed edge endpoints (visible arrowheads on circle perimeter), outward radial labels
+  // Dynamic viewBox/radius, trimmed edge endpoints (visible arrowheads on circle perimeter), outward radial labels
   const graphLayout = useMemo(() => {
     if (!detail) return { width: 640, height: 480, nodeR: 16, nodes: [], edges: [] };
     const count = detail.members.length;
@@ -735,7 +735,7 @@ export function SwarmsPage({ streamVersion }: SwarmsPageProps) {
                   {detail.lastMessageAt ? ` · updated ${formatRelativeTime(detail.lastMessageAt)}` : ''}
                 </p>
               </div>
-          {/* System Attention Strip (Bug #11: non-interactive span if conversationId empty) */}
+          {/* System Attention Strip (non-interactive span if conversationId empty) */}
           {detail.systemAttention.length > 0 && (
             <div className="space-y-1.5">
               {detail.systemAttention.map((al) => {
@@ -1149,7 +1149,7 @@ export function SwarmsPage({ streamVersion }: SwarmsPageProps) {
             </div>
           )}
 
-          {/* Mention Graph (Bug #9 fix) */}
+          {/* Mention Graph */}
           {tab === 'graph' && (
             <div className="p-4 rounded-xl border space-y-2" style={{ background: 'var(--agy-card)' }}>
               <div className="flex items-center justify-between text-[11.5px]" style={{ color: 'var(--agy-fg-faint)' }}>

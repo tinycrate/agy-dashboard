@@ -89,7 +89,7 @@ export function ContextGauge({
 
   const isHot = metrics.currentContextTokens >= metrics.softCompactionLimit * 0.88 || totalPct >= 75;
   const isCritical = metrics.currentContextTokens >= metrics.softCompactionLimit * 1.02 || totalPct >= 92;
-  // Bug #8: High-contrast separation between cached (muted emerald/slate tint) and fresh (vivid primary/warning/error)
+  // High-contrast separation between cached (muted emerald/slate tint) and fresh (vivid primary/warning/error)
   const freshColor = isCritical ? 'var(--agy-error)' : 'var(--agy-warning)';
   const cachedColor = isCritical
     ? 'rgba(248, 113, 113, 0.42)'

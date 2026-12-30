@@ -89,7 +89,7 @@ describe('SwarmReader', () => {
     expect(detail.screenshots[0]!.caption).toBe('Hero verified');
     expect(detail.screenshots[0]!.url).toBe(`/api/media?path=${encodeURIComponent(`${workerId}/shot.png`)}`);
     expect(detail.screenshots[0]!.url).not.toContain(appData);
-    // Bug #10: space-separated UTC timestamps normalized to ISO UTC
+    // Space-separated UTC timestamps normalized to ISO UTC
     expect(detail.lastMessageAt).toBe('2026-12-24T08:05:00.000Z');
     expect(detail.screenshots[0]!.time).toBe('2026-12-24T08:05:00.000Z');
   });
@@ -267,7 +267,7 @@ describe('SwarmReader', () => {
       JSON.stringify({
         seq: 1,
         agent: 'worker',
-        text: `Screenshot: /home/agy/.gemini/antigravity-cli/brain/${workerId}/docker-shot.png | Remapped\nScreenshot: /home/agy/.gemini/antigravity-cli/brain/${workerId}/note.md | Blocked`,
+        text: `Screenshot: /home/dev/.gemini/antigravity-cli/brain/${workerId}/docker-shot.png | Remapped\nScreenshot: /home/dev/.gemini/antigravity-cli/brain/${workerId}/note.md | Blocked`,
         time: '2026-12-24T08:05:00Z',
       }) + '\n',
     );
@@ -278,6 +278,6 @@ describe('SwarmReader', () => {
     expect(detail.screenshots).toHaveLength(1);
     expect(detail.screenshots[0]!.url).toBe(`/agy-dash/api/media?path=${encodeURIComponent(`${workerId}/docker-shot.png`)}`);
     expect(detail.screenshots[0]!.url).not.toContain('data-gemini');
-    expect(detail.screenshots[0]!.url).not.toContain('/home/agy');
+    expect(detail.screenshots[0]!.url).not.toContain('/home/dev');
   });
 });

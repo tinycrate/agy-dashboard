@@ -160,7 +160,7 @@ export function Shell({ streamStatus, streamVersion, children }: ShellProps) {
     };
   }, []);
 
-  // FR #4: Preload lazy route chunk immediately (0ms); keep 70ms intent delay for API data prefetch
+  // Preload lazy route chunk immediately (0ms); keep 70ms intent delay for API data prefetch
   const schedulePrefetch = (to: string) => {
     preloadRouteChunk(to);
     if (hoverTimerRef.current !== null) window.clearTimeout(hoverTimerRef.current);

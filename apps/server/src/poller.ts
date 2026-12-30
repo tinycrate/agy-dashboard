@@ -326,7 +326,7 @@ export class DashboardState {
     if (existsSync(brainDir)) {
       try {
         for (const e of readdirSync(brainDir, { withFileTypes: true })) {
-          // Strict UUID filter skips tempmediaStorage and any other internal directories (Bug #4)
+          // Strict UUID filter skips tempmediaStorage and any other internal directories
           if (e.isDirectory() && CONV_UUID_RE.test(e.name)) {
             allIds.add(e.name);
           }
@@ -1044,7 +1044,7 @@ export class DashboardState {
       });
     }
 
-    // FR #6: Stalled agent / stream timeout detector
+    // Stalled agent / stream timeout detector
     for (const c of convsInRange) {
       if (c.status === 'RUNNING' && c.stalled) {
         const mins = Math.max(1, Math.round((c.stalledForSec ?? 0) / 60));
@@ -1059,7 +1059,7 @@ export class DashboardState {
       }
     }
 
-    // FR #7: Runaway error loop / burn spike detector
+    // Runaway error loop / burn spike detector
     const tenMinCutoff = nowMs - 10 * 60_000;
     for (const c of convsInRange) {
       if (c.status !== 'RUNNING') continue;
@@ -1098,9 +1098,9 @@ export class DashboardState {
       }
     }
 
-    // Bug #2: Routine per-tab WebRTC disconnects no longer raise false-positive WebChannel alerts!
+    // Routine per-tab WebRTC disconnects do not raise false-positive WebChannel alerts
 
-    // Bug #3: Only alert on NON-EMPTY crash logs (ignore Go's 0-byte active crash sink)
+    // Only alert on NON-EMPTY crash logs (ignore Go's 0-byte active crash sink)
     const realCrashes = health.crashes.filter((c) => c.sizeBytes > 0);
     if (realCrashes.length > 0) {
       const latest = realCrashes[0]!;
@@ -1114,7 +1114,7 @@ export class DashboardState {
       });
     }
 
-    // Bug #1: Suppress stale "restart CLI" alert when daemon already restarted after update_status.json mtime
+    // Suppress stale "restart CLI" alert when daemon already restarted after update_status.json mtime
     if (
       health.updater.success === true &&
       /restart/i.test(health.updater.message ?? '') &&
@@ -1157,7 +1157,7 @@ export class DashboardState {
     }
 
     const activeSessions = convsInRange.filter((c) => c.status === 'RUNNING');
-    // Bugs #12 & #17: Exclude killed workers and freshly compacted sessions from hot context ranking
+    // Exclude killed workers and freshly compacted sessions from hot context ranking
     const hotSessions = convsInRange
       .filter(
         (c) =>

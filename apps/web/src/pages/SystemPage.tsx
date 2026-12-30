@@ -121,7 +121,7 @@ export function SystemPage({ streamVersion }: SystemPageProps) {
             <dt style={{ color: 'var(--agy-fg-muted)' }}>Presence locks</dt><dd className="text-right tabular-nums">{data.presenceCount}</dd>
           </dl>
 
-          {/* Bug #1: Show update_status.json timestamp & applied-since-restart / pendingVersion badge */}
+          {/* Show update_status.json timestamp & applied-since-restart / pendingVersion badge */}
           {data.updater.message && (
             <div className="pt-2 border-t text-[11.5px] space-y-1" style={{ borderColor: 'var(--agy-border)', color: 'var(--agy-fg-muted)' }}>
               <div className="flex flex-wrap items-center gap-1.5">
@@ -144,7 +144,7 @@ export function SystemPage({ streamVersion }: SystemPageProps) {
             </div>
           )}
 
-          {/* FR #9: Environment fallback warnings */}
+          {/* Environment fallback warnings */}
           {data.remoteControl.environmentWarnings.length > 0 && (
             <div className="pt-2 border-t flex flex-wrap gap-1.5" style={{ borderColor: 'var(--agy-border)' }}>
               {data.remoteControl.environmentWarnings.map((w) => (
@@ -221,7 +221,7 @@ export function SystemPage({ streamVersion }: SystemPageProps) {
         </div>
       </div>
 
-      {/* Recent cli.log Events & Raw Tail (Bug #16: shows resolved activeLogFile) */}
+      {/* Recent cli.log Events & Raw Tail (shows resolved activeLogFile) */}
       <section className="p-4 rounded-xl border space-y-3" style={{ background: 'var(--agy-card)' }}>
         <div className="flex items-center justify-between gap-2 flex-wrap">
           <div>
@@ -342,7 +342,7 @@ export function SystemPage({ streamVersion }: SystemPageProps) {
           )}
         </section>
 
-        {/* Bug #14: Active MCP Servers in main list; removed cache_only leftovers tucked behind collapsed disclosure */}
+        {/* Active MCP Servers in main list; removed cache_only leftovers tucked behind collapsed disclosure */}
         <section className="p-4 rounded-xl border space-y-2.5" style={{ background: 'var(--agy-card)' }}>
           <h2 className="text-[14px] font-semibold flex items-center gap-1.5"><Plug className="w-4 h-4" /> MCP Servers ({activeMcp.length})</h2>
           <div className="space-y-2 max-h-80 overflow-y-auto overscroll-contain pr-1">
@@ -433,7 +433,7 @@ export function SystemPage({ streamVersion }: SystemPageProps) {
         </section>
       </div>
 
-      {/* Crashes (Bug #3: distinguish 0-byte active crash sink from real crashes) */}
+      {/* Crashes (distinguish 0-byte active crash sink from real crashes) */}
       {data.crashes.length > 0 && (
         <section className="p-4 rounded-xl border space-y-2.5" style={{ background: 'var(--agy-card)' }}>
           <h2

@@ -1,6 +1,6 @@
 /**
  * Copy text to clipboard using navigator.clipboard with an execCommand fallback
- * so HTTP / tailcat non-secure origins still support 1-click copy.
+ * so non-HTTPS / local HTTP origins still support 1-click copy.
  */
 export async function copyTextToClipboard(text: string): Promise<boolean> {
   if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {

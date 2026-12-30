@@ -361,7 +361,7 @@ export class HealthReader {
         kind = 'mesh';
       }
 
-      // Environment fallback warnings (FR #9)
+      // Environment fallback warnings
       if (/Terminal sandbox unavailable.*EPERM/i.test(msg)) {
         this.envWarnings.set('sandbox', {
           kind: 'sandbox',

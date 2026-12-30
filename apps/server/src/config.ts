@@ -1,4 +1,5 @@
 import { existsSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -55,7 +56,7 @@ function resolveDefaultWebDist(): string {
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
-  const geminiDir = resolve(env.GEMINI_DIR || '/home/agy/.gemini');
+  const geminiDir = resolve(env.GEMINI_DIR || join(homedir(), '.gemini'));
   const overrideRaw = (env.MODEL_CATALOG_OVERRIDE_PATH ?? '').trim();
   const usageSnapRaw = (env.USAGE_SNAPSHOT_PATH ?? '').trim();
   return {

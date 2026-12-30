@@ -16,8 +16,8 @@ afterEach(() => {
   while (temps.length > 0) rmSync(temps.pop()!, { recursive: true, force: true });
 });
 
-describe('Fastify API, BASE_PATH asset rewriting & Bug #18 nested routes', () => {
-  it('rewrites ./assets/ without <base href>, returns 404 for missing assets, and serves all Iteration 2 APIs', async () => {
+describe('Fastify API, BASE_PATH asset rewriting & nested routes', () => {
+  it('rewrites ./assets/ without <base href>, returns 404 for missing assets, and serves all REST APIs', async () => {
     const gemini = makeTmp();
     const webDist = makeTmp();
     const snapDir = makeTmp();
@@ -97,7 +97,7 @@ describe('Fastify API, BASE_PATH asset rewriting & Bug #18 nested routes', () =>
     expect(hz.json().ok).toBe(true);
     expect(hz.headers['x-content-type-options']).toBe('nosniff');
 
-    // Bug #18: No <base href>, rewritten ./assets/ -> /agy-dash/assets/, nested route works, missing asset returns 404
+    // No <base href>, rewritten ./assets/ -> /agy-dash/assets/, nested route works, missing asset returns 404
     const html = await app.inject({ method: 'GET', url: `/agy-dash/sessions/${convUuid}` });
     expect(html.statusCode).toBe(200);
     expect(html.headers['cache-control']).toBe('no-cache');
@@ -115,11 +115,11 @@ describe('Fastify API, BASE_PATH asset rewriting & Bug #18 nested routes', () =>
     const badAsset = await app.inject({ method: 'GET', url: '/agy-dash/sessions/assets/nope.js' });
     expect(badAsset.statusCode).toBe(404);
 
-    // Bug #4: tempmediaStorage must NOT be indexed as a conversation
+    // tempmediaStorage must NOT be indexed as a conversation
     const convs = (await app.inject({ method: 'GET', url: '/agy-dash/api/conversations' })).json();
     expect(convs.conversations.map((c: { id: string }) => c.id).sort()).toEqual([convUuid, childUuid].sort());
 
-    // A1 & B1: GET /api/conversations/:id returns cacheTtl, treeCacheTtl, and children[].contextCurve
+    // GET /api/conversations/:id returns cacheTtl, treeCacheTtl, and children[].contextCurve
     const detail = (await app.inject({ method: 'GET', url: `/agy-dash/api/conversations/${convUuid}` })).json();
     expect(detail.cacheTtl).toBeDefined();
     expect(detail.cacheTtl.bucketsByProvider.all).toHaveLength(7);
@@ -201,7 +201,7 @@ describe('Fastify API, BASE_PATH asset rewriting & Bug #18 nested routes', () =>
 
     const hostMedia = await app.inject({
       method: 'GET',
-      url: `/agy-dash/api/media?path=${encodeURIComponent(`/home/agy/.gemini/antigravity-cli/brain/${convUuid}/.user_uploaded/pic.png`)}`,
+      url: `/agy-dash/api/media?path=${encodeURIComponent(`/home/dev/.gemini/antigravity-cli/brain/${convUuid}/.user_uploaded/pic.png`)}`,
     });
     expect(hostMedia.statusCode).toBe(200);
     expect(hostMedia.headers['content-type']).toBe('image/png');
@@ -216,7 +216,7 @@ describe('Fastify API, BASE_PATH asset rewriting & Bug #18 nested routes', () =>
 
     const traversalMedia = await app.inject({
       method: 'GET',
-      url: `/agy-dash/api/media?path=${encodeURIComponent(`/home/agy/.gemini/antigravity-cli/brain/${convUuid}/../../antigravity-oauth-token`)}`,
+      url: `/agy-dash/api/media?path=${encodeURIComponent(`/home/dev/.gemini/antigravity-cli/brain/${convUuid}/../../antigravity-oauth-token`)}`,
     });
     expect(traversalMedia.statusCode).toBe(404);
 

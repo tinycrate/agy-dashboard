@@ -15,7 +15,7 @@ afterEach(() => {
   while (temps.length > 0) rmSync(temps.pop()!, { recursive: true, force: true });
 });
 
-describe('InspectorReader pairing, order=desc, errorsOnly & minimap (Bug #13, FR #10)', () => {
+describe('InspectorReader pairing, order=desc, errorsOnly & minimap', () => {
   it('pairs tool calls in ascending order BEFORE reversing for order=desc and returns chronological minimap', () => {
     const appData = makeTmp();
     const cid = '11111111-2222-3333-4444-555555555555';
@@ -112,7 +112,7 @@ describe('InspectorReader pairing, order=desc, errorsOnly & minimap (Bug #13, FR
     writeFileSync(realArtifact, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
 
     const reader = new InspectorReader(appData);
-    const hostPath = `/home/agy/.gemini/antigravity-cli/brain/${cid}/.user_uploaded/pic.png`;
+    const hostPath = `/home/dev/.gemini/antigravity-cli/brain/${cid}/.user_uploaded/pic.png`;
     const relPath = `${cid}/.user_uploaded/pic.png`;
 
     expect(reader.resolveSafeBrainImage(hostPath)?.realPath).toBe(reader.resolveSafeBrainImage(realPic)?.realPath);
@@ -301,7 +301,7 @@ describe('InspectorReader pairing, order=desc, errorsOnly & minimap (Bug #13, FR
     expect(expectedResidual).toBeGreaterThan(0);
     expect(byKey.get('system_overhead')?.estimatedTokens).toBe(expectedResidual);
 
-    // Fixed left-to-right KV-prefix structural order (dsh-context convention)
+    // Fixed left-to-right KV-prefix structural order
     expect(comp.categories.map((c) => c.key)).toEqual([
       'system_overhead',
       'skills',
@@ -1268,7 +1268,7 @@ describe('InspectorReader unified messages & getFullMessage', () => {
 
   it('maps GENERIC sourceMetadata.stepIndex back to owning PLANNER_RESPONSE step for both peerStepIndex and focusStep', () => {
     const appData = makeTmp();
-    const PEER_ID = '54fc328e-085a-4e8a-8dcc-748af74fecde';
+    const PEER_ID = 'aaaaaaaa-1111-4444-8888-111111111111';
     const convLogs = join(appData, 'brain', CONV_ID, '.system_generated', 'logs');
     const convMsgs = join(appData, 'brain', CONV_ID, '.system_generated', 'messages');
     const peerLogs = join(appData, 'brain', PEER_ID, '.system_generated', 'logs');

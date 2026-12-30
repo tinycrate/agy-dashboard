@@ -128,7 +128,7 @@ function valueOf(item: UsageBreakdownItem, metric: MetricKey): number {
   return item[metric];
 }
 
-// Bug #11 fix: Format turns as integer, USD as currency, tokens via formatTokens
+// Format turns as integer, USD as currency, tokens via formatTokens
 function formatMetric(val: number, metric: MetricKey): string {
   if (metric === 'turns') return Math.round(val).toLocaleString();
   if (metric === 'estimatedUsd') return formatUsd(val);
@@ -397,7 +397,7 @@ export function AnalyticsPage({ streamVersion }: AnalyticsPageProps) {
         )}
       </div>
 
-      {/* Accessible Sub-Tabs (FR #11: keeps Shell 5-item nav bar intact) */}
+      {/* Accessible Sub-Tabs (keeps Shell 5-item nav bar intact) */}
       <div role="tablist" aria-label="Analytics sections" className="border-b pb-0.5" style={{ borderColor: 'var(--agy-border)' }}>
         {([
           ['usage', 'Usage', BarChart3],
@@ -493,7 +493,7 @@ export function AnalyticsPage({ streamVersion }: AnalyticsPageProps) {
               </div>
             </div>
 
-            {/* FR #5: Interactive KV Cache Hit Rate KPI card popover */}
+            {/* Interactive KV Cache Hit Rate KPI card popover */}
             <div className="p-3.5 rounded-xl border" style={{ background: 'var(--agy-card)' }}>
               <div className="text-[12px]" style={{ color: 'var(--agy-fg-muted)' }}>KV Cache Hit Rate</div>
               <div className="mt-0.5">
@@ -765,7 +765,7 @@ export function AnalyticsPage({ streamVersion }: AnalyticsPageProps) {
             </section>
           </div>
 
-          {/* Burn Timeline (Bug #7 tooltip + cursor, Bug #10 local timezone) */}
+          {/* Burn Timeline (tooltip + cursor, local timezone) */}
           <section className="p-4 rounded-xl border space-y-3" style={{ background: 'var(--agy-card)' }}>
             <div className="flex items-center justify-between gap-2 flex-wrap">
               <div className="flex items-center gap-3 flex-wrap">

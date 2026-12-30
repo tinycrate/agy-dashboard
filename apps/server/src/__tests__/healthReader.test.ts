@@ -15,8 +15,8 @@ afterEach(() => {
   while (temps.length > 0) rmSync(temps.pop()!, { recursive: true, force: true });
 });
 
-describe('HealthReader Iteration 2 fixes', () => {
-  it('suppresses stale updater alert after restart and marks 0-byte crash sink cleanly (Bugs #1 & #3)', () => {
+describe('HealthReader diagnostics', () => {
+  it('suppresses stale updater alert after restart and marks 0-byte crash sink cleanly', () => {
     const gemini = makeTmp();
     const appData = join(gemini, 'antigravity-cli');
     mkdirSync(join(appData, 'updater'), { recursive: true });
@@ -54,7 +54,7 @@ describe('HealthReader Iteration 2 fixes', () => {
     expect(crashes[0]!.isEmptySink).toBe(true);
   });
 
-  it('follows PID-matched log/cli-*.log instead of hijacked cli.log symlink, tracks mesh drops, and detects env fallbacks (Bugs #2, #16, FR #9)', () => {
+  it('follows PID-matched log/cli-*.log instead of hijacked cli.log symlink, tracks mesh drops, and detects env fallbacks', () => {
     const gemini = makeTmp();
     const appData = join(gemini, 'antigravity-cli');
     mkdirSync(join(appData, 'log'), { recursive: true });
@@ -103,7 +103,7 @@ describe('HealthReader Iteration 2 fixes', () => {
     expect(snap.environmentWarnings.some((w) => w.kind === 'sandbox')).toBe(true);
   });
 
-  it('distinguishes active vs cached_only MCP servers and strictly redacts env/headers secrets (Bug #14)', () => {
+  it('distinguishes active vs cached_only MCP servers and strictly redacts env/headers secrets', () => {
     const gemini = makeTmp();
     const appData = join(gemini, 'antigravity-cli');
     const configDir = join(gemini, 'config');

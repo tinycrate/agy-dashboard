@@ -371,7 +371,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
     handleProps: sidebarResizeHandleProps,
   } = useResizableSidebar({ storageKey: 'agy-sessions-sidebar-w' });
 
-  // A1 & B1 Overview states
+  // Overview cache TTL and subagent trajectory states
   const [ttlScope, setTtlScope] = useState<'self' | 'tree'>('self');
   const [expandedSubagentIds, setExpandedSubagentIds] = useState<Set<string>>(() => new Set());
   const [showGantt, setShowGantt] = useState(false);
@@ -2996,7 +2996,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                   />
                 </section>
 
-                {/* FR #8 & B1: Subagent / Swarm Sparklines Table FIRST + Collapsible Gantt */}
+                {/* Subagent / Swarm Sparklines Table FIRST + Collapsible Gantt */}
                 {allSubagents.length > 0 && (() => {
                   const runningSubagents = allSubagents.filter((c) => c.status === 'RUNNING');
                   const runningCount = runningSubagents.length;
@@ -3231,7 +3231,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                   );
                 })()}
 
-                {/* FR #2 & #11: Per-model / Planner vs Worker breakdown (clean 5-column table with label-only group headers for parent sessions) */}
+                {/* Per-model / Planner vs Worker breakdown (clean 5-column table with label-only group headers for parent sessions) */}
                 {(detail.cacheHitByModel.length > 0 || (detail.treeCacheHit?.descendantsByModel.length ?? 0) > 0) && (() => {
                   const tree = detail.treeCacheHit;
                   const hasTreeRollup = Boolean(tree && tree.descendantsByModel.length > 0);
@@ -3425,7 +3425,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                   );
                 })()}
 
-                {/* A1: Slim Per-Session Cache Retention Glance Strip */}
+                {/* Slim Per-Session Cache Retention Glance Strip */}
                 {hasTtlEvents && (
                   <section className="px-4 py-3 rounded-xl border space-y-2" style={{ background: 'var(--agy-card)' }}>
                     <div className="flex items-center justify-between gap-2 flex-wrap">
@@ -3500,7 +3500,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                   </section>
                 )}
 
-                {/* Bug #13: Expandable General Errors section */}
+                {/* Expandable General Errors section */}
                 {detail.errors.length > 0 && (
                   <section className="p-4 rounded-xl border space-y-2" style={{ background: 'var(--agy-card)' }}>
                     <div className="flex items-center justify-between">
@@ -3565,7 +3565,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
               );
             })()}
 
-            {/* Tab: Context Browser (dsh-context style) */}
+            {/* Tab: Context Browser */}
             {tab === 'context' && (
               <ContextBrowserTab
                 conversationId={detail.id}
@@ -3580,7 +3580,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
               />
             )}
 
-            {/* Tab: Per-Session Cache TTL (A1) */}
+            {/* Tab: Per-Session Cache TTL */}
             {tab === 'cache_ttl' && (
               <div className="space-y-4">
                 {detail.treeCacheTtl && (
@@ -3836,7 +3836,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
               </div>
             )}
 
-            {/* Tab: Artifacts (Bug #11 fix: pass img.url directly without double BASE_PATH prefixing) */}
+            {/* Tab: Artifacts (pass img.url directly without double BASE_PATH prefixing) */}
             {tab === 'artifacts' && (
               <div className="space-y-4 min-h-[200px]">
                 {!artifacts && (

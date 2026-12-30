@@ -62,12 +62,12 @@ describe('TranscriptIndexer & Model Catalog', () => {
     const idx = new TranscriptIndexer(appData, 500_000);
     const mid = idx.getStats(cid);
 
-    // Bug #17: Immediately after CHECKPOINT, gauge reflects calm summary size (4.5K), NOT 400K spike!
+    // Immediately after CHECKPOINT, gauge reflects calm summary size (4.5K), NOT 400K spike!
     expect(mid.contextMetrics.justCompacted).toBe(true);
     expect(mid.contextMetrics.lastCheckpointSummaryTokens).toBe(4500);
     expect(mid.contextMetrics.currentContextTokens).toBe(4500);
     expect(mid.contextMetrics.contextLimit).toBe(512_000);
-    // Bug #6: Per-model cache hit excludes the uncached CHECKPOINT call
+    // Per-model cache hit excludes the uncached CHECKPOINT call
     expect(mid.cacheHitByModel[0]!.cacheHitPct).toBeCloseTo(90.0, 1);
     expect(mid.contextMetrics.cacheHitPct).toBeCloseTo(90.0, 1);
 
@@ -209,7 +209,7 @@ describe('TranscriptIndexer & Model Catalog', () => {
 
   it('tracks one-shot timer fire, TimerCondition cancellation, and avoids false clears on command notifications', () => {
     const appData = makeTmp();
-    const cid = 'bddfb3b3-d79a-4c90-8e5f-f168324ee892';
+    const cid = 'bbbbbbbb-2222-4444-8888-222222222222';
     const logsDir = join(appData, 'brain', cid, '.system_generated', 'logs');
     mkdirSync(logsDir, { recursive: true });
     const file = join(logsDir, 'transcript.jsonl');
@@ -260,7 +260,7 @@ describe('TranscriptIndexer & Model Catalog', () => {
     expect(idx.getStats(cid).activeBackgroundTask).toBeNull();
     expect(idx.getStats(cid).pendingBgTasks.size).toBe(0);
 
-    // 2. TimerCondition cancelled when target task finishes via Task id "..." finished (like c51db618 task-127 / task-120)
+    // 2. TimerCondition cancelled when target task finishes via Task id "..." finished
     steps.push(
       {
         step_index: 40,
@@ -412,7 +412,7 @@ describe('TranscriptIndexer & Model Catalog', () => {
 
   it('excludes daemon run_command and cron tasks from activeBackgroundTask and handles cron MaxIterations and manage_task(list)', () => {
     const appData = makeTmp();
-    const cid = 'c51db618-9516-42a1-b591-ca953fe71acd';
+    const cid = 'cccccccc-3333-4444-8888-333333333333';
     const logsDir = join(appData, 'brain', cid, '.system_generated', 'logs');
     mkdirSync(logsDir, { recursive: true });
     const file = join(logsDir, 'transcript.jsonl');

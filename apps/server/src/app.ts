@@ -33,7 +33,7 @@ function hasValidActionHeader(headers: Record<string, string | string[] | undefi
 }
 
 /**
- * Bug #18 fix: Do NOT emit <base href="..."> (which breaks nested SVG fragment url(#...)
+ * Do NOT emit <base href="..."> (which breaks nested SVG fragment url(#...)
  * and resolves relative ./assets/ tags emitted before </head> against /sessions/!).
  * Rewrite ./assets/ references directly to ${basePath}/assets/ and inject __AGY_BASE_PATH__
  * right at the top of <head>.
@@ -142,7 +142,7 @@ export async function buildApp(config: AppConfig, opts?: { startPoller?: boolean
     req.raw.on('close', teardown);
   });
 
-  // Pulse (FR #1: page-wide flexible range filter)
+  // Pulse (page-wide flexible range filter)
   app.get<{ Querystring: { range?: string } }>(p('/api/pulse'), async (req) => {
     const parsed = parseTimeRange(req.query.range);
     return state.getPulse(parsed ? parsed.range : '7d');
@@ -168,7 +168,7 @@ export async function buildApp(config: AppConfig, opts?: { startPoller?: boolean
     return detail;
   });
 
-  // On-demand Inspector endpoints (Bug #13 & FR #10)
+  // On-demand Inspector endpoints
   app.get<{
     Params: { id: string };
     Querystring: {
@@ -401,7 +401,7 @@ export async function buildApp(config: AppConfig, opts?: { startPoller?: boolean
     return res;
   });
 
-  // Subscription Usage Analytics (Bug #10: local timezone offset)
+  // Subscription Usage Analytics (local timezone offset)
   app.get<{ Querystring: { window?: string; tzOffsetMin?: string } }>(p('/api/analytics'), async (req) => {
     const parsed = parseTimeRange(req.query.window);
     const window: AnalyticsWindow = parsed ? parsed.range : '7d';
@@ -409,7 +409,7 @@ export async function buildApp(config: AppConfig, opts?: { startPoller?: boolean
     return state.getAnalytics(window, Number.isFinite(tzOffsetMin) ? tzOffsetMin : 0);
   });
 
-  // FR #11: Quota Attribution Calculator
+  // Quota Attribution Calculator
   app.get<{
     Querystring: { pool?: string; windowHours?: string; resetAt?: string; remainingPct?: string };
   }>(p('/api/analytics/attribution'), async (req) => {
@@ -427,7 +427,7 @@ export async function buildApp(config: AppConfig, opts?: { startPoller?: boolean
     });
   });
 
-  // FR #11: Unified Models Catalog & Pricing
+  // Unified Models Catalog & Pricing
   app.get(p('/api/models'), async () => state.getModelsCatalog());
 
   app.post(p('/api/models/refresh'), async (req, reply) => {
@@ -465,7 +465,7 @@ export async function buildApp(config: AppConfig, opts?: { startPoller?: boolean
     return { ...res, catalog: state.getModelsCatalog() };
   });
 
-  // FR #11: Optional usage snapshot & strictly opt-in agy usage CLI sync
+  // Optional usage snapshot & strictly opt-in agy usage CLI sync
   app.get(p('/api/usage-snapshot'), async (): Promise<UsageSnapshotResponse> => {
     const snapPath = config.usageSnapshotPath;
     if (snapPath && existsSync(snapPath)) {
@@ -526,7 +526,7 @@ export async function buildApp(config: AppConfig, opts?: { startPoller?: boolean
     return { name: req.params.name, content };
   });
 
-  // Static SPA Serving with runtime BASE_PATH asset rewriting (Bug #18 fix)
+  // Static SPA Serving with runtime BASE_PATH asset rewriting
   const webDist = config.webDistDir;
   const indexHtmlPath = join(webDist, 'index.html');
   if (existsSync(indexHtmlPath)) {
@@ -565,7 +565,7 @@ export async function buildApp(config: AppConfig, opts?: { startPoller?: boolean
       if (urlPath.startsWith(p('/api/'))) {
         return reply.code(404).send({ error: 'API route not found' });
       }
-      // Bug #18: Never serve index.html for unmatched static asset requests!
+      // Never serve index.html for unmatched static asset requests!
       if (urlPath.includes('/assets/') || STATIC_ASSET_EXT_RE.test(urlPath)) {
         return reply.code(404).send({ error: 'Static asset not found' });
       }
