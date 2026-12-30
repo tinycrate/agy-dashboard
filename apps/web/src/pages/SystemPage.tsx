@@ -69,7 +69,7 @@ export function SystemPage({ streamVersion }: SystemPageProps) {
 
   if (error && !data) {
     return (
-      <div className="p-4 md:p-6 max-w-6xl mx-auto">
+      <div className="p-4 md:p-6 2xl:px-8 agy-page-shell">
         <ErrorBanner
           message={`Failed to load system health: ${error}`}
           onRetry={() => {
@@ -84,7 +84,7 @@ export function SystemPage({ streamVersion }: SystemPageProps) {
 
   if (!data) {
     return (
-      <div className="p-4 md:p-6 max-w-6xl mx-auto min-h-[256px]">
+      <div className="p-4 md:p-6 2xl:px-8 agy-page-shell min-h-[256px]">
         {showInitialSkeleton && (
           <div className="h-64 rounded-xl animate-pulse" style={{ background: 'var(--agy-card)' }} />
         )}
@@ -97,7 +97,7 @@ export function SystemPage({ streamVersion }: SystemPageProps) {
   const staleMcp = data.mcpServers.filter((m) => m.status !== 'active');
 
   return (
-    <div className="p-4 md:p-6 max-w-6xl mx-auto space-y-5">
+    <div className="p-4 md:p-6 2xl:px-8 agy-page-shell space-y-5">
       <div>
         <h1 className="text-[20px] font-semibold tracking-tight">System &amp; Remote Control Health</h1>
         <p className="text-[12.5px]" style={{ color: 'var(--agy-fg-muted)' }}>

@@ -2382,7 +2382,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
         className={`${showListOnMobile ? 'hidden md:flex' : 'flex'} flex-1 flex-col min-w-0 overflow-x-hidden md:h-dvh md:overflow-y-auto relative`}
       >
         {selectedId && !detailLoaded && detail === null ? (
-          <div className="p-6 max-w-5xl w-full mx-auto space-y-4">
+          <div className="p-4 md:p-6 2xl:px-8 agy-detail-shell space-y-4">
             {showInitialDetailSkeleton && (
               <>
                 <div className="h-24 rounded-xl animate-pulse" style={{ background: 'var(--agy-card)' }} />
@@ -2407,7 +2407,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                 <div className="cold-loading-bar" />
               </div>
             )}
-            <div className={`p-4 md:p-6 max-w-5xl w-full min-w-0 mx-auto space-y-4 inspector-sticky-parent ${showDetailColdLoading ? 'is-revalidating' : ''}`}>
+            <div className={`p-4 md:p-6 2xl:px-8 min-w-0 agy-detail-shell space-y-4 inspector-sticky-parent ${showDetailColdLoading ? 'is-revalidating' : ''}`}>
             {/* Mobile back button */}
             <div className="md:hidden">
               <Link
@@ -3546,7 +3546,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
 
             {/* Tab: Task Logs */}
             {tab === 'tasks' && (
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-4 min-h-[200px]">
+              <div className="agy-grid-artifacts-wide min-h-[200px]">
                 <div className="rounded-xl border divide-y" style={{ background: 'var(--agy-card)' }}>
                   {!tasks && (
                     <div className="p-4 space-y-2 min-h-[120px]" aria-label="Loading task logs">
@@ -3574,7 +3574,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                     </button>
                   ))}
                 </div>
-                <div className="md:col-span-2 rounded-xl border p-3" style={{ background: 'var(--agy-card)' }}>
+                <div className="min-w-0 rounded-xl border p-3" style={{ background: 'var(--agy-card)' }}>
                   {!selectedTask ? (
                     <div className="py-12 text-center text-[13px]" style={{ color: 'var(--agy-fg-faint)' }}>
                       Select a task log to tail its last 64 KB.
@@ -3695,7 +3695,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                 {artifacts && artifacts.some((a) => a.kind === 'image') && (
                   <div className="space-y-2">
                     <h3 className="text-[13px] font-semibold">Images &amp; Screenshots</h3>
-                    <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3">
+                    <div className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,200px),1fr))] gap-3">
                       {artifacts.filter((a) => a.kind === 'image').map((img) => (
                         <button
                           key={img.relPath}

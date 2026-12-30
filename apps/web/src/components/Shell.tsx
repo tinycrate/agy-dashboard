@@ -4,6 +4,8 @@ import {
   MessageSquare,
   Moon,
   Network,
+  PanelLeftClose,
+  PanelLeftOpen,
   Search,
   Server,
   Sun,
@@ -57,7 +59,26 @@ const NAV_ITEMS = [
 export function Shell({ streamStatus, streamVersion, children }: ShellProps) {
   const { scheme, toggle } = useColorScheme();
   const [searchOpen, setSearchOpen] = useState(false);
+  const [navCollapsed, setNavCollapsed] = useState(() => {
+    try {
+      return localStorage.getItem('agy-nav-collapsed') === '1';
+    } catch {
+      return false;
+    }
+  });
   const hoverTimerRef = useRef<number | null>(null);
+
+  const toggleNavCollapsed = () => {
+    setNavCollapsed((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem('agy-nav-collapsed', next ? '1' : '0');
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  };
 
   const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
 
@@ -116,44 +137,88 @@ export function Shell({ streamStatus, streamVersion, children }: ShellProps) {
     <div className="min-h-dvh flex flex-col md:flex-row" style={{ background: 'var(--agy-bg)', color: 'var(--agy-fg)' }}>
       {/* Desktop Sidebar */}
       <aside
-        className="hidden md:flex md:flex-col md:w-56 md:shrink-0 md:sticky md:top-0 md:h-dvh border-r"
+        className={`hidden md:flex md:flex-col ${navCollapsed ? 'md:w-14' : 'md:w-56'} md:shrink-0 md:sticky md:top-0 md:h-dvh z-30 border-r motion-safe:transition-[width] motion-safe:duration-150 motion-safe:ease-out`}
         style={{ background: 'var(--agy-card)', borderColor: 'var(--agy-border)' }}
       >
-        <div className="flex items-center justify-between gap-2 px-4 py-3.5 border-b" style={{ borderColor: 'var(--agy-border)' }}>
-          <div className="flex items-center gap-2 min-w-0">
-            <span
-              className="w-6 h-6 rounded-md flex items-center justify-center shrink-0 text-[12px] font-bold"
-              style={{ background: 'var(--agy-primary-soft)', color: 'var(--agy-primary)' }}
-            >
-              A
-            </span>
-            <span className="font-semibold text-[14px] tracking-tight truncate">agy-dashboard</span>
-          </div>
-          <StatusDot status={streamStatus} />
-        </div>
-
-        <div className="p-2.5">
+        <div
+          className={`h-[53px] shrink-0 flex items-center ${navCollapsed ? 'justify-center px-2' : 'justify-between gap-2 px-3.5'} border-b`}
+          style={{ borderColor: 'var(--agy-border)' }}
+        >
+          {!navCollapsed && (
+            <div className="flex items-center gap-2 min-w-0">
+              <span
+                className="w-6 h-6 rounded-md flex items-center justify-center shrink-0 text-[12px] font-bold"
+                style={{ background: 'var(--agy-primary-soft)', color: 'var(--agy-primary)' }}
+              >
+                A
+              </span>
+              <span className="font-semibold text-[14px] tracking-tight truncate">agy-dashboard</span>
+            </div>
+          )}
           <button
             type="button"
-            onClick={() => setSearchOpen(true)}
-            className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-[12.5px] border transition-colors cursor-pointer"
-            style={{
-              background: 'var(--agy-bg)',
-              borderColor: 'var(--agy-border)',
-              color: 'var(--agy-fg-muted)',
-            }}
+            onClick={toggleNavCollapsed}
+            className="p-1.5 rounded-md transition-colors hover:bg-[var(--agy-hover)] cursor-pointer shrink-0"
+            style={{ color: 'var(--agy-fg-muted)' }}
+            aria-label={navCollapsed ? 'Expand navigation sidebar' : 'Collapse navigation sidebar'}
+            aria-expanded={!navCollapsed}
+            aria-controls="primary-nav"
+            title={navCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
           >
-            <span className="flex items-center gap-2">
-              <Search className="w-3.5 h-3.5" />
-              Search…
-            </span>
-            <kbd className="text-[10.5px] px-1 py-0.5 rounded font-mono" style={{ background: 'var(--agy-elevated)' }}>
-              {isMac ? '⌘K' : 'Ctrl K'}
-            </kbd>
+            {navCollapsed ? <PanelLeftOpen className="w-4 h-4" /> : <PanelLeftClose className="w-4 h-4" />}
           </button>
         </div>
 
-        <nav className="flex-1 px-2 py-1 space-y-0.5" aria-label="Primary navigation">
+        <div className="p-2.5">
+          {navCollapsed ? (
+            <button
+              type="button"
+              onClick={() => setSearchOpen(true)}
+              className="w-9 h-9 mx-auto flex items-center justify-center rounded-lg border transition-colors hover:bg-[var(--agy-hover)] cursor-pointer relative group"
+              style={{
+                background: 'var(--agy-bg)',
+                borderColor: 'var(--agy-border)',
+                color: 'var(--agy-fg-muted)',
+              }}
+              aria-label={`Search (${isMac ? '⌘K' : 'Ctrl K'})`}
+              title={`Search (${isMac ? '⌘K' : 'Ctrl K'})`}
+            >
+              <Search className="w-4 h-4 shrink-0" />
+              <span
+                aria-hidden="true"
+                className="pointer-events-none opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100 absolute left-full ml-2 px-2.5 py-1 rounded-md border text-[12px] font-medium shadow-lg whitespace-nowrap z-40"
+                style={{
+                  background: 'var(--agy-elevated)',
+                  borderColor: 'var(--agy-border-strong)',
+                  color: 'var(--agy-fg)',
+                }}
+              >
+                Search ({isMac ? '⌘K' : 'Ctrl K'})
+              </span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setSearchOpen(true)}
+              className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-[12.5px] border transition-colors cursor-pointer"
+              style={{
+                background: 'var(--agy-bg)',
+                borderColor: 'var(--agy-border)',
+                color: 'var(--agy-fg-muted)',
+              }}
+            >
+              <span className="flex items-center gap-2">
+                <Search className="w-3.5 h-3.5" />
+                Search…
+              </span>
+              <kbd className="text-[10.5px] px-1 py-0.5 rounded font-mono" style={{ background: 'var(--agy-elevated)' }}>
+                {isMac ? '⌘K' : 'Ctrl K'}
+              </kbd>
+            </button>
+          )}
+        </div>
+
+        <nav id="primary-nav" className="flex-1 px-2 py-1 space-y-0.5" aria-label="Primary navigation">
           {NAV_ITEMS.map(({ to, label, icon: Icon, end }) => (
             <NavLink
               key={to}
@@ -165,25 +230,59 @@ export function Shell({ streamStatus, streamVersion, children }: ShellProps) {
               onPointerLeave={cancelPrefetch}
               onFocus={() => schedulePrefetch(to)}
               onBlur={cancelPrefetch}
-              className="flex items-center gap-2.5 px-3 py-2 rounded-lg text-[13px] font-medium transition-colors"
+              aria-label={navCollapsed ? label : undefined}
+              title={navCollapsed ? label : undefined}
+              className={
+                navCollapsed
+                  ? 'flex items-center justify-center p-2 rounded-lg text-[13px] font-medium transition-colors relative group'
+                  : 'flex items-center gap-2.5 px-3 py-2 rounded-lg text-[13px] font-medium transition-colors'
+              }
               style={({ isActive }) => ({
                 background: isActive ? 'var(--agy-primary-soft)' : 'transparent',
                 color: isActive ? 'var(--agy-primary)' : 'var(--agy-fg-2)',
               })}
             >
               <Icon className="w-4 h-4 shrink-0" />
-              <span>{label}</span>
+              {navCollapsed ? (
+                <span
+                  aria-hidden="true"
+                  className="pointer-events-none opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100 absolute left-full ml-2 px-2.5 py-1 rounded-md border text-[12px] font-medium shadow-lg whitespace-nowrap z-40"
+                  style={{
+                    background: 'var(--agy-elevated)',
+                    borderColor: 'var(--agy-border-strong)',
+                    color: 'var(--agy-fg)',
+                  }}
+                >
+                  {label}
+                </span>
+              ) : (
+                <span>{label}</span>
+              )}
             </NavLink>
           ))}
         </nav>
 
         <div
-          className="px-3 py-3 border-t flex items-center justify-between gap-2"
+          className={
+            navCollapsed
+              ? 'flex flex-col items-center gap-2.5 py-3 border-t'
+              : 'flex items-center justify-between gap-2 px-3 py-3 border-t'
+          }
           style={{ borderColor: 'var(--agy-border)' }}
         >
-          <span className="text-[11px] flex items-center gap-1.5" style={{ color: 'var(--agy-fg-muted)' }}>
-            <StatusDot status={streamStatus} label={streamStatus} />
-          </span>
+          {navCollapsed ? (
+            <span
+              className="inline-flex items-center justify-center"
+              title={`Stream: ${streamStatus}`}
+              aria-label={`Stream: ${streamStatus}`}
+            >
+              <StatusDot status={streamStatus} />
+            </span>
+          ) : (
+            <span className="text-[11px] flex items-center gap-1.5" style={{ color: 'var(--agy-fg-muted)' }}>
+              <StatusDot status={streamStatus} label={streamStatus} />
+            </span>
+          )}
           <button
             type="button"
             onClick={toggle}

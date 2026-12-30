@@ -97,7 +97,7 @@ export function PulsePage({ streamVersion }: PulsePageProps) {
 
   if (error && !data) {
     return (
-      <div className="p-4 md:p-6 max-w-6xl mx-auto">
+      <div className="p-4 md:p-6 2xl:px-8 agy-page-shell">
         <ErrorBanner
           message={`Failed to load pulse telemetry: ${error}`}
           onRetry={() => {
@@ -112,7 +112,7 @@ export function PulsePage({ streamVersion }: PulsePageProps) {
 
   if (!data) {
     return (
-      <div className="p-4 md:p-6 max-w-6xl mx-auto space-y-4 min-h-[360px]">
+      <div className="p-4 md:p-6 2xl:px-8 agy-page-shell space-y-4 min-h-[360px]">
         {showInitialSkeleton && (
           <>
             <div className="h-24 rounded-xl animate-pulse" style={{ background: 'var(--agy-card)' }} />
@@ -154,7 +154,7 @@ export function PulsePage({ streamVersion }: PulsePageProps) {
           <div className="cold-loading-bar" />
         </div>
       )}
-      <div className={`p-4 md:p-6 max-w-6xl mx-auto space-y-5 ${showColdLoading ? 'is-revalidating' : ''}`}>
+      <div className={`p-4 md:p-6 2xl:px-8 agy-page-shell space-y-5 ${showColdLoading ? 'is-revalidating' : ''}`}>
       {/* Header + Page-wide Date Range Selector */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
@@ -347,7 +347,7 @@ export function PulsePage({ streamVersion }: PulsePageProps) {
               View all →
             </Link>
           </div>
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          <div className="agy-grid-cards-wide">
             {data.activeSessions.map((c) => (
               <Link
                 key={c.id}

@@ -323,7 +323,7 @@ export function AnalyticsPage({ streamVersion }: AnalyticsPageProps) {
   }, [data]);
 
   return (
-    <div className="p-4 md:p-6 max-w-6xl mx-auto space-y-5">
+    <div className="p-4 md:p-6 2xl:px-8 agy-page-shell space-y-5">
       {/* Header + Window/Metric Controls */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>

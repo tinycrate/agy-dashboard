@@ -520,7 +520,7 @@ export function SwarmsPage({ streamVersion }: SwarmsPageProps) {
 
   if (!hasLoadedList && swarms.length === 0) {
     return (
-      <div className="p-6 max-w-6xl mx-auto space-y-4">
+      <div className="p-4 md:p-6 2xl:px-8 agy-page-shell space-y-4">
         <div className="h-20 rounded-xl animate-pulse" style={{ background: 'var(--agy-card)' }} />
         <div className="h-64 rounded-xl animate-pulse" style={{ background: 'var(--agy-card)' }} />
       </div>
@@ -529,7 +529,7 @@ export function SwarmsPage({ streamVersion }: SwarmsPageProps) {
 
   if (listError && swarms.length === 0) {
     return (
-      <div className="p-4 md:p-6 max-w-4xl mx-auto">
+      <div className="p-4 md:p-6 2xl:px-8 agy-page-shell">
         <ErrorBanner
           message={`Failed to load swarms: ${listError}`}
           onRetry={() => {
@@ -544,7 +544,7 @@ export function SwarmsPage({ streamVersion }: SwarmsPageProps) {
 
   if (swarms.length === 0) {
     return (
-      <div className="p-6 max-w-4xl mx-auto">
+      <div className="p-4 md:p-6 2xl:px-8 agy-page-shell">
         <div className="p-12 rounded-xl border text-center space-y-2" style={{ background: 'var(--agy-card)' }}>
           <Network className="w-8 h-8 mx-auto" style={{ color: 'var(--agy-fg-faint)' }} />
           <h1 className="text-[16px] font-semibold">No native swarms found</h1>
@@ -664,15 +664,6 @@ export function SwarmsPage({ streamVersion }: SwarmsPageProps) {
                           {s.errorCount} err
                         </span>
                       )}
-                      {s.totalUnread > 0 && (
-                        <span
-                          className="px-1.5 py-0.2 rounded-full text-[10px] font-semibold"
-                          style={{ background: 'var(--agy-warning-soft)', color: 'var(--agy-warning)' }}
-                          title={`${s.totalUnread} unread message(s)`}
-                        >
-                          {s.totalUnread}
-                        </span>
-                      )}
                       {ts && (
                         <span style={{ color: 'var(--agy-fg-faint)' }} title={formatShortDateTime(ts)}>
                           {formatRelativeTime(ts)}
@@ -705,7 +696,7 @@ export function SwarmsPage({ streamVersion }: SwarmsPageProps) {
             <div className="cold-loading-bar" />
           </div>
         )}
-        <div className={`p-4 md:p-6 max-w-6xl w-full mx-auto space-y-4 ${showDetailColdLoading ? 'is-revalidating' : ''}`}>
+        <div className={`p-4 md:p-6 2xl:px-8 agy-detail-shell space-y-4 ${showDetailColdLoading ? 'is-revalidating' : ''}`}>
           <div className="md:hidden">
             <Link
               to="/swarms"
@@ -909,7 +900,7 @@ export function SwarmsPage({ streamVersion }: SwarmsPageProps) {
               )}
 
               {detail.plan && detail.plan.threads.length > 0 && (
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                <div className="agy-grid-cards-wide">
                   {detail.plan.threads.map((th) => (
                     <div key={th.id} className="p-4 rounded-xl border space-y-2" style={{ background: 'var(--agy-card)' }}>
                       <h3 className="text-[14px] font-semibold">{th.title}</h3>
@@ -1170,7 +1161,7 @@ export function SwarmsPage({ streamVersion }: SwarmsPageProps) {
               ) : (
                 <svg
                   viewBox={`0 0 ${graphLayout.width} ${graphLayout.height}`}
-                  className="w-full max-w-4xl mx-auto block"
+                  className="w-full max-w-6xl mx-auto block"
                   role="img"
                   aria-label="Swarm mention interaction graph"
                 >
@@ -1264,7 +1255,7 @@ export function SwarmsPage({ streamVersion }: SwarmsPageProps) {
 
           {/* Screenshots */}
           {tab === 'screenshots' && (
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+            <div className="agy-grid-gallery-wide">
               {detail.screenshots.length === 0 && (
                 <div className="col-span-full p-10 rounded-xl border text-center text-[13px]" style={{ background: 'var(--agy-card)', color: 'var(--agy-fg-faint)' }}>
                   No worker-flagged screenshots in this swarm board.
