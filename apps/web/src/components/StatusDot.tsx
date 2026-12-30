@@ -1,12 +1,14 @@
 interface StatusDotProps {
-  status: 'running' | 'working' | 'idle' | 'waiting' | 'killed' | 'stuck' | 'error' | 'quota' | 'live' | 'reconnecting' | 'paused';
+  status: 'running' | 'working' | 'delegating' | 'idle' | 'waiting' | 'killed' | 'stuck' | 'error' | 'quota' | 'live' | 'reconnecting' | 'paused';
   label?: string;
+  title?: string;
 }
 
 const COLOR_MAP: Record<StatusDotProps['status'], string> = {
   running: 'var(--agy-success)',
   working: 'var(--agy-success)',
   live: 'var(--agy-success)',
+  delegating: 'var(--agy-info)',
   idle: 'var(--agy-fg-faint)',
   waiting: 'var(--agy-warning)',
   reconnecting: 'var(--agy-warning)',
@@ -17,10 +19,13 @@ const COLOR_MAP: Record<StatusDotProps['status'], string> = {
   quota: 'var(--agy-error)',
 };
 
-export function StatusDot({ status, label }: StatusDotProps) {
-  const pulse = status === 'running' || status === 'working' || status === 'reconnecting';
+export function StatusDot({ status, label, title }: StatusDotProps) {
+  const pulse = status === 'running' || status === 'working' || status === 'delegating' || status === 'reconnecting';
   return (
-    <span className="inline-flex items-center gap-1.5 shrink-0" title={label || status}>
+    <span
+      className="inline-flex items-center gap-1.5 shrink-0"
+      title={title || label || (status === 'delegating' ? 'Subagent running' : status)}
+    >
       <span className="w-2.5 h-2.5 inline-flex items-center justify-center shrink-0">
         {status === 'killed' ? (
           <svg

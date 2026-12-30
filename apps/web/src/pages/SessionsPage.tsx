@@ -1464,6 +1464,44 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
     return m;
   }, [list]);
 
+  const runningDescendantCountById = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const c of list) {
+      if (c.childIds.length === 0 && c.sideQuestionIds.length === 0) continue;
+      const seen = new Set<string>([c.id]);
+      const stack = [...c.childIds, ...c.sideQuestionIds];
+      let running = 0;
+      while (stack.length > 0) {
+        const cid = stack.pop()!;
+        if (seen.has(cid)) continue;
+        seen.add(cid);
+        const node = byId.get(cid);
+        if (!node) continue;
+        if (node.status === 'RUNNING') running += 1;
+        for (const g of node.childIds) if (!seen.has(g)) stack.push(g);
+        for (const g of node.sideQuestionIds) if (!seen.has(g)) stack.push(g);
+      }
+      if (running > 0) counts.set(c.id, running);
+    }
+    return counts;
+  }, [list, byId]);
+
+  const sessionDotProps = (
+    c: { stalled?: boolean; status: string; killed?: boolean },
+    runningKids: number,
+  ): { status: 'stuck' | 'running' | 'killed' | 'delegating' | 'idle'; title?: string } => {
+    if (c.stalled) return { status: 'stuck' };
+    if (c.status === 'RUNNING') return { status: 'running' };
+    if (c.killed) return { status: 'killed' };
+    if (runningKids > 0) {
+      return {
+        status: 'delegating',
+        title: `Idle · ${runningKids} subagent${runningKids === 1 ? '' : 's'} running`,
+      };
+    }
+    return { status: 'idle' };
+  };
+
   // Remember the active session ID across page switches, and restore it synchronously when returning to /sessions
   useEffect(() => {
     if (selectedId) saveSessionId(selectedId);
@@ -2162,7 +2200,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                   <div className="flex-1 min-w-0">
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-1.5 min-w-0">
-                        <StatusDot status={c.stalled ? 'stuck' : c.status === 'RUNNING' ? 'running' : c.killed ? 'killed' : 'idle'} />
+                        <StatusDot {...sessionDotProps(c, runningDescendantCountById.get(c.id) ?? 0)} />
                         <Link
                           to={sessionRowHref(c.id)}
                           onClick={(e) => e.stopPropagation()}
@@ -2304,7 +2342,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                         >
                           <div className="flex items-center justify-between gap-1.5">
                             <span className="flex items-center gap-1.5 min-w-0 text-[12px]">
-                              <StatusDot status={k.status === 'RUNNING' ? 'running' : k.killed ? 'killed' : 'idle'} />
+                              <StatusDot {...sessionDotProps(k, runningDescendantCountById.get(k.id) ?? 0)} />
                               <Link
                                 to={sessionRowHref(k.id)}
                                 onClick={(e) => e.stopPropagation()}
@@ -2426,7 +2464,15 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
               <div className="flex flex-wrap items-start justify-between gap-2">
                 <div className="min-w-0">
                   <div className="flex items-center gap-2 flex-wrap">
-                    <StatusDot status={detail.stalled ? 'stuck' : detail.status === 'RUNNING' ? 'running' : detail.killed ? 'killed' : 'idle'} />
+                    <StatusDot
+                      {...sessionDotProps(
+                        detail,
+                        Math.max(
+                          runningDescendantCountById.get(detail.id) ?? 0,
+                          [...detail.children, ...detail.sideQuestions].filter((x) => x.status === 'RUNNING').length,
+                        ),
+                      )}
+                    />
                     <h2 className="text-[20px] font-semibold tracking-tight break-words">{detail.title}</h2>
                     {detail.isMultiModel && (
                       <span
@@ -3082,7 +3128,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                                       </button>
                                       <div className="min-w-0">
                                         <Link to={`/sessions/${ch.id}`} className="flex items-center gap-2 font-medium hover:underline">
-                                          <StatusDot status={ch.status === 'RUNNING' ? 'running' : ch.killed ? 'killed' : 'idle'} />
+                                          <StatusDot {...sessionDotProps(ch, runningDescendantCountById.get(ch.id) ?? 0)} />
                                           <span
                                             className="truncate max-w-[220px]"
                                             style={ch.killed ? { color: 'var(--agy-fg-muted)' } : undefined}
@@ -3144,7 +3190,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                                       <div className="p-2.5 sm:p-3 space-y-2.5">
                                         <div className="flex items-center justify-between gap-2 flex-wrap text-[12px]">
                                           <span className="font-semibold flex items-center gap-2">
-                                            <StatusDot status={ch.status === 'RUNNING' ? 'running' : ch.killed ? 'killed' : 'idle'} />
+                                            <StatusDot {...sessionDotProps(ch, runningDescendantCountById.get(ch.id) ?? 0)} />
                                             <span style={ch.killed ? { color: 'var(--agy-fg-muted)' } : undefined}>{ch.title}</span>
                                           </span>
                                           <div className="flex items-center gap-3 text-[11.5px]">
@@ -3185,7 +3231,7 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                   );
                 })()}
 
-                {/* FR #2 & #11: Per-model / Planner vs Worker breakdown (Option A: additive rows + Scope column for parent sessions) */}
+                {/* FR #2 & #11: Per-model / Planner vs Worker breakdown (clean 5-column table with label-only group headers for parent sessions) */}
                 {(detail.cacheHitByModel.length > 0 || (detail.treeCacheHit?.descendantsByModel.length ?? 0) > 0) && (() => {
                   const tree = detail.treeCacheHit;
                   const hasTreeRollup = Boolean(tree && tree.descendantsByModel.length > 0);
@@ -3210,46 +3256,35 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                   const subRows = hasTreeRollup && tree ? tree.descendantsByModel : [];
                   const parentTotals = sumModels(parentRows);
                   const subTotals = hasTreeRollup ? sumModels(subRows) : null;
+                  const renderGroupHeader = (label: string, withTopBorder: boolean) => (
+                    <tr key={`hdr:${label}`}>
+                      <td
+                        colSpan={5}
+                        className={`${withTopBorder ? 'border-t ' : ''}pt-3 pb-1.5 px-2 text-[10.5px] leading-none font-semibold uppercase tracking-wider`}
+                        style={{
+                          color: 'var(--agy-fg-faint)',
+                          ...(withTopBorder ? { borderColor: 'var(--agy-border)' } : undefined),
+                        }}
+                      >
+                        {label}
+                      </td>
+                    </tr>
+                  );
                   const renderModelRow = (
                     m: (typeof detail.cacheHitByModel)[number],
                     rowKey: string,
-                    opts: {
-                      showScope: boolean;
-                      scopeLabel?: string;
-                      scopeTone?: 'parent' | 'sub';
-                      isFirstInScope?: boolean;
-                      borderTop?: 'none' | 'subtle' | 'strong';
-                      padY?: string;
-                    },
+                    opts: { indented: boolean; padY?: string },
                   ) => {
-                    const borderCls = opts.borderTop && opts.borderTop !== 'none' ? 'border-t' : '';
-                    const borderStyle =
-                      opts.borderTop === 'strong'
-                        ? { borderColor: 'var(--agy-border-strong)' }
-                        : opts.borderTop === 'subtle'
-                          ? { borderColor: 'var(--agy-border)' }
-                          : undefined;
-                    const cellCls = `${opts.padY ?? 'py-2'} px-2 ${borderCls}`.trim();
-                    const scopeColor = opts.scopeTone === 'parent' ? 'var(--agy-fg-2)' : 'var(--agy-fg-muted)';
+                    const padY = opts.padY ?? 'py-1.5';
+                    const modelCellCls = `${padY} ${opts.indented ? 'pl-5 sm:pl-6 pr-2' : 'px-2'}`.trim();
+                    const numCellCls = `${padY} px-2 text-right tabular-nums`.trim();
                     return (
                       <tr key={rowKey} className="text-[12.5px]">
-                        {opts.showScope && (
-                          <td className={cellCls} style={borderStyle}>
-                            {opts.scopeLabel && (
-                              <span
-                                className={`${opts.isFirstInScope ? '' : 'sm:hidden '}inline-block text-[11px] font-medium px-1.5 py-0.5 rounded whitespace-nowrap`}
-                                style={{ background: 'var(--agy-elevated)', color: scopeColor }}
-                              >
-                                {opts.scopeLabel}
-                              </span>
-                            )}
-                          </td>
-                        )}
-                        <td className={cellCls} style={borderStyle}><ModelBadge model={m.model} short={false} /></td>
-                        <td className={`${cellCls} text-right tabular-nums`} style={borderStyle} data-label="Turns">{m.turns.toLocaleString()}</td>
-                        <td className={`${cellCls} text-right tabular-nums`} style={borderStyle} data-label="Non-Cached+Out">{formatTokens(m.nonCachedAndOutput)}</td>
-                        <td className={`${cellCls} text-right tabular-nums`} style={borderStyle} data-label="Est. USD">{formatUsd(m.estimatedUsd)}</td>
-                        <td className={`${cellCls} text-right tabular-nums`} style={borderStyle} data-label="Cache Hit %">
+                        <td className={modelCellCls}><ModelBadge model={m.model} short={false} /></td>
+                        <td className={numCellCls} data-label="Turns">{m.turns.toLocaleString()}</td>
+                        <td className={numCellCls} data-label="Non-Cached+Out">{formatTokens(m.nonCachedAndOutput)}</td>
+                        <td className={numCellCls} data-label="Est. USD">{formatUsd(m.estimatedUsd)}</td>
+                        <td className={numCellCls} data-label="Cache Hit %">
                           <span
                             className="px-1.5 py-0.5 rounded font-semibold text-[11.5px]"
                             style={{ background: hitRateSoftBg(m.cacheHitPct), color: hitRateColor(m.cacheHitPct) }}
@@ -3266,40 +3301,35 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                     nonCachedAndOutput: number,
                     estimatedUsd: number,
                     cacheHitPct: number,
-                    labelColSpan: number,
                   ) => (
                     <tfoot style={{ background: 'color-mix(in srgb, var(--agy-elevated) 75%, transparent)' }}>
                       <tr className="text-[12.5px] font-semibold">
-                        <td
-                          colSpan={labelColSpan}
-                          className="py-2 px-2 border-t"
-                          style={{ borderColor: 'var(--agy-border-strong)' }}
-                        >
+                        <td className="py-2.5 px-2 border-t" style={{ borderColor: 'var(--agy-border-strong)' }}>
                           {label}
                         </td>
                         <td
-                          className="py-2 px-2 text-right tabular-nums border-t"
+                          className="py-2.5 px-2 text-right tabular-nums border-t"
                           style={{ borderColor: 'var(--agy-border-strong)' }}
                           data-label="Turns"
                         >
                           {turns.toLocaleString()}
                         </td>
                         <td
-                          className="py-2 px-2 text-right tabular-nums border-t"
+                          className="py-2.5 px-2 text-right tabular-nums border-t"
                           style={{ borderColor: 'var(--agy-border-strong)' }}
                           data-label="Non-Cached+Out"
                         >
                           {formatTokens(nonCachedAndOutput)}
                         </td>
                         <td
-                          className="py-2 px-2 text-right tabular-nums border-t"
+                          className="py-2.5 px-2 text-right tabular-nums border-t"
                           style={{ borderColor: 'var(--agy-border-strong)' }}
                           data-label="Est. USD"
                         >
                           {formatUsd(estimatedUsd)}
                         </td>
                         <td
-                          className="py-2 px-2 text-right tabular-nums border-t"
+                          className="py-2.5 px-2 text-right tabular-nums border-t"
                           style={{ borderColor: 'var(--agy-border-strong)' }}
                           data-label="Cache Hit %"
                         >
@@ -3327,7 +3357,6 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                         <table>
                           <thead>
                             <tr className="text-left text-[11.5px]" style={{ color: 'var(--agy-fg-muted)' }}>
-                              {hasTreeRollup && <th className="py-2 px-2">Scope</th>}
                               <th className="py-2 px-2">Model</th>
                               <th className="py-2 px-2 text-right">Turns</th>
                               <th className="py-2 px-2 text-right">Non-Cached+Out</th>
@@ -3338,32 +3367,37 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                           <tbody>
                             {hasTreeRollup && tree && subTotals ? (
                               <>
-                                {parentRows.map((m, idx) =>
-                                  renderModelRow(m, `parent:${m.model}`, {
-                                    showScope: true,
-                                    scopeLabel: 'Parent',
-                                    scopeTone: 'parent',
-                                    isFirstInScope: idx === 0,
-                                    borderTop: idx === 0 ? 'none' : 'subtle',
-                                    padY: idx === parentRows.length - 1 ? 'pt-2 pb-2.5' : 'py-2',
-                                  }),
+                                {parentRows.length > 0 && (
+                                  <>
+                                    {renderGroupHeader('PARENT', false)}
+                                    {parentRows.map((m, idx) =>
+                                      renderModelRow(m, `parent:${m.model}`, {
+                                        indented: true,
+                                        padY: idx === parentRows.length - 1 ? 'pt-1.5 pb-3' : 'py-1.5',
+                                      }),
+                                    )}
+                                  </>
                                 )}
+                                {renderGroupHeader(`SUBAGENTS (${tree.descendantSessionCount})`, parentRows.length > 0)}
                                 {subRows.map((m, idx) =>
                                   renderModelRow(m, `sub:${m.model}`, {
-                                    showScope: true,
-                                    scopeLabel: `Subagents (${tree.descendantSessionCount})`,
-                                    scopeTone: 'sub',
-                                    isFirstInScope: idx === 0,
-                                    borderTop: idx === 0 ? (parentRows.length > 0 ? 'strong' : 'none') : 'subtle',
-                                    padY: idx === 0 && parentRows.length > 0 ? 'pt-2.5 pb-2' : 'py-2',
+                                    indented: true,
+                                    padY: idx === subRows.length - 1 ? 'pt-1.5 pb-3' : 'py-1.5',
                                   }),
                                 )}
                               </>
                             ) : (
                               parentRows.map((m, idx) =>
                                 renderModelRow(m, m.model, {
-                                  showScope: false,
-                                  borderTop: idx === 0 ? 'none' : 'subtle',
+                                  indented: false,
+                                  padY:
+                                    parentRows.length === 1
+                                      ? 'py-2.5'
+                                      : idx === 0
+                                        ? 'pt-2.5 pb-1.5'
+                                        : idx === parentRows.length - 1
+                                          ? 'pt-1.5 pb-3'
+                                          : 'py-1.5',
                                 }),
                               )
                             )}
@@ -3375,7 +3409,6 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                                 parentTotals.nonCachedAndOutput + subTotals.nonCachedAndOutput,
                                 parentTotals.estimatedUsd + subTotals.estimatedUsd,
                                 tree.cacheHitPct,
-                                2,
                               )
                             : parentRows.length > 1
                               ? renderTotalRow(
@@ -3384,7 +3417,6 @@ export function SessionsPage({ streamVersion }: SessionsPageProps) {
                                   parentTotals.nonCachedAndOutput,
                                   parentTotals.estimatedUsd,
                                   parentTotals.cacheHitPct,
-                                  1,
                                 )
                               : null}
                         </table>

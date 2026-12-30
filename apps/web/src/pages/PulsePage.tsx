@@ -411,7 +411,17 @@ export function PulsePage({ streamVersion }: PulsePageProps) {
                 No active context windows in the {rangeLabel} range.
               </div>
             )}
-            {data.hotSessions.map((c) => (
+            {data.hotSessions.map((c) => {
+              const runningSubCount =
+                c.status !== 'RUNNING' && !c.killed
+                  ? data.activeSessions.filter(
+                      (a) =>
+                        a.id !== c.id &&
+                        a.status === 'RUNNING' &&
+                        (a.parentConversationId === c.id || a.rootConversationId === c.id),
+                    ).length
+                  : 0;
+              return (
               <Link
                 key={c.id}
                 to={`/sessions/${c.id}`}
@@ -421,7 +431,22 @@ export function PulsePage({ streamVersion }: PulsePageProps) {
               >
                 <div className="flex items-center justify-between gap-2 mb-1.5">
                   <div className="flex items-center gap-2 min-w-0">
-                    <StatusDot status={c.status === 'RUNNING' ? 'running' : c.killed ? 'killed' : 'idle'} />
+                    <StatusDot
+                      status={
+                        c.status === 'RUNNING'
+                          ? 'running'
+                          : c.killed
+                            ? 'killed'
+                            : runningSubCount > 0
+                              ? 'delegating'
+                              : 'idle'
+                      }
+                      title={
+                        runningSubCount > 0
+                          ? `Idle · ${runningSubCount} subagent${runningSubCount === 1 ? '' : 's'} running`
+                          : undefined
+                      }
+                    />
                     <span className="font-medium text-[13px] truncate">{c.title}</span>
                     {c.relation !== 'main' && (
                       <span
@@ -441,7 +466,8 @@ export function PulsePage({ streamVersion }: PulsePageProps) {
                 </div>
                 <ContextGauge metrics={c.contextMetrics} compact showCompactionBadge />
               </Link>
-            ))}
+              );
+            })}
           </div>
         </section>
 
