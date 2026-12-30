@@ -6,6 +6,7 @@ import {
   isDefaultMarkdownStep,
   parseUserInputEnvelope,
   prepareMarkdownContent,
+  rewriteBrainImageSrc,
 } from '../../../web/src/lib/markdownHelpers.js';
 
 describe('markdownHelpers', () => {
@@ -120,5 +121,36 @@ describe('markdownHelpers', () => {
     expect(parsedPlain.mentions).toEqual([]);
     expect(parsedPlain.imagePaths).toEqual([]);
     expect(parsedPlain.extraBlocks).toEqual([]);
+  });
+
+  it('rewrites embedded brain image sources safely and leaves external/invalid URLs untouched', () => {
+    const cid = '11111111-2222-3333-4444-555555555555';
+    expect(
+      rewriteBrainImageSrc(`/home/agy/.gemini/antigravity-cli/brain/${cid}/shot.png`, '/agy'),
+    ).toBe(`/agy/api/media?path=${encodeURIComponent(`${cid}/shot.png`)}`);
+    expect(
+      rewriteBrainImageSrc(`file:///home/agy/.gemini/antigravity-cli/brain/${cid}/.user_uploaded/pic.webp`, ''),
+    ).toBe(`/api/media?path=${encodeURIComponent(`${cid}/.user_uploaded/pic.webp`)}`);
+    expect(
+      rewriteBrainImageSrc(`C:\\Users\\dev\\.gemini\\antigravity-cli\\brain\\${cid}\\win.JPG`, '/agy/'),
+    ).toBe(`/agy/api/media?path=${encodeURIComponent(`${cid}/win.JPG`)}`);
+    expect(
+      rewriteBrainImageSrc(`file:///C:/Users/dev/.gemini/brain/${cid}/v1..v2.gif`, ''),
+    ).toBe(`/api/media?path=${encodeURIComponent(`${cid}/v1..v2.gif`)}`);
+
+    // Negative cases: external, already-rewritten, relative, non-image, query/hash bypass, traversal
+    expect(rewriteBrainImageSrc('', '/agy')).toBeNull();
+    expect(rewriteBrainImageSrc('https://example.com/a.png', '/agy')).toBeNull();
+    expect(rewriteBrainImageSrc('http://example.com/a.png', '/agy')).toBeNull();
+    expect(rewriteBrainImageSrc('data:image/png;base64,abc', '/agy')).toBeNull();
+    expect(rewriteBrainImageSrc('blob:https://example.com/123', '/agy')).toBeNull();
+    expect(rewriteBrainImageSrc(`/agy/api/media?path=${cid}%2Fshot.png`, '/agy')).toBeNull();
+    expect(rewriteBrainImageSrc(`/api/media?path=${cid}%2Fshot.png`, '')).toBeNull();
+    expect(rewriteBrainImageSrc('./foo.png', '/agy')).toBeNull();
+    expect(rewriteBrainImageSrc(`/home/agy/.gemini/antigravity-cli/brain/${cid}/note.md`, '/agy')).toBeNull();
+    expect(rewriteBrainImageSrc(`/home/agy/.gemini/antigravity-cli/brain/${cid}/shot.png?x=1`, '/agy')).toBeNull();
+    expect(rewriteBrainImageSrc(`/home/agy/.gemini/antigravity-cli/brain/${cid}/shot.png#frag`, '/agy')).toBeNull();
+    expect(rewriteBrainImageSrc(`/home/agy/.gemini/antigravity-cli/brain/${cid}/../other.png`, '/agy')).toBeNull();
+    expect(rewriteBrainImageSrc(`file:///home/agy/.gemini/antigravity-cli/brain/${cid}/..\\other.png`, '/agy')).toBeNull();
   });
 });

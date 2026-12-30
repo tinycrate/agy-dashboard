@@ -73,5 +73,25 @@ describe('Security boundaries', () => {
     const sneakyLink = join(appData, 'brain', cid, 'sneaky.png');
     symlinkSync(insideBlocked, sneakyLink);
     expect(insp.resolveSafeBrainImage(sneakyLink)).toBeNull();
+
+    // Case-insensitive blocked name check
+    const mixedCaseBlocked = join(appData, 'brain', cid, 'Plugin-Secrets.json');
+    writeFileSync(mixedCaseBlocked, '{}');
+    expect(insp.resolveSafeBrainFile(mixedCaseBlocked)).toBeNull();
+    expect(insp.resolveSafeBrainFile(`${cid}/Plugin-Secrets.json`)).toBeNull();
+
+    // Traversal with forward and backslashes must still be rejected
+    expect(insp.resolveSafeBrainFile(`${cid}/../other.md`)).toBeNull();
+    expect(insp.resolveSafeBrainFile(`${cid}\\..\\other.md`)).toBeNull();
+    expect(insp.readArtifactContent(cid, '..\\antigravity-oauth-token')).toBeNull();
+
+    // Cross-conversation symlink must be rejected by readArtifactContent
+    const otherCid = '99999999-8888-7777-6666-555555555555';
+    mkdirSync(join(appData, 'brain', otherCid), { recursive: true });
+    const otherMd = join(appData, 'brain', otherCid, 'other.md');
+    writeFileSync(otherMd, '# private to other conv');
+    const crossLink = join(appData, 'brain', cid, 'leak.md');
+    symlinkSync(otherMd, crossLink);
+    expect(insp.readArtifactContent(cid, 'leak.md')).toBeNull();
   });
 });

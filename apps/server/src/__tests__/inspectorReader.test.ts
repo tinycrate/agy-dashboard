@@ -122,6 +122,19 @@ describe('InspectorReader pairing, order=desc, errorsOnly & minimap (Bug #13, FR
     const imgArtifact = artifacts.find((a) => a.name === 'preview.png')!;
     expect(imgArtifact.url).toBe(`/agy-dash/api/media?path=${encodeURIComponent(`${cid}/preview.png`)}`);
     expect(imgArtifact.url).not.toContain('data-gemini');
+
+    // Filenames containing literal ".." and Windows-style backslash host paths resolve cleanly
+    const winPic = join(uploadDir, 'win.png');
+    const dotDotPng = join(appData, 'brain', cid, 'v1..v2.png');
+    const dotDotMd = join(appData, 'brain', cid, 'diff..note.md');
+    writeFileSync(winPic, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+    writeFileSync(dotDotPng, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+    writeFileSync(dotDotMd, '# diff note');
+
+    const winHostPath = `C:\\Users\\dev\\.gemini\\antigravity-cli\\brain\\${cid}\\.user_uploaded\\win.png`;
+    expect(reader.resolveSafeBrainImage(winHostPath)?.realPath).toBe(reader.resolveSafeBrainImage(winPic)?.realPath);
+    expect(reader.resolveSafeBrainImage(`${cid}/v1..v2.png`)?.contentType).toBe('image/png');
+    expect(reader.readArtifactContent(cid, 'diff..note.md')?.content).toBe('# diff note');
   });
 
   it('detects rewound/undone steps with seq, rewindGroup, tool-pairing reset, and exact getFullStep revision', async () => {

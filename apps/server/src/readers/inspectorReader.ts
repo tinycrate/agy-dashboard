@@ -1269,8 +1269,13 @@ export class InspectorReader {
     return entry;
   }
 
-  resolveSafeBrainFile(targetPath: string): { realPath: string; contentType: string } | null {
-    const resolved = resolveBrainFilePath(this.appDataDir, targetPath, BLOCKED_SENSITIVE_NAMES);
+  resolveSafeBrainFile(targetPath: string, scopeConvId?: string): { realPath: string; contentType: string } | null {
+    const resolved = resolveBrainFilePath(
+      this.appDataDir,
+      targetPath,
+      BLOCKED_SENSITIVE_NAMES,
+      scopeConvId ? { scopeConvId } : undefined,
+    );
     if (!resolved) return null;
     const ext = extname(resolved.realPath).toLowerCase();
     return {
@@ -2194,7 +2199,7 @@ export class InspectorReader {
   readTaskLog(convId: string, name: string, tailBytes = 65_536): TaskLogContentResponse | null {
     if (!this.assertValidConvId(convId) || !TASK_NAME_RE.test(name)) return null;
     const fullPath = join(this.appDataDir, 'brain', convId, '.system_generated', 'tasks', name);
-    const safe = this.resolveSafeBrainFile(fullPath);
+    const safe = this.resolveSafeBrainFile(fullPath, convId);
     if (!safe) return null;
 
     let fd = -1;
@@ -3269,11 +3274,18 @@ export class InspectorReader {
   }
 
   readArtifactContent(convId: string, relPath: string): { content: string; contentType: string } | null {
-    if (!this.assertValidConvId(convId) || !relPath || relPath.includes('..') || relPath.startsWith('/')) {
+    if (
+      !this.assertValidConvId(convId) ||
+      !relPath ||
+      relPath.startsWith('/') ||
+      relPath.startsWith('\\') ||
+      /^[A-Za-z]:/.test(relPath) ||
+      relPath.split(/[\\/]/).some((seg) => seg === '..')
+    ) {
       return null;
     }
-    const target = join(this.appDataDir, 'brain', convId, relPath);
-    const safe = this.resolveSafeBrainFile(target);
+    const target = join(this.appDataDir, 'brain', convId, relPath.replace(/\\/g, '/'));
+    const safe = this.resolveSafeBrainFile(target, convId);
     if (!safe) return null;
     const ext = extname(safe.realPath).toLowerCase();
     if (!MARKDOWN_EXTS.has(ext)) return null;

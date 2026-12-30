@@ -227,6 +227,19 @@ describe('Fastify API, BASE_PATH asset rewriting & Bug #18 nested routes', () =>
     expect(artImg.url).toBe(`/agy-dash/api/media?path=${encodeURIComponent(`${convUuid}/artifact.png`)}`);
     expect(artImg.url).not.toContain(gemini);
 
+    // Duplicate query params (?path=a&path=b) must return 404 (never 500)
+    const dupMedia = await app.inject({
+      method: 'GET',
+      url: '/agy-dash/api/media?path=a.png&path=b.png',
+    });
+    expect(dupMedia.statusCode).toBe(404);
+
+    const dupArtifact = await app.inject({
+      method: 'GET',
+      url: `/agy-dash/api/conversations/${convUuid}/artifacts/content?path=a.md&path=b.md`,
+    });
+    expect(dupArtifact.statusCode).toBe(404);
+
     // NaN / invalid integer query params must safely fall back
     const nanSteps = await app.inject({
       method: 'GET',

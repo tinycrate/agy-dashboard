@@ -272,3 +272,44 @@ export function estimateContentTokens(text: string): number {
   if (!text) return 1;
   return Math.max(1, Math.round(text.length / 4));
 }
+
+const MD_BRAIN_APP_DATA_RE = /(?:^|[/\\])antigravity(?:-cli)?[/\\]brain[/\\](.+)$/i;
+const MD_BRAIN_UUID_RE = /(?:^|[/\\])brain[/\\]([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}[/\\].+)$/i;
+const MD_BRAIN_IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif)$/i;
+
+/**
+ * Rewrites embedded local/file:// brain image paths inside rendered Markdown
+ * into safe `/api/media?path=<brain-relative>` URLs without mutating raw text.
+ */
+export function rewriteBrainImageSrc(rawSrc: string, basePath: string): string | null {
+  if (!rawSrc || typeof rawSrc !== 'string') return null;
+  const trimmed = rawSrc.trim();
+  if (!trimmed || trimmed.includes('\0')) return null;
+
+  if (/^(?:https?:|data:|blob:)/i.test(trimmed)) return null;
+
+  const cleanBase = basePath.replace(/\/+$/, '');
+  if (
+    trimmed.startsWith('/api/media') ||
+    (cleanBase && trimmed.startsWith(`${cleanBase}/api/media`))
+  ) {
+    return null;
+  }
+
+  let candidate = trimmed;
+  if (/^file:\/\/\/[A-Za-z]:/i.test(candidate)) {
+    candidate = candidate.slice(8);
+  } else if (/^file:\/\//i.test(candidate)) {
+    candidate = candidate.slice(7);
+  }
+
+  const m = MD_BRAIN_APP_DATA_RE.exec(candidate) ?? MD_BRAIN_UUID_RE.exec(candidate);
+  if (!m?.[1]) return null;
+
+  const relPath = m[1].replace(/\\/g, '/');
+  if (!relPath || relPath.startsWith('/') || relPath.includes('\0')) return null;
+  if (relPath.split('/').some((seg) => seg === '..')) return null;
+  if (!MD_BRAIN_IMAGE_EXT_RE.test(relPath)) return null;
+
+  return `${cleanBase}/api/media?path=${encodeURIComponent(relPath)}`;
+}

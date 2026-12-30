@@ -357,7 +357,7 @@ export async function buildApp(config: AppConfig, opts?: { startPoller?: boolean
     Params: { id: string };
     Querystring: { path?: string };
   }>(p('/api/conversations/:id/artifacts/content'), async (req, reply) => {
-    const rel = req.query.path ?? '';
+    const rel = typeof req.query.path === 'string' ? req.query.path : '';
     const res = state.inspector.readArtifactContent(req.params.id, rel);
     if (!res) return reply.code(404).send({ error: 'Artifact not found or forbidden' });
     return { conversationId: req.params.id, path: rel, content: res.content };
@@ -365,7 +365,7 @@ export async function buildApp(config: AppConfig, opts?: { startPoller?: boolean
 
   // Safe Brain Media endpoint (images only)
   app.get<{ Querystring: { path?: string } }>(p('/api/media'), async (req, reply) => {
-    const target = req.query.path ?? '';
+    const target = typeof req.query.path === 'string' ? req.query.path : '';
     const safe = state.inspector.resolveSafeBrainImage(target);
     if (!safe) return reply.code(404).send({ error: 'Media not found or forbidden' });
     reply.header('Content-Type', safe.contentType);
