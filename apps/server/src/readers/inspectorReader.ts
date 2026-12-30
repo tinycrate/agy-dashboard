@@ -32,6 +32,7 @@ import type {
   WorkTraceToolItem,
 } from '@agy-dashboard/shared';
 import { BLOCKED_SENSITIVE_NAMES, CONV_UUID_RE } from '../config.js';
+import { resolveBrainFilePath } from './brainPath.js';
 import { unwrapArgString } from './transcriptIndex.js';
 
 const TASK_NAME_RE = /^task-[A-Za-z0-9_-]+\.log$/;
@@ -1163,15 +1164,6 @@ export class InspectorReader {
     return CONV_UUID_RE.test(convId) && !convId.includes('..');
   }
 
-  private brainRootReal(): string | null {
-    try {
-      const real = realpathSync(join(this.appDataDir, 'brain'));
-      return real.endsWith(sep) ? real : real + sep;
-    } catch {
-      return null;
-    }
-  }
-
   private resolveSourceStepIndex(peerConvId: string | null, rawStepIndex: number | null): number | null {
     if (!peerConvId || rawStepIndex === null || !this.assertValidConvId(peerConvId)) {
       return rawStepIndex;
@@ -1278,27 +1270,13 @@ export class InspectorReader {
   }
 
   resolveSafeBrainFile(targetPath: string): { realPath: string; contentType: string } | null {
-    if (!targetPath || targetPath.includes('\0') || targetPath.includes('..')) return null;
-    const baseName = targetPath.split(/[\\/]/).pop() ?? '';
-    if (BLOCKED_SENSITIVE_NAMES.has(baseName)) return null;
-
-    const root = this.brainRootReal();
-    if (!root) return null;
-
-    try {
-      const candidate = resolve(targetPath);
-      const real = realpathSync(candidate);
-      if (!real.startsWith(root)) return null;
-      const st = statSync(real);
-      if (!st.isFile()) return null;
-      const ext = extname(real).toLowerCase();
-      return {
-        realPath: real,
-        contentType: MIME_BY_EXT[ext] ?? 'application/octet-stream',
-      };
-    } catch {
-      return null;
-    }
+    const resolved = resolveBrainFilePath(this.appDataDir, targetPath, BLOCKED_SENSITIVE_NAMES);
+    if (!resolved) return null;
+    const ext = extname(resolved.realPath).toLowerCase();
+    return {
+      realPath: resolved.realPath,
+      contentType: MIME_BY_EXT[ext] ?? 'application/octet-stream',
+    };
   }
 
   resolveSafeBrainImage(targetPath: string): { realPath: string; contentType: string } | null {
@@ -3274,7 +3252,7 @@ export class InspectorReader {
             mtime: st.mtime.toISOString(),
             url:
               kind === 'image'
-                ? `${basePathPrefix}/api/media?path=${encodeURIComponent(abs)}`
+                ? `${basePathPrefix}/api/media?path=${encodeURIComponent(`${convId}/${rel}`)}`
                 : `${basePathPrefix}/api/conversations/${encodeURIComponent(convId)}/artifacts/content?path=${encodeURIComponent(rel)}`,
           });
         } catch {

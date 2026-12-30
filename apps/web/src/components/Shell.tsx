@@ -1,6 +1,7 @@
 import {
   Activity,
   BarChart3,
+  FoldHorizontal,
   MessageSquare,
   Moon,
   Network,
@@ -9,6 +10,7 @@ import {
   Search,
   Server,
   Sun,
+  UnfoldHorizontal,
 } from 'lucide-react';
 import { type ReactNode, useEffect, useRef, useState } from 'react';
 import { NavLink } from 'react-router-dom';
@@ -66,7 +68,23 @@ export function Shell({ streamStatus, streamVersion, children }: ShellProps) {
       return false;
     }
   });
+  const [wideLayout, setWideLayout] = useState(() => {
+    let isWide = false;
+    try {
+      isWide = localStorage.getItem('agy-layout-width') === 'wide';
+    } catch {
+      isWide = false;
+    }
+    if (typeof document !== 'undefined') {
+      document.documentElement.dataset.layoutWidth = isWide ? 'wide' : 'standard';
+    }
+    return isWide;
+  });
   const hoverTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    document.documentElement.dataset.layoutWidth = wideLayout ? 'wide' : 'standard';
+  }, [wideLayout]);
 
   const toggleNavCollapsed = () => {
     setNavCollapsed((prev) => {
@@ -78,6 +96,31 @@ export function Shell({ streamStatus, streamVersion, children }: ShellProps) {
       }
       return next;
     });
+  };
+
+  const toggleWideLayout = () => {
+    setWideLayout((prev) => {
+      const next = !prev;
+      if (typeof document !== 'undefined') {
+        document.documentElement.dataset.layoutWidth = next ? 'wide' : 'standard';
+      }
+      try {
+        localStorage.setItem('agy-layout-width', next ? 'wide' : 'standard');
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  };
+
+  const widthLabel = wideLayout ? 'Switch to standard width' : 'Switch to full width';
+  const themeLabel = `Switch to ${scheme === 'dark' ? 'light' : 'dark'} theme`;
+  const collapsedPillCls =
+    'pointer-events-none opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100 absolute left-full ml-2 px-2.5 py-1 rounded-md border text-[12px] font-medium shadow-lg whitespace-nowrap z-40';
+  const collapsedPillStyle = {
+    background: 'var(--agy-elevated)',
+    borderColor: 'var(--agy-border-strong)',
+    color: 'var(--agy-fg)',
   };
 
   const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
@@ -283,16 +326,42 @@ export function Shell({ streamStatus, streamVersion, children }: ShellProps) {
               <StatusDot status={streamStatus} label={streamStatus} />
             </span>
           )}
-          <button
-            type="button"
-            onClick={toggle}
-            className="p-1.5 rounded-md transition-colors cursor-pointer"
-            style={{ background: 'var(--agy-elevated)', color: 'var(--agy-fg-2)' }}
-            aria-label={`Switch to ${scheme === 'dark' ? 'light' : 'dark'} theme`}
-            title={`Switch to ${scheme === 'dark' ? 'light' : 'dark'} theme`}
-          >
-            {scheme === 'dark' ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
-          </button>
+          <div className={navCollapsed ? 'flex flex-col items-center gap-2' : 'flex items-center gap-1.5'}>
+            <button
+              type="button"
+              onClick={toggleWideLayout}
+              className={`p-1.5 rounded-md transition-colors cursor-pointer ${navCollapsed ? 'relative group' : ''}`}
+              style={{
+                background: wideLayout ? 'var(--agy-primary-soft)' : 'var(--agy-elevated)',
+                color: wideLayout ? 'var(--agy-primary)' : 'var(--agy-fg-2)',
+              }}
+              aria-label={widthLabel}
+              aria-pressed={wideLayout}
+              title={widthLabel}
+            >
+              {wideLayout ? <FoldHorizontal className="w-3.5 h-3.5" /> : <UnfoldHorizontal className="w-3.5 h-3.5" />}
+              {navCollapsed && (
+                <span aria-hidden="true" className={collapsedPillCls} style={collapsedPillStyle}>
+                  {widthLabel}
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={toggle}
+              className={`p-1.5 rounded-md transition-colors cursor-pointer ${navCollapsed ? 'relative group' : ''}`}
+              style={{ background: 'var(--agy-elevated)', color: 'var(--agy-fg-2)' }}
+              aria-label={themeLabel}
+              title={themeLabel}
+            >
+              {scheme === 'dark' ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
+              {navCollapsed && (
+                <span aria-hidden="true" className={collapsedPillCls} style={collapsedPillStyle}>
+                  {themeLabel}
+                </span>
+              )}
+            </button>
+          </div>
         </div>
       </aside>
 

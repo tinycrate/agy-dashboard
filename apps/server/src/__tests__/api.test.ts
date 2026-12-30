@@ -193,6 +193,40 @@ describe('Fastify API, BASE_PATH asset rewriting & Bug #18 nested routes', () =>
     });
     expect(badMedia.statusCode).toBe(404);
 
+    // Host-prefixed and brain-relative images must resolve cleanly through /api/media
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    mkdirSync(join(gemini, 'antigravity-cli', 'brain', convUuid, '.user_uploaded'), { recursive: true });
+    writeFileSync(join(gemini, 'antigravity-cli', 'brain', convUuid, '.user_uploaded', 'pic.png'), pngBytes);
+    writeFileSync(join(gemini, 'antigravity-cli', 'brain', convUuid, 'artifact.png'), pngBytes);
+
+    const hostMedia = await app.inject({
+      method: 'GET',
+      url: `/agy-dash/api/media?path=${encodeURIComponent(`/home/agy/.gemini/antigravity-cli/brain/${convUuid}/.user_uploaded/pic.png`)}`,
+    });
+    expect(hostMedia.statusCode).toBe(200);
+    expect(hostMedia.headers['content-type']).toBe('image/png');
+    expect(hostMedia.rawPayload.equals(pngBytes)).toBe(true);
+
+    const relMedia = await app.inject({
+      method: 'GET',
+      url: `/agy-dash/api/media?path=${encodeURIComponent(`${convUuid}/.user_uploaded/pic.png`)}`,
+    });
+    expect(relMedia.statusCode).toBe(200);
+    expect(relMedia.headers['content-type']).toBe('image/png');
+
+    const traversalMedia = await app.inject({
+      method: 'GET',
+      url: `/agy-dash/api/media?path=${encodeURIComponent(`/home/agy/.gemini/antigravity-cli/brain/${convUuid}/../../antigravity-oauth-token`)}`,
+    });
+    expect(traversalMedia.statusCode).toBe(404);
+
+    const artifactsRes = (
+      await app.inject({ method: 'GET', url: `/agy-dash/api/conversations/${convUuid}/artifacts` })
+    ).json() as { artifacts: Array<{ name: string; url: string }> };
+    const artImg = artifactsRes.artifacts.find((a) => a.name === 'artifact.png')!;
+    expect(artImg.url).toBe(`/agy-dash/api/media?path=${encodeURIComponent(`${convUuid}/artifact.png`)}`);
+    expect(artImg.url).not.toContain(gemini);
+
     // NaN / invalid integer query params must safely fall back
     const nanSteps = await app.inject({
       method: 'GET',

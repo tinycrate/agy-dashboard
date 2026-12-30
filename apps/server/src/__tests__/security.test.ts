@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -55,7 +55,23 @@ describe('Security boundaries', () => {
     const insp = new InspectorReader(appData);
     expect(insp.resolveSafeBrainFile(join(appData, 'antigravity-oauth-token'))).toBeNull();
     expect(insp.resolveSafeBrainFile(join(appData, 'brain', cid, '..', '..', 'antigravity-oauth-token'))).toBeNull();
+    expect(insp.resolveSafeBrainFile('/home/agy/.gemini/antigravity-cli/antigravity-oauth-token')).toBeNull();
+    expect(insp.resolveSafeBrainFile(`/home/agy/.gemini/antigravity-cli/brain/${cid}/../../antigravity-oauth-token`)).toBeNull();
+    expect(insp.resolveSafeBrainImage(join(appData, 'brain', cid, 'ok.md'))).toBeNull();
     expect(insp.readArtifactContent(cid, '../../antigravity-oauth-token')).toBeNull();
     expect(insp.readArtifactContent(cid, 'ok.md')?.content).toBe('# hello');
+
+    // Symlink escaping brain/ and symlink pointing at blocked sensitive filename must be rejected
+    const outsideSecret = join(appData, 'antigravity-oauth-token');
+    const escapedLink = join(appData, 'brain', cid, 'escape.png');
+    symlinkSync(outsideSecret, escapedLink);
+    expect(insp.resolveSafeBrainImage(escapedLink)).toBeNull();
+    expect(insp.resolveSafeBrainImage(`/home/agy/.gemini/antigravity-cli/brain/${cid}/escape.png`)).toBeNull();
+
+    const insideBlocked = join(appData, 'brain', cid, 'antigravity-oauth-token');
+    writeFileSync(insideBlocked, 'FAKE-TOKEN');
+    const sneakyLink = join(appData, 'brain', cid, 'sneaky.png');
+    symlinkSync(insideBlocked, sneakyLink);
+    expect(insp.resolveSafeBrainImage(sneakyLink)).toBeNull();
   });
 });

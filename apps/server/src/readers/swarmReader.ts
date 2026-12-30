@@ -1,5 +1,5 @@
-import { existsSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
-import { join, sep } from 'node:path';
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { join } from 'node:path';
 import type {
   SwarmAttentionItem,
   SwarmBoardMessage,
@@ -12,6 +12,8 @@ import type {
   SwarmSummary,
 } from '@agy-dashboard/shared';
 import { normalizeUtcIso } from '@agy-dashboard/shared';
+import { BLOCKED_SENSITIVE_NAMES } from '../config.js';
+import { resolveBrainFilePath } from './brainPath.js';
 import { IncrementalFileTailer } from './tailer.js';
 import type { TranscriptIndexer } from './transcriptIndex.js';
 import { QUOTA_RE } from './transcriptIndex.js';
@@ -111,15 +113,11 @@ export class SwarmReader {
     this.appDataDir = appDataDir;
   }
 
-  private isSafeBrainImage(absPath: string): boolean {
-    try {
-      const brainReal = realpathSync(join(this.appDataDir, 'brain'));
-      const prefix = brainReal.endsWith(sep) ? brainReal : brainReal + sep;
-      const targetReal = realpathSync(absPath);
-      return targetReal.startsWith(prefix) && /\.(png|jpe?g|webp|gif)$/i.test(targetReal);
-    } catch {
-      return false;
-    }
+  private resolveSafeBrainImage(absPath: string): { realPath: string; relPath: string } | null {
+    const resolved = resolveBrainFilePath(this.appDataDir, absPath, BLOCKED_SENSITIVE_NAMES);
+    if (!resolved) return null;
+    if (!/\.(png|jpe?g|webp|gif)$/i.test(resolved.realPath)) return null;
+    return resolved;
   }
 
   private hasUndeliveredMessages(convId: string): boolean {
@@ -385,14 +383,15 @@ export class SwarmReader {
           let sm: RegExpExecArray | null;
           while ((sm = SCREENSHOT_RE.exec(msg.text)) !== null) {
             const absPath = sm[1]!;
-            if (this.isSafeBrainImage(absPath)) {
+            const resolved = this.resolveSafeBrainImage(absPath);
+            if (resolved) {
               screenshots.push({
                 seq: msg.seq,
                 agent: msg.agent,
                 time: normalizeUtcIso(msg.time) || '',
                 path: absPath,
                 caption: (sm[2] || '').trim() || `Screenshot #${msg.seq}`,
-                url: `${basePathPrefix}/api/media?path=${encodeURIComponent(absPath)}`,
+                url: `${basePathPrefix}/api/media?path=${encodeURIComponent(resolved.relPath)}`,
               });
             }
           }

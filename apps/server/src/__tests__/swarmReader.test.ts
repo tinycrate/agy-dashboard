@@ -87,6 +87,8 @@ describe('SwarmReader', () => {
     ]);
     expect(detail.screenshots).toHaveLength(1);
     expect(detail.screenshots[0]!.caption).toBe('Hero verified');
+    expect(detail.screenshots[0]!.url).toBe(`/api/media?path=${encodeURIComponent(`${workerId}/shot.png`)}`);
+    expect(detail.screenshots[0]!.url).not.toContain(appData);
     // Bug #10: space-separated UTC timestamps normalized to ISO UTC
     expect(detail.lastMessageAt).toBe('2026-12-24T08:05:00.000Z');
     expect(detail.screenshots[0]!.time).toBe('2026-12-24T08:05:00.000Z');
@@ -233,5 +235,49 @@ describe('SwarmReader', () => {
     const fbMembers = new Map(fbRes.details.get(coordId)!.members.map((m) => [m.name, m]));
     expect(fbMembers.get('leaked-bg')!.state).toBe('working');
     expect(fbMembers.get('leaked-bg')!.currentActivity).toBe('task-99');
+  });
+
+  it('remaps host-prefixed Docker screenshot paths to brain-relative media URLs', () => {
+    const mountRoot = makeTmp();
+    const appData = join(mountRoot, 'data-gemini', 'antigravity-cli');
+    const coordId = '11111111-aaaa-bbbb-cccc-111111111111';
+    const workerId = '22222222-aaaa-bbbb-cccc-222222222222';
+    const swarmDir = join(appData, 'brain', coordId, '.system_generated', 'swarm');
+    mkdirSync(swarmDir, { recursive: true });
+    mkdirSync(join(appData, 'brain', workerId), { recursive: true });
+    writeFileSync(join(appData, 'brain', workerId, 'docker-shot.png'), 'fake-png');
+    writeFileSync(join(appData, 'brain', workerId, 'note.md'), '# not image');
+
+    writeFileSync(
+      join(swarmDir, 'swarm.json'),
+      JSON.stringify({ version: 1, backend: 'local', swarm_id: coordId, created_at: '2026-12-24T08:00:00Z' }),
+    );
+    writeFileSync(
+      join(swarmDir, 'members.json'),
+      JSON.stringify({
+        title: 'Mounted Swarm',
+        members: {
+          coordinator: { conversation_id: coordId, role: 'coordinator', last_read_seq: 1, killed: false },
+          worker: { conversation_id: workerId, role: 'worker', last_read_seq: 1, killed: false },
+        },
+      }),
+    );
+    writeFileSync(
+      join(swarmDir, 'board.jsonl'),
+      JSON.stringify({
+        seq: 1,
+        agent: 'worker',
+        text: `Screenshot: /home/agy/.gemini/antigravity-cli/brain/${workerId}/docker-shot.png | Remapped\nScreenshot: /home/agy/.gemini/antigravity-cli/brain/${workerId}/note.md | Blocked`,
+        time: '2026-12-24T08:05:00Z',
+      }) + '\n',
+    );
+
+    const reader = new SwarmReader(appData);
+    const res = reader.readAll(new TranscriptIndexer(appData, 500_000), '/agy-dash');
+    const detail = res.details.get(coordId)!;
+    expect(detail.screenshots).toHaveLength(1);
+    expect(detail.screenshots[0]!.url).toBe(`/agy-dash/api/media?path=${encodeURIComponent(`${workerId}/docker-shot.png`)}`);
+    expect(detail.screenshots[0]!.url).not.toContain('data-gemini');
+    expect(detail.screenshots[0]!.url).not.toContain('/home/agy');
   });
 });

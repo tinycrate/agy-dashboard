@@ -100,6 +100,30 @@ describe('InspectorReader pairing, order=desc, errorsOnly & minimap (Bug #13, FR
     expect(reader.getSteps('not-a-uuid', { limit: 10 })).toBeNull();
   });
 
+  it('remaps host-prefixed and brain-relative media paths and emits clean artifact URLs', () => {
+    const mountRoot = makeTmp();
+    const appData = join(mountRoot, 'data-gemini', 'antigravity-cli');
+    const cid = '33333333-4444-5555-6666-777777777777';
+    const uploadDir = join(appData, 'brain', cid, '.user_uploaded');
+    mkdirSync(uploadDir, { recursive: true });
+    const realPic = join(uploadDir, 'pic.png');
+    const realArtifact = join(appData, 'brain', cid, 'preview.png');
+    writeFileSync(realPic, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+    writeFileSync(realArtifact, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+
+    const reader = new InspectorReader(appData);
+    const hostPath = `/home/agy/.gemini/antigravity-cli/brain/${cid}/.user_uploaded/pic.png`;
+    const relPath = `${cid}/.user_uploaded/pic.png`;
+
+    expect(reader.resolveSafeBrainImage(hostPath)?.realPath).toBe(reader.resolveSafeBrainImage(realPic)?.realPath);
+    expect(reader.resolveSafeBrainImage(relPath)?.contentType).toBe('image/png');
+
+    const artifacts = reader.listArtifacts(cid, '/agy-dash')!;
+    const imgArtifact = artifacts.find((a) => a.name === 'preview.png')!;
+    expect(imgArtifact.url).toBe(`/agy-dash/api/media?path=${encodeURIComponent(`${cid}/preview.png`)}`);
+    expect(imgArtifact.url).not.toContain('data-gemini');
+  });
+
   it('detects rewound/undone steps with seq, rewindGroup, tool-pairing reset, and exact getFullStep revision', async () => {
     const appData = makeTmp();
     const cid = '33333333-4444-5555-6666-777777777777';
