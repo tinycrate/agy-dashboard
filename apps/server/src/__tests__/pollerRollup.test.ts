@@ -1,6 +1,11 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import type { ConversationSummary, ModelCacheHitStats } from '@agy-dashboard/shared';
 import { describe, expect, it } from 'vitest';
-import { computeTreeCacheHitRollups } from '../poller.js';
+import { loadConfig } from '../config.js';
+import { computeTreeCacheHitRollups, DashboardState } from '../poller.js';
 
 function makeSummary(
   id: string,
@@ -166,5 +171,89 @@ describe('computeTreeCacheHitRollups', () => {
 
     computeTreeCacheHitRollups(map);
     expect(parent.treeCacheHit).toBeUndefined();
+  });
+});
+
+describe('DashboardState authoritative DB idle cross-check', () => {
+  it('suppresses stale activeBackgroundTask when wal-snapshot confirms CASCADE_RUN_STATUS_IDLE and not_fully_idle=0', () => {
+    const gemini = mkdtempSync(join(tmpdir(), 'agy-poller-db-'));
+    const snapDir = mkdtempSync(join(tmpdir(), 'agy-poller-snap-'));
+    try {
+      const appData = join(gemini, 'antigravity-cli');
+      const idleCid = '11111111-1111-4111-8111-111111111111';
+      const busyCid = '22222222-2222-4222-8222-222222222222';
+      mkdirSync(appData, { recursive: true });
+
+      const db = new DatabaseSync(join(appData, 'conversation_summaries.db'));
+      db.exec(`
+        CREATE TABLE conversation_summaries (
+          conversation_id TEXT PRIMARY KEY,
+          title TEXT,
+          preview TEXT,
+          step_count INTEGER,
+          last_modified_time TEXT,
+          workspace_uris TEXT,
+          status TEXT,
+          source TEXT,
+          project_id TEXT,
+          agent_name TEXT,
+          parent_conversation_id TEXT,
+          nesting_depth INTEGER,
+          killed INTEGER,
+          not_fully_idle INTEGER,
+          last_user_input_time TEXT
+        );
+      `);
+      const ins = db.prepare(`
+        INSERT INTO conversation_summaries VALUES (?, ?, '', 2, '2026-12-29T16:50:00Z', '[]', ?, '', '', '', '', 0, 0, ?, NULL)
+      `);
+      ins.run(idleCid, 'Idle With Stale Bg', 'CASCADE_RUN_STATUS_IDLE', 0);
+      ins.run(busyCid, 'Idle But Not Fully Idle', 'CASCADE_RUN_STATUS_IDLE', 1);
+      db.close();
+
+      for (const [cid, taskId] of [
+        [idleCid, 'task-stale'],
+        [busyCid, 'task-live'],
+      ] as const) {
+        const logsDir = join(appData, 'brain', cid, '.system_generated', 'logs');
+        mkdirSync(logsDir, { recursive: true });
+        writeFileSync(
+          join(logsDir, 'transcript.jsonl'),
+          [
+            JSON.stringify({
+              step_index: 1,
+              type: 'PLANNER_RESPONSE',
+              status: 'DONE',
+              created_at: '2026-12-29T16:49:00Z',
+              tool_calls: [{ name: 'run_command', args: { CommandLine: '"sleep 60"' } }],
+            }),
+            JSON.stringify({
+              step_index: 2,
+              type: 'GENERIC',
+              status: 'RUNNING',
+              created_at: '2026-12-29T16:49:01Z',
+              content: `Tool is running as a background task with task id: ${cid}/${taskId}\nTask Description: sleep 60`,
+            }),
+          ].join('\n') + '\n',
+        );
+      }
+
+      const cfg = loadConfig({ GEMINI_DIR: gemini, SNAP_TMP_DIR: snapDir });
+      const state = new DashboardState(cfg);
+      try {
+        state.refresh();
+        expect(state.walReader.mode).toBe('wal-snapshot');
+        const byId = new Map(state.getConversations().map((c) => [c.id, c]));
+        expect(byId.get(idleCid)!.activeBackgroundTask).toBeNull();
+        expect(byId.get(idleCid)!.status).toBe('IDLE');
+        expect(byId.get(busyCid)!.activeBackgroundTask).toBe('task-live');
+        expect(byId.get(busyCid)!.notFullyIdle).toBe(true);
+      } finally {
+        state.stop();
+      }
+    } finally {
+      rmSync(gemini, { recursive: true, force: true });
+      rmSync(snapDir, { recursive: true, force: true });
+    }
   });
 });

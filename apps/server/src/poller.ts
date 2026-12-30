@@ -342,8 +342,13 @@ export class DashboardState {
       statsById.set(cid, this.transcriptIndexer.getStats(cid));
     }
 
+    const isAuthoritativeDb = this.walReader.mode === 'wal-snapshot';
+
     // Read swarms (also updates worker transcripts)
-    const swarmResult = this.swarmReader.readAll(this.transcriptIndexer, this.config.basePath);
+    const swarmResult = this.swarmReader.readAll(this.transcriptIndexer, this.config.basePath, {
+      rowById,
+      isAuthoritativeDb,
+    });
     this.swarmSummaries = swarmResult.summaries;
     this.swarmDetails = swarmResult.details;
     this.swarmBoards = swarmResult.boards;
@@ -397,7 +402,11 @@ export class DashboardState {
       }
 
       const killed = Boolean(row?.killed || sub?.state === 'SUBAGENT_STATE_KILLED');
-      const activeBackgroundTask = killed ? null : tStats.activeBackgroundTask;
+      const dbConfirmedFullyIdle =
+        isAuthoritativeDb &&
+        row?.status === 'CASCADE_RUN_STATUS_IDLE' &&
+        !row.not_fully_idle;
+      const activeBackgroundTask = killed || dbConfirmedFullyIdle ? null : tStats.activeBackgroundTask;
 
       const status: ConversationSummary['status'] =
         killed

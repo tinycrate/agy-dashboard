@@ -45,6 +45,29 @@ interface ModelHitAgg {
   outputTokens: number;
 }
 
+export interface PendingBgTask {
+  taskId: string;
+  label: string;
+  kind: 'command' | 'timer' | 'cron' | 'daemon' | 'other';
+  timerCondition?: string;
+  maxIterations?: number;
+}
+
+interface PendingTimerMeta {
+  timerCondition?: string;
+}
+
+interface PendingCronMeta {
+  isDaemon: boolean;
+  maxIterations?: number;
+}
+
+interface PendingToolMeta {
+  timers: PendingTimerMeta[];
+  crons: PendingCronMeta[];
+  daemonCommands: string[];
+}
+
 export interface TranscriptStats {
   conversationId: string;
   stepCount: number;
@@ -74,7 +97,8 @@ export interface TranscriptStats {
   latestActivity: string | null;
   activeBackgroundTask: string | null;
   turnEndedCleanly: boolean;
-  pendingBgTasks: Map<string, string>;
+  pendingBgTasks: Map<string, PendingBgTask>;
+  pendingToolMeta: PendingToolMeta;
   hasTranscript: boolean;
   lastCatalogVersion: number;
   lineSeq: number;
@@ -131,6 +155,7 @@ function emptyStats(conversationId: string, softCompactionLimit: number): Transc
     activeBackgroundTask: null,
     turnEndedCleanly: true,
     pendingBgTasks: new Map(),
+    pendingToolMeta: { timers: [], crons: [], daemonCommands: [] },
     hasTranscript: false,
     lastCatalogVersion: 0,
     lineSeq: -1,
@@ -278,12 +303,13 @@ export class TranscriptIndexer {
     const totalCtx = hitInp + hitCr;
     stats.contextMetrics.cacheHitPct = totalCtx > 0 ? Math.round((hitCr / totalCtx) * 1000) / 10 : 0;
 
-    if (stats.pendingBgTasks.size > 0) {
-      const values = [...stats.pendingBgTasks.values()];
-      stats.activeBackgroundTask = values[values.length - 1] ?? null;
-    } else {
-      stats.activeBackgroundTask = null;
+    let activeBg: string | null = null;
+    for (const task of stats.pendingBgTasks.values()) {
+      if (task.kind !== 'daemon' && task.kind !== 'cron') {
+        activeBg = task.label;
+      }
     }
+    stats.activeBackgroundTask = activeBg;
     stats.lastCatalogVersion = getModelCatalogVersion();
   }
 
@@ -525,6 +551,7 @@ export class TranscriptIndexer {
 
     // Track activity, tool calls, touched files, and turn completion
     if (type === 'PLANNER_RESPONSE') {
+      stats.pendingToolMeta = { timers: [], crons: [], daemonCommands: [] };
       const calls = Array.isArray(step.tool_calls) ? step.tool_calls : [];
       if (calls.length === 0) {
         stats.turnEndedCleanly = true;
@@ -557,26 +584,164 @@ export class TranscriptIndexer {
               stats.pendingBgTasks.clear();
             }
           }
+          if (name === 'schedule' && tc.args) {
+            const hasCron =
+              (typeof tc.args.CronExpression === 'string' && unwrapArgString(tc.args.CronExpression).trim().length > 0);
+            if (hasCron) {
+              const isDaemon = tc.args.IsDaemon === true || unwrapArgString(tc.args.IsDaemon) === 'true';
+              const rawMaxIter =
+                typeof tc.args.MaxIterations === 'number'
+                  ? tc.args.MaxIterations
+                  : Number(unwrapArgString(tc.args.MaxIterations));
+              const maxIterations =
+                Number.isInteger(rawMaxIter) && rawMaxIter > 0 ? rawMaxIter : undefined;
+              stats.pendingToolMeta.crons.push({ isDaemon, maxIterations });
+            } else {
+              const rawCond = unwrapArgString(tc.args.TimerCondition).trim();
+              const timerCondition = rawCond && rawCond !== 'never' ? rawCond : undefined;
+              stats.pendingToolMeta.timers.push({ timerCondition });
+            }
+          } else if (name === 'run_command' && tc.args) {
+            const isDaemon = tc.args.IsDaemon === true || unwrapArgString(tc.args.IsDaemon) === 'true';
+            if (isDaemon) {
+              const cmd = unwrapArgString(tc.args.CommandLine).trim();
+              if (cmd) stats.pendingToolMeta.daemonCommands.push(cmd);
+            }
+          }
         }
       }
     } else if (type === 'GENERIC') {
       const content = typeof step.content === 'string' ? step.content : '';
       const taskMatch = /task id:\s*([^\s\n]+)/i.exec(content);
       if (status === 'RUNNING' && content.includes('running as a background task') && taskMatch?.[1]) {
-        stats.pendingBgTasks.set(taskMatch[1], taskMatch[1].split('/').pop() ?? 'background task');
+        const taskId = taskMatch[1];
+        const descMatch = /^Task Description:\s*(.+)$/m.exec(content);
+        const taskDesc = descMatch?.[1]?.trim() ?? '';
+        let kind: PendingBgTask['kind'] = 'command';
+        let timerCondition: string | undefined;
+        let maxIterations: number | undefined;
+
+        if (/^Timer:/i.test(taskDesc)) {
+          kind = 'timer';
+          const meta = stats.pendingToolMeta.timers.shift();
+          timerCondition = meta?.timerCondition;
+        } else if (/^Cron:/i.test(taskDesc)) {
+          const meta = stats.pendingToolMeta.crons.shift();
+          if (meta?.isDaemon) {
+            kind = 'daemon';
+          } else {
+            kind = 'cron';
+            maxIterations = meta?.maxIterations;
+          }
+        } else if (taskDesc && stats.pendingToolMeta.daemonCommands.length > 0) {
+          const normDesc = taskDesc.replace(/\s+/g, ' ').trim();
+          let matchIdx = stats.pendingToolMeta.daemonCommands.findIndex(
+            (cmd) => cmd.replace(/\s+/g, ' ').trim() === normDesc,
+          );
+          if (matchIdx === -1) {
+            matchIdx = stats.pendingToolMeta.daemonCommands.findIndex((cmd) => {
+              const normCmd = cmd.replace(/\s+/g, ' ').trim();
+              return normCmd.startsWith(normDesc) || normDesc.startsWith(normCmd);
+            });
+          }
+          if (matchIdx !== -1) {
+            kind = 'daemon';
+            stats.pendingToolMeta.daemonCommands.splice(matchIdx, 1);
+          }
+        }
+
+        stats.pendingBgTasks.set(taskId, {
+          taskId,
+          label: taskId.split('/').pop() ?? 'background task',
+          kind,
+          ...(timerCondition !== undefined ? { timerCondition } : {}),
+          ...(maxIterations !== undefined ? { maxIterations } : {}),
+        });
+      } else if (status === 'DONE') {
+        const body = content.replace(/^Created At:[^\n]*\nCompleted At:[^\n]*\n/, '');
+        const cancelMatch = /^Task "([^"]+)" cancell?ed\.\s*$/i.exec(body);
+        if (cancelMatch?.[1]) {
+          stats.pendingBgTasks.delete(cancelMatch[1]);
+        } else if (/^No background tasks are currently running\.\s*$/i.test(body)) {
+          stats.pendingBgTasks.clear();
+        } else {
+          const listMatch = /^You have \d+ background task\(s\) currently running:\s*(\[[\s\S]*\])\s*$/i.exec(body);
+          if (listMatch?.[1]) {
+            try {
+              const parsed = JSON.parse(listMatch[1]);
+              if (
+                Array.isArray(parsed) &&
+                parsed.every(
+                  (item) =>
+                    item !== null &&
+                    typeof item === 'object' &&
+                    typeof (item as { taskId?: unknown }).taskId === 'string',
+                )
+              ) {
+                const liveIds = new Set(parsed.map((item) => (item as { taskId: string }).taskId));
+                for (const id of [...stats.pendingBgTasks.keys()]) {
+                  if (!liveIds.has(id)) stats.pendingBgTasks.delete(id);
+                }
+              }
+            } catch {
+              // Truncated or malformed JSON list — leave pendingBgTasks untouched
+            }
+          } else if (/"status"\s*:\s*"parked"/.test(content)) {
+            stats.turnEndedCleanly = true;
+            stats.latestActivity = null;
+          }
+        }
       } else if (/"status"\s*:\s*"parked"/.test(content)) {
         stats.turnEndedCleanly = true;
         stats.latestActivity = null;
       }
     } else if (type === 'SYSTEM_MESSAGE') {
       const content = typeof step.content === 'string' ? step.content : '';
-      const taskMatch = /Task id "([^"]+)" finished/i.exec(content);
+      const triggerSenderIds = new Set<string>();
+      const taskMatch = /Task id "([^"]+)" (?:finished|was cancell?ed|failed|exited|stopped)/i.exec(content);
       if (taskMatch?.[1]) {
         stats.pendingBgTasks.delete(taskMatch[1]);
-      } else if (/background task.*(finished|completed|stopped|cancelled|exited)/i.test(content)) {
+        triggerSenderIds.add(taskMatch[1]);
+      } else if (/background task.*(finished|completed|stopped|cancell?ed|exited)/i.test(content)) {
         stats.pendingBgTasks.clear();
       }
+
+      const msgMatch = /\[Message\]\s+timestamp=\S+\s+sender=(\S+)\s+priority=\S+\s+content=([\s\S]*)/.exec(content);
+      if (msgMatch?.[1]) {
+        const sender = msgMatch[1];
+        const msgContent = msgMatch[2] ?? '';
+        triggerSenderIds.add(sender);
+
+        const senderTask = stats.pendingBgTasks.get(sender);
+        if (senderTask) {
+          if (senderTask.kind === 'timer') {
+            stats.pendingBgTasks.delete(sender);
+          } else if (senderTask.kind === 'cron' && senderTask.maxIterations) {
+            const iterMatch = /\(iteration\s+(\d+)\)/i.exec(msgContent);
+            if (iterMatch?.[1] && Number(iterMatch[1]) >= senderTask.maxIterations) {
+              stats.pendingBgTasks.delete(sender);
+            }
+          }
+        }
+      }
+
+      if (triggerSenderIds.size > 0) {
+        for (const task of [...stats.pendingBgTasks.values()]) {
+          if (task.kind !== 'timer' || !task.timerCondition) continue;
+          const matchesAny =
+            task.timerCondition === 'any' &&
+            [...triggerSenderIds].some((tid) => tid !== task.taskId);
+          const matchesSpecific =
+            task.timerCondition !== 'any' &&
+            task.timerCondition !== task.taskId &&
+            triggerSenderIds.has(task.timerCondition);
+          if (matchesAny || matchesSpecific) {
+            stats.pendingBgTasks.delete(task.taskId);
+          }
+        }
+      }
     } else if (type === 'USER_INPUT') {
+      stats.pendingToolMeta = { timers: [], crons: [], daemonCommands: [] };
       stats.turnEndedCleanly = false;
       stats.latestActivity = 'Processing user prompt';
     }

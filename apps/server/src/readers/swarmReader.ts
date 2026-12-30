@@ -15,6 +15,7 @@ import { normalizeUtcIso } from '@agy-dashboard/shared';
 import { IncrementalFileTailer } from './tailer.js';
 import type { TranscriptIndexer } from './transcriptIndex.js';
 import { QUOTA_RE } from './transcriptIndex.js';
+import type { RawConversationRow } from './walSnapshot.js';
 
 const MENTION_RE = /(^|[^A-Za-z0-9_-])@([A-Za-z0-9_-]+)/g;
 const CHANNEL_TAG_RE = /^\[#([A-Za-z0-9_-]+)\]\s*/;
@@ -134,6 +135,10 @@ export class SwarmReader {
   readAll(
     transcriptIndexer: TranscriptIndexer,
     basePathPrefix = '',
+    opts?: {
+      rowById?: ReadonlyMap<string, Pick<RawConversationRow, 'status' | 'not_fully_idle'>>;
+      isAuthoritativeDb?: boolean;
+    },
   ): {
     summaries: SwarmSummary[];
     details: Map<string, SwarmDetail>;
@@ -272,6 +277,11 @@ export class SwarmReader {
         }
         const tStats = convId ? transcriptIndexer.getStats(convId) : null;
         const killed = Boolean(m.killed || m.desired_state === 'KILLED' || m.phase === 'KILLED');
+        const row = opts?.isAuthoritativeDb && convId ? opts.rowById?.get(convId) : undefined;
+        const dbConfirmedFullyIdle = Boolean(
+          row && row.status === 'CASCADE_RUN_STATUS_IDLE' && !row.not_fully_idle,
+        );
+        const effectiveBgTask = killed || dbConfirmedFullyIdle ? null : (tStats?.activeBackgroundTask ?? null);
         const unreadCount = Math.max(0, headSeq - (Number(m.last_read_seq ?? 0) || 0));
         totalUnread += killed ? 0 : unreadCount;
 
@@ -287,7 +297,7 @@ export class SwarmReader {
           if (hasErr && tStats.lastErrorText) {
             errorSnippet = tStats.lastErrorText;
             state = QUOTA_RE.test(tStats.lastErrorText) ? 'quota' : 'error';
-          } else if (tStats.activeBackgroundTask) {
+          } else if (effectiveBgTask) {
             state = 'working';
           } else if (!tStats.turnEndedCleanly) {
             state = lastAge > STUCK_MS ? 'stuck' : 'working';
@@ -342,7 +352,7 @@ export class SwarmReader {
           killed,
           lastReadSeq: Number(m.last_read_seq ?? 0) || 0,
           unreadCount,
-          currentActivity: tStats?.activeBackgroundTask || tStats?.latestActivity || null,
+          currentActivity: killed ? null : (effectiveBgTask || tStats?.latestActivity || null),
           lastStepAt: tStats?.lastStepAt ?? null,
           stepCount: tStats?.stepCount ?? 0,
           contextMetrics: tStats ? { ...tStats.contextMetrics } : null,
